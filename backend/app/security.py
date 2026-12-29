@@ -14,11 +14,14 @@ Stateless JWT:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import logging
 import os
 import secrets
+import struct
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
@@ -97,8 +100,11 @@ def create_access_token(
     name: str,
     taluka: str,
     expires_minutes: int | None = None,
+    session_version: int = 1,
+    district: str = "Nanded",
+    department_id: str | None = None,
 ) -> str:
-    """Encode signed JWT with sub, role, identifier, name, taluka, iat, exp, jti."""
+    """Encode signed JWT with sub, role, identifier, name, taluka, district, department_id, sv, iat, exp, jti."""
     now = datetime.now(timezone.utc)
     ttl = expires_minutes if expires_minutes is not None else _get_jwt_expire_minutes()
     payload: Dict[str, Any] = {
@@ -107,11 +113,94 @@ def create_access_token(
         "identifier": identifier,
         "name": name,
         "taluka": taluka,
+        "district": district,
+        "department_id": department_id,
+        "sv": int(session_version),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl)).timestamp()),
         "jti": uuid.uuid4().hex,
     }
     return jwt.encode(payload, _get_jwt_secret(), algorithm=_get_jwt_algorithm())
+
+
+def generate_opaque_token() -> tuple[str, str]:
+    """Return (raw_token, sha256_hex_digest). Store only digest; deliver raw token via private mock inbox."""
+    raw = secrets.token_urlsafe(32)
+    return raw, digest_token(raw)
+
+
+def digest_token(raw_token: str) -> str:
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+
+def generate_totp_secret() -> str:
+    """Generate a base32-encoded 160-bit RFC 6238 TOTP secret (stdlib only)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def compute_totp(secret_b32: str, for_time: int | None = None, period: int = 30, digits: int = 6) -> str:
+    """Compute RFC 6238 TOTP code using HMAC-SHA1."""
+    padded = secret_b32.strip().upper().replace(" ", "")
+    padded += "=" * ((8 - len(padded) % 8) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    counter = int((for_time if for_time is not None else time.time()) // period)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def _mfa_fernet():
+    """Derive a deterministic Fernet key from MFA_ENCRYPTION_KEY or AUTH_PEPPER+JWT_SECRET_KEY."""
+    from cryptography.fernet import Fernet
+
+    raw_key = os.getenv("MFA_ENCRYPTION_KEY", "").strip()
+    if raw_key:
+        material = raw_key.encode("utf-8")
+    else:
+        secret = f"{_get_auth_pepper()}:{_get_jwt_secret()}:mfa-v1".encode("utf-8")
+        material = secret
+    derived = base64.urlsafe_b64encode(hashlib.sha256(material).digest())
+    return Fernet(derived)
+
+
+def encrypt_mfa_secret(plain_b32: str) -> str:
+    """Encrypt a TOTP base32 secret at rest with Fernet (`enc:v1:...`)."""
+    cleaned = (plain_b32 or "").strip().upper().replace(" ", "")
+    if not cleaned:
+        raise ValueError("MFA secret cannot be empty.")
+    if cleaned.startswith("ENC:V1:"):
+        return plain_b32
+    token = _mfa_fernet().encrypt(cleaned.encode("utf-8")).decode("ascii")
+    return f"enc:v1:{token}"
+
+
+def decrypt_mfa_secret(stored_value: str) -> str:
+    """Decrypt an `enc:v1:...` stored TOTP secret (supports legacy plaintext during migration)."""
+    val = (stored_value or "").strip()
+    if not val:
+        return ""
+    if val.startswith("enc:v1:"):
+        try:
+            return _mfa_fernet().decrypt(val[7:].encode("ascii")).decode("utf-8")
+        except Exception:
+            return ""
+    return val
+
+
+def verify_totp(secret_b32: str, code: str, window: int = 1, period: int = 30) -> bool:
+    """Constant-time RFC 6238 TOTP check allowing +/- `window` time steps."""
+    plain = decrypt_mfa_secret(secret_b32)
+    if not plain or not code or not code.strip().isdigit() or len(code.strip()) != 6:
+        return False
+    now = int(time.time())
+    candidate = code.strip()
+    for step in range(-window, window + 1):
+        expected = compute_totp(plain, for_time=now + step * period, period=period)
+        if hmac.compare_digest(expected, candidate):
+            return True
+    return False
 
 
 def decode_access_token(token: str) -> Dict[str, Any]:

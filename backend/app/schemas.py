@@ -7,22 +7,37 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
-# --- Auth ---
+# --- Auth (4 Core Operations for 5 Roles) ---
 
 class SignupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # Rejects role, admin, manager, scope fields!
     name: str = Field(..., min_length=1, max_length=255)
     mobile_number: str = Field(..., min_length=10, max_length=15)
     taluka: str = Field(default="Nanded", min_length=1, max_length=100)
     secret: str = Field(..., min_length=4, max_length=64)
 
 
+class SignupAcceptedResponse(BaseModel):
+    status: str = "verification_pending"
+    message: str
+
+
+class CitizenVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(..., min_length=16, max_length=256)
+
+
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     identifier: str = Field(..., min_length=1, max_length=255)
-    role: Literal["CITIZEN", "OFFICER"]
+    role: Optional[
+        Literal["CITIZEN", "OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER", "POLICY_ADMIN"]
+    ] = None
     secret: str = Field(..., min_length=1, max_length=128)
+    totp_code: Optional[str] = Field(default=None, min_length=6, max_length=6)
 
 
 class AuthResponse(BaseModel):
@@ -32,6 +47,46 @@ class AuthResponse(BaseModel):
     identifier: str
     name: str
     taluka: str
+    district: str = "Nanded"
+    department_id: Optional[str] = None
+
+
+class StaffInvitationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contact: str = Field(..., min_length=3, max_length=255)
+    district: Optional[str] = Field(default=None, max_length=100)
+    department_id: Optional[str] = Field(default=None, max_length=32)
+    taluka: Optional[str] = Field(default=None, max_length=100)
+
+
+class StaffInvitationResponse(BaseModel):
+    invitation_id: str
+    target_role: str
+    district: str
+    department_id: Optional[str] = None
+    taluka: Optional[str] = None
+    status: str
+    expires_at: str
+
+
+class AcceptInvitationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(..., min_length=16, max_length=256)
+    name: str = Field(..., min_length=1, max_length=255)
+    password: str = Field(..., min_length=10, max_length=128)
+    mfa_secret: str = Field(..., min_length=16, max_length=64)
+    totp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class StaffDisableRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(..., min_length=3, max_length=255)
+    reassign_to_user_id: Optional[int] = None
+
+
+class InvitationRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="Revoked by manager", min_length=3, max_length=255)
 
 
 # --- Citizen Draft & Submit ---
@@ -91,6 +146,7 @@ class GrievanceSubmitRequest(BaseModel):
     suggested_sop: Optional[str] = None
     language: Optional[str] = "English"
     locality: str = "Unspecified"
+    draft_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class GrievanceSubmitResponse(BaseModel):
@@ -217,3 +273,95 @@ class WebhookLogItem(BaseModel):
     attempt_count: int
     signature: Optional[str] = None
     timestamp: str
+
+
+# --- Drafts, Private Attachments, Evidence & Manual Review (NO visual AI) ---
+
+class DraftCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    raw_text: str = Field(default="", max_length=5000)
+    category_id: Optional[str] = Field(default=None, max_length=32)
+    taluka: str = Field(default="Nanded", max_length=100)
+    locality: str = Field(default="Unspecified", max_length=120)
+    answers_json: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DraftResponse(BaseModel):
+    draft_id: str
+    status: str
+    taluka: str
+    locality: str
+    category_id: Optional[str] = None
+    raw_text: str
+    rev: int
+    attachment_ids: List[str] = Field(default_factory=list)
+
+
+class AttachmentAcceptedResponse(BaseModel):
+    attachment_id: str
+    purpose: str
+    scan_status: str
+    validated_mime: str
+    byte_size: int
+
+
+class AttachmentMetadataResponse(BaseModel):
+    attachment_id: str
+    purpose: str
+    scan_status: str
+    validated_mime: str
+    width: int
+    height: int
+    byte_size: int
+    repair_cycle: int
+    location_reference: Optional[str] = None
+    landmark_confirmed: bool = False
+    preview_available: bool = False
+    uploaded_at: str
+    # NOTE: restricted_lat, restricted_lon, restricted_accuracy_m & raw EXIF are NEVER exposed!
+
+
+class EvidenceLinkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rev: int = Field(..., ge=1)
+    baseline_attachment_id: Optional[str] = Field(default=None, max_length=64)
+    after_attachment_id: Optional[str] = Field(default=None, max_length=64)
+    task_id: Optional[str] = Field(default=None, max_length=64)
+    work_note: str = Field(default="", max_length=2000)
+    landmark_confirmed: bool = False
+
+
+class EvidenceResponse(BaseModel):
+    evidence_id: str
+    grievance_id: str
+    task_id: Optional[str] = None
+    repair_cycle: int
+    evidence_mode: str
+    baseline_attachment_id: Optional[str] = None
+    after_attachment_id: Optional[str] = None
+    work_note: str
+    landmark_confirmed: bool
+    uncertainty_flags: List[str] = Field(default_factory=list)
+    review_decision: str
+    reviewer_user_id: Optional[int] = None
+    review_reason: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    ai_assessment_status: str = "NOT_RUN"
+    ai_evidence_ids: List[str] = Field(default_factory=list)
+    ai_uncertainty: Optional[str] = None
+    ai_model_version: Optional[str] = None
+    ai_findings: List[Dict[str, Any]] = Field(default_factory=list)
+    created_at: str
+
+
+class EvidenceReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["APPROVED", "REJECTED", "NEEDS_MORE_EVIDENCE"]
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
+# --- Policy Admin Dashboard (Single Schema V1-V4) ---
+
+class PolicyDemoResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal["RESET_DEMO_POLICY"]

@@ -1,0 +1,3351 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "HackFusion 4 Agentic Grievance Redressal API",
+    "description": "Multilingual citizen grievance intake, RAG precedent retrieval, safety policy gate, and officer redressal portal.",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Root",
+        "operationId": "root__get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Health Check",
+        "operationId": "health_check_api_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/stats": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Public Stats",
+        "description": "Public aggregate counts compatible with frontend/js/app.js.",
+        "operationId": "public_stats_api_stats_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/signup": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Signup",
+        "operationId": "signup_api_auth_signup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignupAcceptedResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/verify": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Verify Citizen",
+        "operationId": "verify_citizen_api_auth_verify_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CitizenVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Login",
+        "operationId": "login_api_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/invitations": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create Staff Invitation",
+        "operationId": "create_staff_invitation_api_auth_invitations_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StaffInvitationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffInvitationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/invitations/accept": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Accept Staff Invitation",
+        "operationId": "accept_staff_invitation_api_auth_invitations_accept_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptInvitationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/staff/invitations/{invitation_id}/revoke": {
+      "post": {
+        "tags": [
+          "Staff Management"
+        ],
+        "summary": "Revoke Staff Invitation",
+        "operationId": "revoke_staff_invitation_api_staff_invitations__invitation_id__revoke_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Invitation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvitationRevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/staff/invitations/{invitation_id}/resend": {
+      "post": {
+        "tags": [
+          "Staff Management"
+        ],
+        "summary": "Resend Staff Invitation",
+        "operationId": "resend_staff_invitation_api_staff_invitations__invitation_id__resend_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Invitation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffInvitationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/staff/{user_id}/disable": {
+      "post": {
+        "tags": [
+          "Staff Management"
+        ],
+        "summary": "Disable Staff Account",
+        "operationId": "disable_staff_account_api_staff__user_id__disable_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "User Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StaffDisableRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Logout",
+        "operationId": "logout_api_auth_logout_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/categories": {
+      "get": {
+        "tags": [
+          "Categories"
+        ],
+        "summary": "List Categories",
+        "operationId": "list_categories_api_categories_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CategoryItem"
+                  },
+                  "type": "array",
+                  "title": "Response List Categories Api Categories Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/grievances/draft": {
+      "post": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "Draft Grievance",
+        "operationId": "draft_grievance_api_grievances_draft_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrievanceDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrievanceDraftResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/grievances/draft/audio": {
+      "post": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "Draft Grievance Audio",
+        "operationId": "draft_grievance_audio_api_grievances_draft_audio_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_draft_grievance_audio_api_grievances_draft_audio_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioDraftResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/grievances/submit": {
+      "post": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "Submit Grievance",
+        "operationId": "submit_grievance_api_grievances_submit_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrievanceSubmitRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrievanceSubmitResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/grievances/my": {
+      "get": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "My Grievances",
+        "operationId": "my_grievances_api_grievances_my_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CitizenTicketListResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/grievances/{grievance_id}": {
+      "get": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "Get Grievance Detail",
+        "operationId": "get_grievance_detail_api_grievances__grievance_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grievance_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grievance Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/grievances/{grievance_id}/dispute": {
+      "post": {
+        "tags": [
+          "Grievances"
+        ],
+        "summary": "Dispute Grievance",
+        "operationId": "dispute_grievance_api_grievances__grievance_id__dispute_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grievance_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grievance Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisputeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/grievances/drafts": {
+      "post": {
+        "tags": [
+          "Drafts & Media"
+        ],
+        "summary": "Create Citizen Draft",
+        "operationId": "create_citizen_draft_api_grievances_drafts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/grievances/drafts/{draft_id}/images": {
+      "post": {
+        "tags": [
+          "Drafts & Media"
+        ],
+        "summary": "Upload Draft Image",
+        "operationId": "upload_draft_image_api_grievances_drafts__draft_id__images_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "draft_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Draft Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_draft_image_api_grievances_drafts__draft_id__images_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAcceptedResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/grievances/{grievance_id}/images": {
+      "post": {
+        "tags": [
+          "Drafts & Media"
+        ],
+        "summary": "Upload Case Image",
+        "operationId": "upload_case_image_api_grievances__grievance_id__images_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grievance_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grievance Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_case_image_api_grievances__grievance_id__images_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAcceptedResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/attachments/{attachment_id}": {
+      "get": {
+        "tags": [
+          "Drafts & Media"
+        ],
+        "summary": "Get Attachment Metadata",
+        "operationId": "get_attachment_metadata_api_attachments__attachment_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentMetadataResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/attachments/{attachment_id}/content": {
+      "get": {
+        "tags": [
+          "Drafts & Media"
+        ],
+        "summary": "Get Attachment Preview Content",
+        "operationId": "get_attachment_preview_content_api_attachments__attachment_id__content_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/officer/tickets/{grievance_id}/evidence": {
+      "post": {
+        "tags": [
+          "Evidence & Review"
+        ],
+        "summary": "Submit Ticket Evidence",
+        "operationId": "submit_ticket_evidence_api_officer_tickets__grievance_id__evidence_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grievance_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grievance Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidenceLinkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/officer/evidence/{ev_id}/review": {
+      "patch": {
+        "tags": [
+          "Evidence & Review"
+        ],
+        "summary": "Review Ticket Evidence",
+        "operationId": "review_ticket_evidence_api_officer_evidence__ev_id__review_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ev_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Ev Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidenceReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/officer/tickets": {
+      "get": {
+        "tags": [
+          "Officer"
+        ],
+        "summary": "List Officer Tickets",
+        "operationId": "list_officer_tickets_api_officer_tickets_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "taluka",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Taluka"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Priority"
+            }
+          },
+          {
+            "name": "department",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Department"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficerTicketListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/officer/tickets/{grievance_id}": {
+      "patch": {
+        "tags": [
+          "Officer"
+        ],
+        "summary": "Update Officer Ticket",
+        "operationId": "update_officer_ticket_api_officer_tickets__grievance_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grievance_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grievance Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfficerTicketUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficerTicketUpdateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/webhooks/logs": {
+      "get": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "List Webhook Logs",
+        "operationId": "list_webhook_logs_api_webhooks_logs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WebhookLogItem"
+                  },
+                  "type": "array",
+                  "title": "Response List Webhook Logs Api Webhooks Logs Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/mock-webhook-receiver": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Mock Webhook Receiver",
+        "operationId": "mock_webhook_receiver_api_mock_webhook_receiver_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/webhooks/mock-receiver": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Mock Webhook Receiver",
+        "operationId": "mock_webhook_receiver_api_webhooks_mock_receiver_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AcceptInvitationRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 16,
+            "title": "Token"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 10,
+            "title": "Password"
+          },
+          "mfa_secret": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 16,
+            "title": "Mfa Secret"
+          },
+          "totp_code": {
+            "type": "string",
+            "maxLength": 6,
+            "minLength": 6,
+            "title": "Totp Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "token",
+          "name",
+          "password",
+          "mfa_secret",
+          "totp_code"
+        ],
+        "title": "AcceptInvitationRequest"
+      },
+      "AttachmentAcceptedResponse": {
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "title": "Attachment Id"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose"
+          },
+          "scan_status": {
+            "type": "string",
+            "title": "Scan Status"
+          },
+          "validated_mime": {
+            "type": "string",
+            "title": "Validated Mime"
+          },
+          "byte_size": {
+            "type": "integer",
+            "title": "Byte Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "attachment_id",
+          "purpose",
+          "scan_status",
+          "validated_mime",
+          "byte_size"
+        ],
+        "title": "AttachmentAcceptedResponse"
+      },
+      "AttachmentMetadataResponse": {
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "title": "Attachment Id"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose"
+          },
+          "scan_status": {
+            "type": "string",
+            "title": "Scan Status"
+          },
+          "validated_mime": {
+            "type": "string",
+            "title": "Validated Mime"
+          },
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          },
+          "byte_size": {
+            "type": "integer",
+            "title": "Byte Size"
+          },
+          "repair_cycle": {
+            "type": "integer",
+            "title": "Repair Cycle"
+          },
+          "location_reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location Reference"
+          },
+          "landmark_confirmed": {
+            "type": "boolean",
+            "title": "Landmark Confirmed",
+            "default": false
+          },
+          "preview_available": {
+            "type": "boolean",
+            "title": "Preview Available",
+            "default": false
+          },
+          "uploaded_at": {
+            "type": "string",
+            "title": "Uploaded At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "attachment_id",
+          "purpose",
+          "scan_status",
+          "validated_mime",
+          "width",
+          "height",
+          "byte_size",
+          "repair_cycle",
+          "uploaded_at"
+        ],
+        "title": "AttachmentMetadataResponse"
+      },
+      "AudioDraftResponse": {
+        "properties": {
+          "masked_text": {
+            "type": "string",
+            "title": "Masked Text"
+          },
+          "category_id": {
+            "type": "string",
+            "title": "Category Id"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "priority": {
+            "type": "string",
+            "title": "Priority"
+          },
+          "estimated_sla_hours": {
+            "type": "integer",
+            "title": "Estimated Sla Hours"
+          },
+          "duplicate_cluster_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Cluster Id"
+          },
+          "duplicate_count": {
+            "type": "integer",
+            "title": "Duplicate Count",
+            "default": 1
+          },
+          "suggested_sop": {
+            "type": "string",
+            "title": "Suggested Sop",
+            "default": ""
+          },
+          "similar_cases": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarCaseSchema"
+            },
+            "type": "array",
+            "title": "Similar Cases"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "urgency": {
+            "type": "string",
+            "title": "Urgency",
+            "default": "Medium"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence",
+            "default": 0.0
+          },
+          "detected_language": {
+            "type": "string",
+            "title": "Detected Language",
+            "default": "English"
+          },
+          "missing_details": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Details"
+          },
+          "requires_citizen_confirmation": {
+            "type": "boolean",
+            "title": "Requires Citizen Confirmation",
+            "default": true
+          },
+          "ai_offline": {
+            "type": "boolean",
+            "title": "Ai Offline",
+            "default": false
+          },
+          "draft_source": {
+            "type": "string",
+            "title": "Draft Source",
+            "default": "gemini"
+          },
+          "ai_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ai Warning"
+          },
+          "secondary_category_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Category Id"
+          },
+          "transcript": {
+            "type": "string",
+            "title": "Transcript",
+            "default": ""
+          },
+          "transcription_source": {
+            "type": "string",
+            "title": "Transcription Source",
+            "default": "gemini"
+          }
+        },
+        "type": "object",
+        "required": [
+          "masked_text",
+          "category_id",
+          "department",
+          "taluka",
+          "summary",
+          "priority",
+          "estimated_sla_hours"
+        ],
+        "title": "AudioDraftResponse"
+      },
+      "AuthResponse": {
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "title": "Access Token"
+          },
+          "token_type": {
+            "type": "string",
+            "title": "Token Type",
+            "default": "bearer"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "identifier": {
+            "type": "string",
+            "title": "Identifier"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "district": {
+            "type": "string",
+            "title": "District",
+            "default": "Nanded"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "access_token",
+          "role",
+          "identifier",
+          "name",
+          "taluka"
+        ],
+        "title": "AuthResponse"
+      },
+      "Body_draft_grievance_audio_api_grievances_draft_audio_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "language": {
+            "type": "string",
+            "title": "Language",
+            "default": "en"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka",
+            "default": "Nanded"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_draft_grievance_audio_api_grievances_draft_audio_post"
+      },
+      "Body_upload_case_image_api_grievances__grievance_id__images_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": "ISSUE"
+          },
+          "rev": {
+            "type": "integer",
+            "title": "Rev"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "location_reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location Reference"
+          },
+          "landmark_confirmed": {
+            "type": "boolean",
+            "title": "Landmark Confirmed",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "file",
+          "rev"
+        ],
+        "title": "Body_upload_case_image_api_grievances__grievance_id__images_post"
+      },
+      "Body_upload_draft_image_api_grievances_drafts__draft_id__images_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_upload_draft_image_api_grievances_drafts__draft_id__images_post"
+      },
+      "CategoryItem": {
+        "properties": {
+          "category_id": {
+            "type": "string",
+            "title": "Category Id"
+          },
+          "category_name": {
+            "type": "string",
+            "title": "Category Name"
+          },
+          "subcategory_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subcategory Name"
+          },
+          "department_id": {
+            "type": "string",
+            "title": "Department Id"
+          },
+          "department_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Name"
+          },
+          "sla_days": {
+            "type": "integer",
+            "title": "Sla Days"
+          },
+          "sensitive": {
+            "type": "boolean",
+            "title": "Sensitive"
+          },
+          "identity_hiding": {
+            "type": "boolean",
+            "title": "Identity Hiding"
+          },
+          "default_priority": {
+            "type": "string",
+            "title": "Default Priority"
+          },
+          "auto_resolve_eligible": {
+            "type": "boolean",
+            "title": "Auto Resolve Eligible"
+          },
+          "policy_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "category_id",
+          "category_name",
+          "department_id",
+          "sla_days",
+          "sensitive",
+          "identity_hiding",
+          "default_priority",
+          "auto_resolve_eligible"
+        ],
+        "title": "CategoryItem"
+      },
+      "CitizenTicketItem": {
+        "properties": {
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "masked_text": {
+            "type": "string",
+            "title": "Masked Text"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "priority": {
+            "type": "string",
+            "title": "Priority"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "sla_deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sla Deadline"
+          },
+          "resolution_notes": {
+            "type": "string",
+            "title": "Resolution Notes",
+            "default": ""
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "grievance_id",
+          "summary",
+          "masked_text",
+          "department",
+          "taluka",
+          "priority",
+          "status",
+          "created_at"
+        ],
+        "title": "CitizenTicketItem"
+      },
+      "CitizenTicketListResponse": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "tickets": {
+            "items": {
+              "$ref": "#/components/schemas/CitizenTicketItem"
+            },
+            "type": "array",
+            "title": "Tickets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "tickets"
+        ],
+        "title": "CitizenTicketListResponse"
+      },
+      "CitizenVerifyRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 16,
+            "title": "Token"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "title": "CitizenVerifyRequest"
+      },
+      "DisputeRequest": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 3,
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "DisputeRequest"
+      },
+      "DraftCreateRequest": {
+        "properties": {
+          "raw_text": {
+            "type": "string",
+            "maxLength": 5000,
+            "title": "Raw Text",
+            "default": ""
+          },
+          "category_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
+          "taluka": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Taluka",
+            "default": "Nanded"
+          },
+          "locality": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "answers_json": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Answers Json"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "DraftCreateRequest"
+      },
+      "DraftResponse": {
+        "properties": {
+          "draft_id": {
+            "type": "string",
+            "title": "Draft Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality"
+          },
+          "category_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
+          "raw_text": {
+            "type": "string",
+            "title": "Raw Text"
+          },
+          "rev": {
+            "type": "integer",
+            "title": "Rev"
+          },
+          "attachment_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Attachment Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "draft_id",
+          "status",
+          "taluka",
+          "locality",
+          "raw_text",
+          "rev"
+        ],
+        "title": "DraftResponse"
+      },
+      "EvidenceLinkRequest": {
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Rev"
+          },
+          "baseline_attachment_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Attachment Id"
+          },
+          "after_attachment_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Attachment Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "work_note": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Work Note",
+            "default": ""
+          },
+          "landmark_confirmed": {
+            "type": "boolean",
+            "title": "Landmark Confirmed",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "rev"
+        ],
+        "title": "EvidenceLinkRequest"
+      },
+      "EvidenceResponse": {
+        "properties": {
+          "evidence_id": {
+            "type": "string",
+            "title": "Evidence Id"
+          },
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "repair_cycle": {
+            "type": "integer",
+            "title": "Repair Cycle"
+          },
+          "evidence_mode": {
+            "type": "string",
+            "title": "Evidence Mode"
+          },
+          "baseline_attachment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Attachment Id"
+          },
+          "after_attachment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Attachment Id"
+          },
+          "work_note": {
+            "type": "string",
+            "title": "Work Note"
+          },
+          "landmark_confirmed": {
+            "type": "boolean",
+            "title": "Landmark Confirmed"
+          },
+          "uncertainty_flags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Uncertainty Flags"
+          },
+          "review_decision": {
+            "type": "string",
+            "title": "Review Decision"
+          },
+          "reviewer_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewer User Id"
+          },
+          "review_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Reason"
+          },
+          "reviewed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed At"
+          },
+          "ai_assessment_status": {
+            "type": "string",
+            "title": "Ai Assessment Status",
+            "default": "NOT_RUN"
+          },
+          "ai_evidence_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Ai Evidence Ids"
+          },
+          "ai_uncertainty": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ai Uncertainty"
+          },
+          "ai_model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ai Model Version"
+          },
+          "ai_findings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Ai Findings"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "evidence_id",
+          "grievance_id",
+          "repair_cycle",
+          "evidence_mode",
+          "work_note",
+          "landmark_confirmed",
+          "review_decision",
+          "created_at"
+        ],
+        "title": "EvidenceResponse"
+      },
+      "EvidenceReviewRequest": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "APPROVED",
+              "REJECTED",
+              "NEEDS_MORE_EVIDENCE"
+            ],
+            "title": "Decision"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 3,
+            "title": "Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "decision",
+          "reason"
+        ],
+        "title": "EvidenceReviewRequest"
+      },
+      "GrievanceDraftRequest": {
+        "properties": {
+          "raw_text": {
+            "type": "string",
+            "maxLength": 5000,
+            "minLength": 3,
+            "title": "Raw Text"
+          },
+          "language": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Language",
+            "default": "en"
+          },
+          "taluka": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Taluka",
+            "default": "Nanded"
+          }
+        },
+        "type": "object",
+        "required": [
+          "raw_text"
+        ],
+        "title": "GrievanceDraftRequest"
+      },
+      "GrievanceDraftResponse": {
+        "properties": {
+          "masked_text": {
+            "type": "string",
+            "title": "Masked Text"
+          },
+          "category_id": {
+            "type": "string",
+            "title": "Category Id"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "priority": {
+            "type": "string",
+            "title": "Priority"
+          },
+          "estimated_sla_hours": {
+            "type": "integer",
+            "title": "Estimated Sla Hours"
+          },
+          "duplicate_cluster_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Cluster Id"
+          },
+          "duplicate_count": {
+            "type": "integer",
+            "title": "Duplicate Count",
+            "default": 1
+          },
+          "suggested_sop": {
+            "type": "string",
+            "title": "Suggested Sop",
+            "default": ""
+          },
+          "similar_cases": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarCaseSchema"
+            },
+            "type": "array",
+            "title": "Similar Cases"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "urgency": {
+            "type": "string",
+            "title": "Urgency",
+            "default": "Medium"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence",
+            "default": 0.0
+          },
+          "detected_language": {
+            "type": "string",
+            "title": "Detected Language",
+            "default": "English"
+          },
+          "missing_details": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Details"
+          },
+          "requires_citizen_confirmation": {
+            "type": "boolean",
+            "title": "Requires Citizen Confirmation",
+            "default": true
+          },
+          "ai_offline": {
+            "type": "boolean",
+            "title": "Ai Offline",
+            "default": false
+          },
+          "draft_source": {
+            "type": "string",
+            "title": "Draft Source",
+            "default": "gemini"
+          },
+          "ai_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ai Warning"
+          },
+          "secondary_category_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Category Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "masked_text",
+          "category_id",
+          "department",
+          "taluka",
+          "summary",
+          "priority",
+          "estimated_sla_hours"
+        ],
+        "title": "GrievanceDraftResponse"
+      },
+      "GrievanceSubmitRequest": {
+        "properties": {
+          "raw_text": {
+            "type": "string",
+            "maxLength": 5000,
+            "minLength": 3,
+            "title": "Raw Text"
+          },
+          "masked_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Masked Text"
+          },
+          "category_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Category Id"
+          },
+          "department": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Taluka"
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Summary"
+          },
+          "priority": {
+            "type": "string",
+            "maxLength": 20,
+            "title": "Priority",
+            "default": "MEDIUM"
+          },
+          "estimated_sla_hours": {
+            "type": "integer",
+            "maximum": 2400.0,
+            "minimum": 1.0,
+            "title": "Estimated Sla Hours",
+            "default": 72
+          },
+          "duplicate_cluster_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Cluster Id"
+          },
+          "suggested_sop": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Sop"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language",
+            "default": "English"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "draft_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "raw_text",
+          "category_id",
+          "department",
+          "taluka",
+          "summary"
+        ],
+        "title": "GrievanceSubmitRequest"
+      },
+      "GrievanceSubmitResponse": {
+        "properties": {
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "priority": {
+            "type": "string",
+            "title": "Priority"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "sla_deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sla Deadline"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "grievance_id",
+          "status",
+          "priority",
+          "department",
+          "taluka",
+          "created_at",
+          "message"
+        ],
+        "title": "GrievanceSubmitResponse"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "service": {
+            "type": "string",
+            "title": "Service"
+          },
+          "docs": {
+            "type": "string",
+            "title": "Docs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "service",
+          "docs"
+        ],
+        "title": "HealthResponse"
+      },
+      "InvitationRevokeRequest": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 3,
+            "title": "Reason",
+            "default": "Revoked by manager"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "InvitationRevokeRequest"
+      },
+      "LoginRequest": {
+        "properties": {
+          "identifier": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Identifier"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "CITIZEN",
+                  "OFFICER",
+                  "DUTY_OFFICER",
+                  "SUPERVISOR",
+                  "SENIOR_OFFICER",
+                  "POLICY_ADMIN"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "secret": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Secret"
+          },
+          "totp_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 6,
+                "minLength": 6
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "identifier",
+          "secret"
+        ],
+        "title": "LoginRequest"
+      },
+      "OfficerTicketItem": {
+        "properties": {
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "citizen_name": {
+            "type": "string",
+            "title": "Citizen Name"
+          },
+          "citizen_mobile": {
+            "type": "string",
+            "title": "Citizen Mobile"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "masked_text": {
+            "type": "string",
+            "title": "Masked Text"
+          },
+          "category_id": {
+            "type": "string",
+            "title": "Category Id"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department"
+          },
+          "taluka": {
+            "type": "string",
+            "title": "Taluka"
+          },
+          "locality": {
+            "type": "string",
+            "title": "Locality",
+            "default": "Unspecified"
+          },
+          "priority": {
+            "type": "string",
+            "title": "Priority"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "duplicate_cluster_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Cluster Id"
+          },
+          "suggested_sop": {
+            "type": "string",
+            "title": "Suggested Sop",
+            "default": ""
+          },
+          "sla_deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sla Deadline"
+          },
+          "resolution_notes": {
+            "type": "string",
+            "title": "Resolution Notes",
+            "default": ""
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "rag_indexed": {
+            "type": "boolean",
+            "title": "Rag Indexed",
+            "default": false
+          },
+          "sla_breach_risk": {
+            "type": "boolean",
+            "title": "Sla Breach Risk",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "grievance_id",
+          "citizen_name",
+          "citizen_mobile",
+          "summary",
+          "masked_text",
+          "category_id",
+          "department",
+          "taluka",
+          "priority",
+          "status",
+          "created_at"
+        ],
+        "title": "OfficerTicketItem"
+      },
+      "OfficerTicketListResponse": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "tickets": {
+            "items": {
+              "$ref": "#/components/schemas/OfficerTicketItem"
+            },
+            "type": "array",
+            "title": "Tickets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "tickets"
+        ],
+        "title": "OfficerTicketListResponse"
+      },
+      "OfficerTicketUpdateRequest": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "IN_PROGRESS",
+              "RESOLVED",
+              "HUMAN_REVIEW",
+              "CLOSED"
+            ],
+            "title": "Status"
+          },
+          "resolution_notes": {
+            "type": "string",
+            "title": "Resolution Notes",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "OfficerTicketUpdateRequest"
+      },
+      "OfficerTicketUpdateResponse": {
+        "properties": {
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "resolution_notes": {
+            "type": "string",
+            "title": "Resolution Notes"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "rag_indexed": {
+            "type": "boolean",
+            "title": "Rag Indexed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "grievance_id",
+          "status",
+          "resolution_notes",
+          "updated_at",
+          "rag_indexed"
+        ],
+        "title": "OfficerTicketUpdateResponse"
+      },
+      "SignupAcceptedResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": "verification_pending"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "title": "SignupAcceptedResponse"
+      },
+      "SignupRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "mobile_number": {
+            "type": "string",
+            "maxLength": 15,
+            "minLength": 10,
+            "title": "Mobile Number"
+          },
+          "taluka": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Taluka",
+            "default": "Nanded"
+          },
+          "secret": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 4,
+            "title": "Secret"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "mobile_number",
+          "secret"
+        ],
+        "title": "SignupRequest"
+      },
+      "SimilarCaseSchema": {
+        "properties": {
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "similarity_score": {
+            "type": "number",
+            "title": "Similarity Score"
+          },
+          "resolution_text": {
+            "type": "string",
+            "title": "Resolution Text"
+          },
+          "resolution_days": {
+            "type": "number",
+            "title": "Resolution Days",
+            "default": 3.0
+          }
+        },
+        "type": "object",
+        "required": [
+          "grievance_id",
+          "similarity_score",
+          "resolution_text"
+        ],
+        "title": "SimilarCaseSchema"
+      },
+      "StaffDisableRequest": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 3,
+            "title": "Reason"
+          },
+          "reassign_to_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reassign To User Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "StaffDisableRequest"
+      },
+      "StaffInvitationRequest": {
+        "properties": {
+          "contact": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 3,
+            "title": "Contact"
+          },
+          "district": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "District"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Id"
+          },
+          "taluka": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Taluka"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "contact"
+        ],
+        "title": "StaffInvitationRequest"
+      },
+      "StaffInvitationResponse": {
+        "properties": {
+          "invitation_id": {
+            "type": "string",
+            "title": "Invitation Id"
+          },
+          "target_role": {
+            "type": "string",
+            "title": "Target Role"
+          },
+          "district": {
+            "type": "string",
+            "title": "District"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Id"
+          },
+          "taluka": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Taluka"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "invitation_id",
+          "target_role",
+          "district",
+          "status",
+          "expires_at"
+        ],
+        "title": "StaffInvitationResponse"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "WebhookLogItem": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "grievance_id": {
+            "type": "string",
+            "title": "Grievance Id"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type"
+          },
+          "target_url": {
+            "type": "string",
+            "title": "Target Url"
+          },
+          "channel": {
+            "type": "string",
+            "title": "Channel"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload"
+          },
+          "status_code": {
+            "type": "integer",
+            "title": "Status Code"
+          },
+          "delivery_status": {
+            "type": "string",
+            "title": "Delivery Status"
+          },
+          "response_body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Body"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "title": "Attempt Count"
+          },
+          "signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signature"
+          },
+          "timestamp": {
+            "type": "string",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "grievance_id",
+          "event_type",
+          "target_url",
+          "channel",
+          "status_code",
+          "delivery_status",
+          "attempt_count",
+          "timestamp"
+        ],
+        "title": "WebhookLogItem"
+      }
+    },
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  }
+}

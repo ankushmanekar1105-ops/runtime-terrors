@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -22,19 +24,24 @@ from fastapi import (
     FastAPI,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response as RawResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.agents import (
     find_duplicate_cluster,
+    is_c030_sensitive,
+    local_advisor,
     log_ai_action,
     mask_pii,
     run_action_dispatcher,
@@ -43,47 +50,92 @@ from app.agents import (
     run_rag_agent,
 )
 from app.database import (
+    AccountAuditEvent,
+    Attachment,
     AuditLog,
     CategoryMaster,
+    CitizenDraft,
+    CitizenVerificationToken,
     DepartmentDirectory,
+    EvidenceReviewHistory,
+    EvidenceSubmission,
     GrievanceTicket,
+    IS_SQLITE,
+    ManagerAssignment,
+    PolicyImpactLog,
+    PolicyRejectionLog,
+    PolicySnapshot,
     RagCase,
+    RateLimitBucket,
     SessionLocal,
+    StaffInvitation,
+    StaffInvitationInbox,
     User,
     WebhookLog,
+    engine,
     format_iso,
     get_db,
     init_db_and_load_csvs,
     utcnow,
 )
+from app.manage import sync_hf_principal_if_present
+from app.media_service import (
+    MAX_IMAGE_BYTES,
+    MAX_ISSUE_IMAGES_PER_CASE,
+    MediaValidationError,
+    read_private_object,
+    store_private_object,
+    strip_image_metadata,
+    validate_and_inspect_image,
+)
 from app.rag_store import index_historical_grievances, persist_and_index_rag_case
 from app.schemas import (
+    AcceptInvitationRequest,
+    AttachmentAcceptedResponse,
+    AttachmentMetadataResponse,
     AudioDraftResponse,
     AuthResponse,
     CategoryItem,
     CitizenTicketItem,
     CitizenTicketListResponse,
+    CitizenVerifyRequest,
     DisputeRequest,
+    DraftCreateRequest,
+    DraftResponse,
+    EvidenceLinkRequest,
+    EvidenceResponse,
+    EvidenceReviewRequest,
     GrievanceDraftRequest,
     GrievanceDraftResponse,
     GrievanceSubmitRequest,
     GrievanceSubmitResponse,
     HealthResponse,
+    InvitationRevokeRequest,
     LoginRequest,
     OfficerTicketItem,
     OfficerTicketListResponse,
     OfficerTicketUpdateRequest,
     OfficerTicketUpdateResponse,
+    PolicyDemoResetRequest,
+    SignupAcceptedResponse,
     SignupRequest,
     SimilarCaseSchema,
+    StaffDisableRequest,
+    StaffInvitationRequest,
+    StaffInvitationResponse,
     WebhookLogItem,
 )
 from app.security import (
     create_access_token,
+    decrypt_mfa_secret,
     decode_access_token,
+    digest_token,
+    encrypt_mfa_secret,
+    generate_opaque_token,
     generate_salt,
     hash_secret,
     verify_secret,
+    verify_totp,
 )
 
 logging.basicConfig(
@@ -185,10 +237,152 @@ def get_current_user(
     except (TypeError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject.")
 
-    user = db.query(User).filter(User.id == user_id, User.is_active == True).first()  # noqa: E712
+    user = db.query(User).filter(User.id == user_id, User.is_active == True, User.is_verified == True).first()  # noqa: E712
     if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account not found or inactive.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive credentials.")
+    token_sv = claims.get("sv")
+    if token_sv is not None and int(token_sv) != int(user.session_version or 1):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been revoked.")
     return user
+
+
+def _effective_role(role: str) -> str:
+    return "DUTY_OFFICER" if role == "OFFICER" else role
+
+
+_STAFF_ROLES = {"DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"}
+_REVIEWER_ROLES = {"SUPERVISOR", "SENIOR_OFFICER"}
+_INVITE_TARGET_BY_ROLE = {
+    "POLICY_ADMIN": "SENIOR_OFFICER",
+    "SENIOR_OFFICER": "SUPERVISOR",
+    "SUPERVISOR": "DUTY_OFFICER",
+}
+
+
+def _check_rate_limit(db: Session, bucket_key: str, limit: int) -> None:
+    window = int(time.time() // 60)
+    row = (
+        db.query(RateLimitBucket)
+        .filter(RateLimitBucket.bucket_key == bucket_key, RateLimitBucket.window_minute == window)
+        .first()
+    )
+    if row is None:
+        db.add(RateLimitBucket(bucket_key=bucket_key, window_minute=window, count=1))
+        db.commit()
+        return
+    row.count = int(row.count) + 1
+    db.commit()
+    if row.count > limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Please retry shortly.",
+            headers={"Retry-After": "60"},
+        )
+
+
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "unknown")[:64]
+
+
+def _record_account_audit(
+    db: Session,
+    event_type: str,
+    *,
+    actor_user_id: Optional[int] = None,
+    actor_label: str = "SYSTEM",
+    target_user_id: Optional[int] = None,
+    invitation_id: Optional[str] = None,
+    detail: str = "",
+) -> None:
+    db.add(
+        AccountAuditEvent(
+            event_type=event_type,
+            actor_user_id=actor_user_id,
+            actor_label=actor_label,
+            target_user_id=target_user_id,
+            invitation_id=invitation_id,
+            detail=mask_pii(detail)[:500],
+        )
+    )
+
+
+def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket) -> bool:
+    role = _effective_role(user.role)
+    if role == "SENIOR_OFFICER":
+        return True
+    if role in ("DUTY_OFFICER", "SUPERVISOR"):
+        if user.taluka and ticket.taluka and user.taluka.lower() != ticket.taluka.lower():
+            return False
+        if user.department_id and ticket.department_id and user.department_id != ticket.department_id:
+            return False
+        return True
+    return False
+
+
+def _utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_verified_extension_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> int:
+    """Verify JWT and confirm active user, releasing the DB connection immediately.
+
+    Prevents holding two simultaneous pool checkouts during extension transactions.
+    """
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please provide a Bearer token.",
+        )
+    try:
+        claims = decode_access_token(credentials.credentials)
+        user_id = int(claims["sub"])
+        token_sv = claims.get("sv")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(User.id, User.session_version)
+            .filter(User.id == user_id, User.is_active == True, User.is_verified == True)  # noqa: E712
+            .first()
+        )
+    finally:
+        db.close()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive credentials.")
+    if token_sv is not None and int(token_sv) != int(row[1] or 1):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been revoked.")
+    return int(row[0])
+
+
+def _legacy_evidence_fail_closed(_case, _evidence) -> bool:
+    """Fail-closed until authoritative V1/V2 legacy evidence rules are wired."""
+    return False
+
+
+# Mount Runtime Terrors isolated extension staging API when running on PostgreSQL.
+if not IS_SQLITE:
+    from app.extensions.integration import install as install_extensions
+
+    install_extensions(
+        app,
+        engine=engine,
+        current_user=get_verified_extension_user,
+        user_id=lambda uid: uid,
+        sensitive_override=is_c030_sensitive,
+        legacy_evidence=_legacy_evidence_fail_closed,
+        local_advisor=local_advisor,
+    )
+    logger.info("Mounted /extensions staging API on synchronous postgresql+psycopg engine.")
+else:
+    logger.info("Skipping /extensions mount (requires PostgreSQL; currently running on SQLite).")
 
 
 def require_citizen(user: User = Depends(get_current_user)) -> User:
@@ -198,8 +392,26 @@ def require_citizen(user: User = Depends(get_current_user)) -> User:
 
 
 def require_officer(user: User = Depends(get_current_user)) -> User:
-    if user.role != "OFFICER":
+    if _effective_role(user.role) not in _STAFF_ROLES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Officer access required.")
+    return user
+
+
+def require_reviewer(user: User = Depends(get_current_user)) -> User:
+    if _effective_role(user.role) not in _REVIEWER_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Supervisor or Senior Officer access required.")
+    return user
+
+
+def require_manager(user: User = Depends(get_current_user)) -> User:
+    if _effective_role(user.role) not in _INVITE_TARGET_BY_ROLE:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Authorized manager role required.")
+    return user
+
+
+def require_policy_admin(user: User = Depends(get_current_user)) -> User:
+    if _effective_role(user.role) != "POLICY_ADMIN":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Policy Admin access required.")
     return user
 
 
@@ -347,68 +559,131 @@ def public_stats(db: Session = Depends(get_db)):
     }
 
 
-# --- Auth ---
+# --- Auth (4 Core Operations for 5 Roles + Staff Lifecycle Management) ---
 
-@app.post("/api/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED, tags=["Auth"])
-def signup(req: SignupRequest, db: Session = Depends(get_db)):
+@app.post("/api/auth/signup", response_model=SignupAcceptedResponse, status_code=status.HTTP_202_ACCEPTED, tags=["Auth"])
+def signup(req: SignupRequest, request: Request, db: Session = Depends(get_db)):
+    ip = _client_ip(request)
     mobile = re.sub(r"\D", "", req.mobile_number)
+    _check_rate_limit(db, f"signup:ip:{ip}", 20)
+    _check_rate_limit(db, f"signup:id:{mobile}", 5)
+
     if len(mobile) != 10:
         raise HTTPException(status_code=400, detail="Mobile number must be exactly 10 digits.")
     if not re.fullmatch(r"\d{4}", req.secret.strip()):
         raise HTTPException(status_code=400, detail="PIN must be exactly 4 digits.")
-    if db.query(User).filter(User.mobile_number == mobile).first():
-        raise HTTPException(status_code=400, detail="Mobile number is already registered.")
+
+    generic_msg = "If these details are eligible, verification instructions have been sent."
+    existing = db.query(User).filter(User.mobile_number == mobile).first()
+    if existing:
+        # Never disclose account existence or silently overwrite/promote.
+        _record_account_audit(
+            db,
+            "SIGNUP_DUPLICATE_SUPPRESSED",
+            target_user_id=existing.id,
+            detail="Duplicate citizen registration suppressed without disclosure.",
+        )
+        db.commit()
+        return SignupAcceptedResponse(status="verification_pending", message=generic_msg)
 
     salt = generate_salt()
     user = User(
-        role="CITIZEN",
+        role="CITIZEN",  # Server-enforced; request schema forbids role/admin/manager/scope.
         mobile_number=mobile,
         email=None,
         name=req.name.strip(),
+        district="Nanded",
+        department_id=None,
         taluka=(req.taluka or "Nanded").strip(),
         salt=salt,
         password_hash=hash_secret(req.secret.strip(), salt),
         is_active=True,
+        is_verified=False,
+        mfa_enabled=False,
+        session_version=1,
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    db.flush()
 
-    token = create_access_token(
-        user_id=user.id,
-        role=user.role,
-        identifier=mobile,
-        name=user.name,
-        taluka=user.taluka,
+    raw_tok, tok_digest = generate_opaque_token()
+    db.add(
+        CitizenVerificationToken(
+            user_id=user.id,
+            token_digest=tok_digest,
+            expires_at=utcnow() + timedelta(hours=24),
+        )
     )
-    return AuthResponse(
-        access_token=token,
-        token_type="bearer",
-        role=user.role,
-        identifier=mobile,
-        name=user.name,
-        taluka=user.taluka,
+    db.add(
+        StaffInvitationInbox(
+            recipient_contact=mobile,
+            purpose="CITIZEN_VERIFY",
+            reference_id=str(user.id),
+            token_once=raw_tok,
+        )
     )
+    _record_account_audit(
+        db,
+        "CITIZEN_SIGNUP_PENDING",
+        target_user_id=user.id,
+        detail="Citizen registered; awaiting verification.",
+    )
+    sync_hf_principal_if_present(db, user)
+    db.commit()
+    return SignupAcceptedResponse(status="verification_pending", message=generic_msg)
+
+
+@app.post("/api/auth/verify", status_code=status.HTTP_204_NO_CONTENT, tags=["Auth"])
+def verify_citizen(req: CitizenVerifyRequest, request: Request, db: Session = Depends(get_db)):
+    _check_rate_limit(db, f"verify:ip:{_client_ip(request)}", 20)
+    digest = digest_token(req.token)
+    tok = db.query(CitizenVerificationToken).filter(CitizenVerificationToken.token_digest == digest).first()
+    now = utcnow()
+    exp = _utc_aware(tok.expires_at) if tok else None
+    now_aware = _utc_aware(now)
+    if not tok or tok.used_at is not None or (exp and exp < now_aware):
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token.")
+    user = db.query(User).filter(User.id == tok.user_id).first()
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token.")
+    tok.used_at = now
+    user.is_verified = True
+    _record_account_audit(db, "CITIZEN_VERIFIED", target_user_id=user.id, detail="Citizen verified contact.")
+    sync_hf_principal_if_present(db, user)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.post("/api/auth/login", response_model=AuthResponse, tags=["Auth"])
-def login(req: LoginRequest, db: Session = Depends(get_db)):
+def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     ident = req.identifier.strip()
-    if req.role == "CITIZEN":
-        mobile = re.sub(r"\D", "", ident)
-        user = db.query(User).filter(User.role == "CITIZEN", User.mobile_number == mobile).first()
-        if not user:
-            raise HTTPException(status_code=404, detail="Mobile number not registered.")
-        identifier_out = user.mobile_number or mobile
-    else:
-        email = ident.lower()
-        user = db.query(User).filter(User.role == "OFFICER", func.lower(User.email) == email).first()
-        if not user:
-            raise HTTPException(status_code=401, detail="Invalid officer credentials.")
-        identifier_out = user.email or email
+    _check_rate_limit(db, f"login:ip:{_client_ip(request)}", 40)
+    _check_rate_limit(db, f"login:id:{ident.lower()}", 15)
 
-    if not user.is_active or not verify_secret(req.secret.strip(), user.salt, user.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid PIN/password.")
+    if "@" in ident:
+        email = ident.lower()
+        user = db.query(User).filter(func.lower(User.email) == email).first()
+        identifier_out = user.email if user and user.email else email
+    else:
+        mobile = re.sub(r"\D", "", ident)
+        user = db.query(User).filter(User.mobile_number == mobile).first()
+        identifier_out = user.mobile_number if user and user.mobile_number else mobile
+
+    # Generic 401 on unknown, inactive, unverified, wrong password, or bad MFA.
+    generic_err = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials.")
+    if not user or not user.is_active or not user.is_verified:
+        raise generic_err
+    if not verify_secret(req.secret.strip(), user.salt, user.password_hash):
+        raise generic_err
+    if user.mfa_enabled:
+        if not req.totp_code or not verify_totp(user.mfa_secret or "", req.totp_code):
+            raise generic_err
+
+    # If client passed an optional role selector, confirm server authorization (never trust client role).
+    eff_role = _effective_role(user.role)
+    if req.role is not None:
+        requested = _effective_role(req.role)
+        if requested != eff_role:
+            raise generic_err
 
     token = create_access_token(
         user_id=user.id,
@@ -416,6 +691,9 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
         identifier=identifier_out,
         name=user.name,
         taluka=user.taluka,
+        session_version=int(user.session_version or 1),
+        district=user.district or "Nanded",
+        department_id=user.department_id,
     )
     return AuthResponse(
         access_token=token,
@@ -424,7 +702,402 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
         identifier=identifier_out,
         name=user.name,
         taluka=user.taluka,
+        district=user.district or "Nanded",
+        department_id=user.department_id,
     )
+
+
+@app.post(
+    "/api/auth/invitations",
+    response_model=StaffInvitationResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Auth"],
+)
+def create_staff_invitation(
+    req: StaffInvitationRequest,
+    request: Request,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    manager: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"invite:ip:{_client_ip(request)}", 20)
+    _check_rate_limit(db, f"invite:actor:{manager.id}", 15)
+
+    idem = (idempotency_key or "").strip()
+    try:
+        uuid.UUID(idem)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Idempotency-Key must be a valid UUID.")
+
+    existing_idem = db.query(StaffInvitation).filter(StaffInvitation.idempotency_key == idem).first()
+    if existing_idem:
+        if existing_idem.inviter_user_id != manager.id:
+            raise HTTPException(status_code=409, detail="Idempotency key conflict.")
+        return StaffInvitationResponse(
+            invitation_id=existing_idem.invitation_id,
+            target_role=existing_idem.target_role,
+            district=existing_idem.district,
+            department_id=existing_idem.department_id,
+            taluka=existing_idem.taluka,
+            status=existing_idem.status,
+            expires_at=format_iso(existing_idem.expires_at) or "",
+        )
+
+    manager_role = _effective_role(manager.role)
+    target_role = _INVITE_TARGET_BY_ROLE[manager_role]
+    contact_norm = req.contact.strip().lower()
+    if "@" not in contact_norm:
+        raise HTTPException(status_code=422, detail="Staff contact must be a valid email address.")
+    if manager.email and manager.email.lower() == contact_norm:
+        raise HTTPException(status_code=409, detail="Self-invitation is not permitted.")
+
+    # Scope enforcement derived strictly from inviter authority.
+    inv_district = manager.district or "Nanded"
+    if req.district and req.district.strip().lower() != inv_district.lower():
+        raise HTTPException(status_code=403, detail="Cross-district invitation denied.")
+
+    dept_id = (req.department_id or "").strip() or None
+    taluka = (req.taluka or "").strip() or None
+    if target_role == "SENIOR_OFFICER":
+        dept_id = None
+        taluka = inv_district
+    elif target_role == "SUPERVISOR":
+        if not dept_id or not taluka:
+            raise HTTPException(status_code=422, detail="SUPERVISOR invitation requires department_id and taluka.")
+    elif target_role == "DUTY_OFFICER":
+        if not manager.department_id or not manager.taluka:
+            raise HTTPException(status_code=403, detail="Inviting supervisor lacks assigned department/taluka.")
+        if (dept_id and dept_id != manager.department_id) or (taluka and taluka.lower() != manager.taluka.lower()):
+            raise HTTPException(status_code=403, detail="Cross-scope invitation denied.")
+        dept_id = manager.department_id
+        taluka = manager.taluka
+
+    # Reject pre-existing account silently being promoted/overwritten.
+    existing_user = db.query(User).filter(func.lower(User.email) == contact_norm).first()
+    if existing_user:
+        _record_account_audit(
+            db,
+            "INVITE_CONFLICT_EXISTING_ACCOUNT",
+            actor_user_id=manager.id,
+            target_user_id=existing_user.id,
+            detail="Invitation blocked because contact already exists; identity review required.",
+        )
+        db.commit()
+        raise HTTPException(status_code=409, detail="Contact already exists and requires identity review.")
+
+    # At most one pending invitation per identity and scope.
+    pending_dup = (
+        db.query(StaffInvitation)
+        .filter(
+            StaffInvitation.contact_normalized == contact_norm,
+            StaffInvitation.target_role == target_role,
+            StaffInvitation.district == inv_district,
+            StaffInvitation.department_id == dept_id,
+            StaffInvitation.taluka == taluka,
+            StaffInvitation.status == "PENDING",
+        )
+        .first()
+    )
+    if pending_dup:
+        raise HTTPException(status_code=409, detail="A pending invitation already exists for this identity and scope.")
+
+    inv_id = f"INV-{uuid.uuid4().hex[:16]}"
+    raw_tok, tok_digest = generate_opaque_token()
+    expires_at = utcnow() + timedelta(hours=24)
+
+    inv = StaffInvitation(
+        invitation_id=inv_id,
+        idempotency_key=idem,
+        contact_normalized=contact_norm,
+        inviter_user_id=manager.id,
+        target_role=target_role,
+        district=inv_district,
+        department_id=dept_id,
+        taluka=taluka,
+        token_digest=tok_digest,
+        status="PENDING",
+        expires_at=expires_at,
+    )
+    db.add(inv)
+    db.add(
+        StaffInvitationInbox(
+            recipient_contact=contact_norm,
+            purpose="STAFF_INVITE",
+            reference_id=inv_id,
+            token_once=raw_tok,
+        )
+    )
+    _record_account_audit(
+        db,
+        "STAFF_INVITATION_CREATED",
+        actor_user_id=manager.id,
+        actor_label=manager_role,
+        invitation_id=inv_id,
+        detail=f"Invited {target_role} for district={inv_district}, dept={dept_id}, taluka={taluka}.",
+    )
+    db.commit()
+    return StaffInvitationResponse(
+        invitation_id=inv_id,
+        target_role=target_role,
+        district=inv_district,
+        department_id=dept_id,
+        taluka=taluka,
+        status="PENDING",
+        expires_at=format_iso(expires_at) or "",
+    )
+
+
+@app.post("/api/auth/invitations/accept", status_code=status.HTTP_204_NO_CONTENT, tags=["Auth"])
+def accept_staff_invitation(
+    req: AcceptInvitationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"invite-accept:ip:{_client_ip(request)}", 20)
+    generic_err = HTTPException(status_code=400, detail="Invalid, revoked, expired, or already used invitation.")
+
+    tok_digest = digest_token(req.token)
+    query = db.query(StaffInvitation).filter(StaffInvitation.token_digest == tok_digest)
+    if not IS_SQLITE:
+        query = query.with_for_update()
+    inv = query.first()
+    if not inv or inv.status != "PENDING" or inv.accepted_at is not None or inv.revoked_at is not None:
+        raise generic_err
+
+    now = utcnow()
+    if _utc_aware(inv.expires_at) < _utc_aware(now):
+        inv.status = "EXPIRED"
+        db.commit()
+        raise generic_err
+
+    # Recheck inviter is still active and authorized.
+    inviter = db.query(User).filter(User.id == inv.inviter_user_id).first()
+    if not inviter or not inviter.is_active or not inviter.is_verified:
+        inv.status = "REVOKED"
+        inv.revoked_at = now
+        inv.revoked_reason = "Inviter is no longer active."
+        db.commit()
+        raise generic_err
+    expected_role = _INVITE_TARGET_BY_ROLE.get(_effective_role(inviter.role))
+    if expected_role != inv.target_role:
+        raise generic_err
+
+    # Reject pre-existing user account (never silently promote).
+    if db.query(User).filter(func.lower(User.email) == inv.contact_normalized).first():
+        raise generic_err
+
+    # Mandatory MFA enrollment verification before activation.
+    if not verify_totp(req.mfa_secret, req.totp_code):
+        raise HTTPException(status_code=422, detail="Invalid MFA enrollment verification code.")
+
+    salt = generate_salt()
+    new_user = User(
+        role=inv.target_role,
+        email=inv.contact_normalized,
+        mobile_number=None,
+        name=req.name.strip(),
+        district=inv.district,
+        department_id=inv.department_id,
+        taluka=inv.taluka or inv.district,
+        salt=salt,
+        password_hash=hash_secret(req.password, salt),
+        is_active=True,
+        is_verified=True,
+        mfa_enabled=True,
+        mfa_secret=encrypt_mfa_secret(req.mfa_secret),
+        session_version=1,
+        invited_by_user_id=inviter.id,
+    )
+    db.add(new_user)
+    db.flush()
+
+    inv.status = "ACCEPTED"
+    inv.accepted_at = now
+    inv.accepted_user_id = new_user.id
+
+    db.add(
+        ManagerAssignment(
+            user_id=new_user.id,
+            manager_user_id=inviter.id,
+            role=new_user.role,
+            district=new_user.district,
+            department_id=new_user.department_id,
+            taluka=new_user.taluka,
+            started_at=now,
+        )
+    )
+    _record_account_audit(
+        db,
+        "STAFF_INVITATION_ACCEPTED",
+        actor_user_id=new_user.id,
+        actor_label=new_user.role,
+        target_user_id=new_user.id,
+        invitation_id=inv.invitation_id,
+        detail=f"Activated {new_user.role} with MFA enrolled.",
+    )
+    sync_hf_principal_if_present(db, new_user)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.post("/api/staff/invitations/{invitation_id}/revoke", tags=["Staff Management"])
+def revoke_staff_invitation(
+    invitation_id: str,
+    req: InvitationRevokeRequest,
+    manager: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+):
+    inv = db.query(StaffInvitation).filter(StaffInvitation.invitation_id == invitation_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    if inv.inviter_user_id != manager.id and _effective_role(manager.role) != "POLICY_ADMIN":
+        raise HTTPException(status_code=403, detail="Not authorized to revoke this invitation.")
+    if inv.status != "PENDING":
+        raise HTTPException(status_code=409, detail="Only pending invitations can be revoked.")
+    inv.status = "REVOKED"
+    inv.revoked_at = utcnow()
+    inv.revoked_reason = req.reason.strip()
+    _record_account_audit(
+        db,
+        "STAFF_INVITATION_REVOKED",
+        actor_user_id=manager.id,
+        invitation_id=inv.invitation_id,
+        detail=req.reason.strip(),
+    )
+    db.commit()
+    return {"invitation_id": inv.invitation_id, "status": inv.status}
+
+
+@app.post("/api/staff/invitations/{invitation_id}/resend", response_model=StaffInvitationResponse, tags=["Staff Management"])
+def resend_staff_invitation(
+    invitation_id: str,
+    manager: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+):
+    inv = db.query(StaffInvitation).filter(StaffInvitation.invitation_id == invitation_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    if inv.inviter_user_id != manager.id:
+        raise HTTPException(status_code=403, detail="Only the inviting manager can resend.")
+    if inv.status != "PENDING":
+        raise HTTPException(status_code=409, detail="Only pending invitations can be resent.")
+    # Rotating token_digest invalidates the old token immediately.
+    raw_tok, tok_digest = generate_opaque_token()
+    inv.token_digest = tok_digest
+    inv.expires_at = utcnow() + timedelta(hours=24)
+    db.add(
+        StaffInvitationInbox(
+            recipient_contact=inv.contact_normalized,
+            purpose="STAFF_INVITE",
+            reference_id=inv.invitation_id,
+            token_once=raw_tok,
+        )
+    )
+    _record_account_audit(
+        db,
+        "STAFF_INVITATION_RESENT",
+        actor_user_id=manager.id,
+        invitation_id=inv.invitation_id,
+        detail="Token rotated and expiry extended by 24h.",
+    )
+    db.commit()
+    return StaffInvitationResponse(
+        invitation_id=inv.invitation_id,
+        target_role=inv.target_role,
+        district=inv.district,
+        department_id=inv.department_id,
+        taluka=inv.taluka,
+        status=inv.status,
+        expires_at=format_iso(inv.expires_at) or "",
+    )
+
+
+@app.post("/api/staff/{user_id}/disable", tags=["Staff Management"])
+def disable_staff_account(
+    user_id: int,
+    req: StaffDisableRequest,
+    actor: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+):
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target or _effective_role(target.role) == "CITIZEN":
+        raise HTTPException(status_code=404, detail="Staff account not found.")
+
+    actor_role = _effective_role(actor.role)
+    target_role = _effective_role(target.role)
+    allowed_map = {
+        "POLICY_ADMIN": {"POLICY_ADMIN", "SENIOR_OFFICER"},
+        "SENIOR_OFFICER": {"SUPERVISOR", "DUTY_OFFICER"},
+        "SUPERVISOR": {"DUTY_OFFICER"},
+    }
+    if target_role not in allowed_map.get(actor_role, set()):
+        raise HTTPException(status_code=403, detail="Not authorized to disable this role.")
+
+    if target_role == "POLICY_ADMIN":
+        active_admins = db.query(func.count(User.id)).filter(User.role == "POLICY_ADMIN", User.is_active == True).scalar() or 0  # noqa: E712
+        if active_admins <= 1:
+            raise HTTPException(status_code=409, detail="Cannot disable the final active POLICY_ADMIN.")
+
+    now = utcnow()
+    target.is_active = False
+    target.session_version = int(target.session_version or 1) + 1
+
+    # Revoke pending invitations issued by departing manager (preserve subordinates!).
+    pending_invs = (
+        db.query(StaffInvitation)
+        .filter(StaffInvitation.inviter_user_id == target.id, StaffInvitation.status == "PENDING")
+        .all()
+    )
+    for pi in pending_invs:
+        pi.status = "REVOKED"
+        pi.revoked_at = now
+        pi.revoked_reason = "Issuer account disabled."
+
+    # Close active manager assignment record.
+    active_assignments = (
+        db.query(ManagerAssignment)
+        .filter(ManagerAssignment.user_id == target.id, ManagerAssignment.ended_at.is_(None))
+        .all()
+    )
+    for ma in active_assignments:
+        ma.ended_at = now
+        ma.end_reason = req.reason.strip()
+
+    # Reassign open tickets assigned to departing user (never orphan work!).
+    replacement_label = "Senior Escalation Queue"
+    if req.reassign_to_user_id is not None:
+        rep = db.query(User).filter(User.id == req.reassign_to_user_id, User.is_active == True).first()  # noqa: E712
+        if not rep or _effective_role(rep.role) not in _STAFF_ROLES:
+            raise HTTPException(status_code=400, detail="Invalid replacement staff account.")
+        replacement_label = rep.email or rep.name
+    if target.name or target.email:
+        open_tickets = (
+            db.query(GrievanceTicket)
+            .filter(
+                GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
+                GrievanceTicket.assigned_officer.in_([x for x in (target.email, target.name) if x]),
+            )
+            .all()
+        )
+        for tk in open_tickets:
+            tk.assigned_officer = replacement_label
+            tk.updated_at = now
+
+    _record_account_audit(
+        db,
+        "STAFF_ACCOUNT_DISABLED",
+        actor_user_id=actor.id,
+        target_user_id=target.id,
+        detail=f"Disabled {target_role}; revoked {len(pending_invs)} pending invites; reassigned queue to {replacement_label}.",
+    )
+    sync_hf_principal_if_present(db, target)
+    db.commit()
+    return {
+        "user_id": target.id,
+        "is_active": False,
+        "revoked_invitations": len(pending_invs),
+        "reassigned_to": replacement_label,
+    }
 
 
 @app.post("/api/auth/logout", tags=["Auth"])
@@ -577,12 +1250,32 @@ async def draft_grievance_audio(
 def submit_grievance(
     req: GrievanceSubmitRequest,
     background_tasks: BackgroundTasks,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_citizen),
     db: Session = Depends(get_db),
 ):
     category = db.query(CategoryMaster).filter(CategoryMaster.category_id == req.category_id).first()
     if not category:
         raise HTTPException(status_code=400, detail=f"Unknown category_id: {req.category_id}")
+
+    # Optional Idempotency-Key for offline retry: re-return the existing ticket created from same draft.
+    if req.draft_id:
+        draft = db.query(CitizenDraft).filter(CitizenDraft.draft_id == req.draft_id).first()
+        if not draft or draft.citizen_user_id != user.id:
+            raise HTTPException(status_code=404, detail="Draft not found.")
+        if draft.status == "SUBMITTED" and draft.submitted_grievance_id:
+            existing_t = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == draft.submitted_grievance_id).first()
+            if existing_t:
+                return GrievanceSubmitResponse(
+                    grievance_id=existing_t.grievance_id,
+                    status=existing_t.status,
+                    priority=existing_t.priority,
+                    department=existing_t.department or "",
+                    taluka=existing_t.taluka or "",
+                    sla_deadline=format_iso(existing_t.sla_deadline),
+                    created_at=format_iso(existing_t.created_at) or "",
+                    message="Grievance already submitted (idempotent retry).",
+                )
 
     masked = req.masked_text or mask_pii(req.raw_text)
     is_protected = bool(category.sensitive or category.identity_hiding)
@@ -626,6 +1319,17 @@ def submit_grievance(
         updated_at=now,
     )
     db.add(ticket)
+    # Atomically transfer citizen draft ISSUE attachments onto the new grievance.
+    if req.draft_id:
+        draft_obj = db.query(CitizenDraft).filter(CitizenDraft.draft_id == req.draft_id, CitizenDraft.citizen_user_id == user.id).first()
+        if draft_obj:
+            draft_atts = db.query(Attachment).filter(Attachment.draft_id == req.draft_id).all()
+            for da in draft_atts:
+                da.draft_id = None
+                da.grievance_id = gid
+            draft_obj.status = "SUBMITTED"
+            draft_obj.submitted_grievance_id = gid
+            draft_obj.updated_at = now
     db.commit()
     db.refresh(ticket)
 
@@ -740,11 +1444,13 @@ def dispute_grievance(
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Grievance not found.")
-    if user.role != "OFFICER" and ticket.citizen_user_id != user.id:
+    if _effective_role(user.role) not in _STAFF_ROLES and ticket.citizen_user_id != user.id:
         raise HTTPException(status_code=403, detail="You do not have access to dispute this grievance.")
 
     ticket.status = "HUMAN_REVIEW"
     ticket.policy_gate_reason = f"Disputed: {mask_pii(req.reason)}"
+    ticket.repair_cycle = int(ticket.repair_cycle or 1) + 1
+    ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = utcnow()
     db.commit()
     db.refresh(ticket)
@@ -764,6 +1470,488 @@ def dispute_grievance(
         "status": ticket.status,
         "message": "Dispute recorded and ticket reopened for human review.",
     }
+
+
+# --- Drafts, Private Issue Images, Evidence Linking & Manual Review (NO visual AI) ---
+
+def _to_attachment_meta(att: Attachment) -> AttachmentMetadataResponse:
+    # NEVER expose restricted_lat, restricted_lon, restricted_accuracy_m, object_key, or raw EXIF!
+    return AttachmentMetadataResponse(
+        attachment_id=att.attachment_id,
+        purpose=att.purpose,
+        scan_status=att.scan_status,
+        validated_mime=att.validated_mime,
+        width=att.width,
+        height=att.height,
+        byte_size=att.byte_size,
+        repair_cycle=att.repair_cycle,
+        location_reference=att.location_reference,
+        landmark_confirmed=bool(att.landmark_confirmed),
+        preview_available=(att.scan_status == "CLEAN" and bool(att.preview_object_key)),
+        uploaded_at=format_iso(att.uploaded_at) or "",
+    )
+
+
+def _to_evidence_response(ev: EvidenceSubmission) -> EvidenceResponse:
+    return EvidenceResponse(
+        evidence_id=ev.evidence_id,
+        grievance_id=ev.grievance_id,
+        task_id=ev.task_id,
+        repair_cycle=ev.repair_cycle,
+        evidence_mode=ev.evidence_mode,
+        baseline_attachment_id=ev.baseline_attachment_id,
+        after_attachment_id=ev.after_attachment_id,
+        work_note=ev.work_note or "",
+        landmark_confirmed=bool(ev.landmark_confirmed),
+        uncertainty_flags=list(ev.uncertainty_flags or []),
+        review_decision=ev.review_decision,
+        reviewer_user_id=ev.reviewer_user_id,
+        review_reason=ev.review_reason,
+        reviewed_at=format_iso(ev.reviewed_at),
+        ai_assessment_status=ev.ai_assessment_status or "NOT_RUN",
+        ai_evidence_ids=list(ev.ai_evidence_ids or []),
+        ai_uncertainty=ev.ai_uncertainty,
+        ai_model_version=ev.ai_model_version,
+        ai_findings=list(ev.ai_findings or []),
+        created_at=format_iso(ev.created_at) or "",
+    )
+
+
+def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_IMAGE_BYTES) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = upload.file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Image exceeds 5 MiB limit.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _can_view_attachment(user: User, att: Attachment, db: Session) -> bool:
+    eff = _effective_role(user.role)
+    if eff == "CITIZEN":
+        if att.draft_id:
+            d = db.query(CitizenDraft).filter(CitizenDraft.draft_id == att.draft_id).first()
+            return bool(d and d.citizen_user_id == user.id)
+        if att.grievance_id:
+            t = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == att.grievance_id).first()
+            return bool(t and t.citizen_user_id == user.id)
+        return False
+    if eff in _STAFF_ROLES:
+        if att.grievance_id:
+            t = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == att.grievance_id).first()
+            return bool(t and _ticket_in_staff_scope(user, t))
+        return False  # Citizens' unsubmitted drafts are never visible to staff.
+    return False  # POLICY_ADMIN cannot view complaint contents or images.
+
+
+@app.post("/api/grievances/drafts", response_model=DraftResponse, status_code=status.HTTP_201_CREATED, tags=["Drafts & Media"])
+def create_citizen_draft(
+    req: DraftCreateRequest,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    draft_id = f"DRF-{uuid.uuid4().hex[:16]}"
+    draft = CitizenDraft(
+        draft_id=draft_id,
+        citizen_user_id=user.id,
+        raw_text=req.raw_text,
+        category_id=req.category_id,
+        taluka=req.taluka.strip() or "Nanded",
+        locality=req.locality.strip() or "Unspecified",
+        answers_json=req.answers_json,
+        status="SAVED",
+        rev=1,
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+    return DraftResponse(
+        draft_id=draft.draft_id,
+        status=draft.status,
+        taluka=draft.taluka,
+        locality=draft.locality,
+        category_id=draft.category_id,
+        raw_text=draft.raw_text,
+        rev=draft.rev,
+        attachment_ids=[],
+    )
+
+
+@app.post(
+    "/api/grievances/drafts/{draft_id}/images",
+    response_model=AttachmentAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["Drafts & Media"],
+)
+def upload_draft_image(
+    draft_id: str,
+    file: UploadFile = File(...),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"img-upload:user:{user.id}", 20)
+    draft = db.query(CitizenDraft).filter(CitizenDraft.draft_id == draft_id).first()
+    if not draft or draft.citizen_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Draft not found.")
+    if draft.status != "SAVED":
+        raise HTTPException(status_code=409, detail="Draft is no longer editable.")
+
+    idem = (idempotency_key or "").strip()
+    if not idem:
+        raise HTTPException(status_code=422, detail="Idempotency-Key header required.")
+    prev = db.query(Attachment).filter(Attachment.idempotency_key == idem).first()
+    if prev:
+        if prev.draft_id != draft_id or prev.uploader_user_id != user.id:
+            raise HTTPException(status_code=409, detail="Idempotency key conflict.")
+        return AttachmentAcceptedResponse(
+            attachment_id=prev.attachment_id,
+            purpose=prev.purpose,
+            scan_status=prev.scan_status,
+            validated_mime=prev.validated_mime,
+            byte_size=prev.byte_size,
+        )
+
+    issue_count = db.query(func.count(Attachment.attachment_id)).filter(Attachment.draft_id == draft_id, Attachment.purpose == "ISSUE").scalar() or 0
+    if issue_count >= MAX_ISSUE_IMAGES_PER_CASE:
+        raise HTTPException(status_code=429, detail="Maximum 5 issue images per draft/case.", headers={"Retry-After": "60"})
+
+    raw = _read_bounded_upload(file)
+    try:
+        meta = validate_and_inspect_image(raw)
+    except MediaValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    # Store strictly in private quarantine; ZERO AI calls; unscanned files remain inaccessible.
+    obj_key = store_private_object(raw, meta["format"], subdir="quarantine")
+    att_id = f"ATT-{uuid.uuid4().hex[:20]}"
+    att = Attachment(
+        attachment_id=att_id,
+        idempotency_key=idem,
+        draft_id=draft_id,
+        grievance_id=None,
+        uploader_user_id=user.id,
+        uploader_role="CITIZEN",
+        purpose="ISSUE",  # Server-assigned!
+        object_key=obj_key,
+        preview_object_key=None,
+        validated_mime=meta["mime_type"],
+        width=meta["width"],
+        height=meta["height"],
+        byte_size=meta["byte_size"],
+        sha256=meta["sha256"],
+        scan_status="QUARANTINED",
+        repair_cycle=1,
+    )
+    db.add(att)
+    db.commit()
+    return AttachmentAcceptedResponse(
+        attachment_id=att.attachment_id,
+        purpose=att.purpose,
+        scan_status=att.scan_status,
+        validated_mime=att.validated_mime,
+        byte_size=att.byte_size,
+    )
+
+
+@app.post(
+    "/api/grievances/{grievance_id}/images",
+    response_model=AttachmentAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["Drafts & Media"],
+)
+def upload_case_image(
+    grievance_id: str,
+    file: UploadFile = File(...),
+    purpose: str = Form(default="ISSUE"),
+    rev: int = Form(...),
+    task_id: Optional[str] = Form(default=None),
+    location_reference: Optional[str] = Form(default=None),
+    landmark_confirmed: bool = Form(default=False),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"img-upload:user:{user.id}", 20)
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    eff_role = _effective_role(user.role)
+    purpose_up = (purpose or "").strip().upper()
+    if eff_role == "CITIZEN":
+        if ticket.citizen_user_id != user.id:
+            raise HTTPException(status_code=404, detail="Grievance not found.")
+        if purpose_up != "ISSUE":
+            raise HTTPException(status_code=403, detail="Citizens may only upload ISSUE images.")
+    elif eff_role in _STAFF_ROLES:
+        if not _ticket_in_staff_scope(user, ticket):
+            raise HTTPException(status_code=404, detail="Grievance not found.")
+        if purpose_up not in ("BEFORE", "AFTER"):
+            raise HTTPException(status_code=422, detail="Officers must specify purpose BEFORE or AFTER.")
+    else:
+        raise HTTPException(status_code=403, detail="Role not permitted to upload case images.")
+
+    if ticket.status in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+        raise HTTPException(status_code=409, detail="Cannot upload images to a resolved or closed case.")
+    if int(ticket.rev or 1) != int(rev):
+        raise HTTPException(status_code=409, detail="Stale case revision.")
+
+    idem = (idempotency_key or "").strip()
+    prev = db.query(Attachment).filter(Attachment.idempotency_key == idem).first()
+    if prev:
+        if prev.grievance_id != grievance_id or prev.uploader_user_id != user.id:
+            raise HTTPException(status_code=409, detail="Idempotency key conflict.")
+        return AttachmentAcceptedResponse(
+            attachment_id=prev.attachment_id,
+            purpose=prev.purpose,
+            scan_status=prev.scan_status,
+            validated_mime=prev.validated_mime,
+            byte_size=prev.byte_size,
+        )
+
+    if purpose_up == "ISSUE":
+        issue_count = db.query(func.count(Attachment.attachment_id)).filter(Attachment.grievance_id == grievance_id, Attachment.purpose == "ISSUE").scalar() or 0
+        if issue_count >= MAX_ISSUE_IMAGES_PER_CASE:
+            raise HTTPException(status_code=429, detail="Maximum 5 issue images per case.", headers={"Retry-After": "60"})
+
+    raw = _read_bounded_upload(file)
+    try:
+        meta = validate_and_inspect_image(raw)
+    except MediaValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    # NOTE: Photo upload alone NEVER changes ticket.status to RESOLVED.
+    obj_key = store_private_object(raw, meta["format"], subdir="quarantine")
+    att = Attachment(
+        attachment_id=f"ATT-{uuid.uuid4().hex[:20]}",
+        idempotency_key=idem,
+        draft_id=None,
+        grievance_id=grievance_id,
+        task_id=(task_id or "").strip() or None,
+        uploader_user_id=user.id,
+        uploader_role=eff_role,
+        purpose=purpose_up,
+        object_key=obj_key,
+        preview_object_key=None,
+        validated_mime=meta["mime_type"],
+        width=meta["width"],
+        height=meta["height"],
+        byte_size=meta["byte_size"],
+        sha256=meta["sha256"],
+        scan_status="QUARANTINED",
+        location_reference=(location_reference or ticket.site_reference or ticket.locality or "Unspecified")[:120],
+        landmark_confirmed=bool(landmark_confirmed),
+        repair_cycle=int(ticket.repair_cycle or 1),
+    )
+    db.add(att)
+    db.commit()
+    return AttachmentAcceptedResponse(
+        attachment_id=att.attachment_id,
+        purpose=att.purpose,
+        scan_status=att.scan_status,
+        validated_mime=att.validated_mime,
+        byte_size=att.byte_size,
+    )
+
+
+@app.get("/api/attachments/{attachment_id}", response_model=AttachmentMetadataResponse, tags=["Drafts & Media"])
+def get_attachment_metadata(
+    attachment_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    att = db.query(Attachment).filter(Attachment.attachment_id == attachment_id).first()
+    if not att or not _can_view_attachment(user, att, db):
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    return _to_attachment_meta(att)
+
+
+@app.get("/api/attachments/{attachment_id}/content", tags=["Drafts & Media"])
+def get_attachment_preview_content(
+    attachment_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    att = db.query(Attachment).filter(Attachment.attachment_id == attachment_id).first()
+    if not att or not _can_view_attachment(user, att, db):
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    if att.scan_status != "CLEAN" or not att.preview_object_key:
+        raise HTTPException(status_code=409, detail="Attachment is quarantined or unavailable until scanned.")
+    try:
+        data = read_private_object(att.preview_object_key)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Preview object unavailable.")
+    return RawResponse(
+        content=data,
+        media_type=att.validated_mime,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.post("/api/officer/tickets/{grievance_id}/evidence", response_model=EvidenceResponse, status_code=status.HTTP_201_CREATED, tags=["Evidence & Review"])
+def submit_ticket_evidence(
+    grievance_id: str,
+    req: EvidenceLinkRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket or not _ticket_in_staff_scope(user, ticket):
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.status in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+        raise HTTPException(status_code=409, detail="Case is already resolved or closed.")
+    if int(ticket.rev or 1) != int(req.rev):
+        raise HTTPException(status_code=409, detail="Stale case revision.")
+
+    current_cycle = int(ticket.repair_cycle or 1)
+    flags: List[str] = []
+    evidence_ids: List[str] = []
+    mode = "before_after" if (req.baseline_attachment_id or req.after_attachment_id) else "officer_note"
+
+    if mode == "officer_note":
+        if not req.work_note.strip():
+            raise HTTPException(status_code=422, detail="Work note is required when no photo pair is linked.")
+    else:
+        if not req.baseline_attachment_id or not req.after_attachment_id:
+            raise HTTPException(status_code=422, detail="Both baseline and after attachment IDs are required.")
+        if req.baseline_attachment_id == req.after_attachment_id:
+            raise HTTPException(status_code=422, detail="Baseline and after attachments must be distinct.")
+
+        base_att = db.query(Attachment).filter(Attachment.attachment_id == req.baseline_attachment_id).first()
+        after_att = db.query(Attachment).filter(Attachment.attachment_id == req.after_attachment_id).first()
+        if not base_att or not after_att:
+            raise HTTPException(status_code=404, detail="One or more attachments not found.")
+        if base_att.grievance_id != grievance_id or after_att.grievance_id != grievance_id:
+            raise HTTPException(status_code=409, detail="Attachments must belong to the same grievance.")
+        if base_att.scan_status != "CLEAN" or after_att.scan_status != "CLEAN":
+            raise HTTPException(status_code=409, detail="Attachments must pass scanning before linking.")
+
+        # Permit same-case citizen ISSUE as baseline (preserving original uploader), or officer BEFORE.
+        if base_att.purpose == "ISSUE":
+            if base_att.uploader_role != "CITIZEN":
+                raise HTTPException(status_code=409, detail="Invalid ISSUE baseline uploader.")
+        elif base_att.purpose == "BEFORE":
+            if base_att.uploader_user_id != user.id:
+                raise HTTPException(status_code=403, detail="Officer BEFORE image must come from the assigned submission.")
+            if base_att.repair_cycle != current_cycle:
+                raise HTTPException(status_code=409, detail="Baseline attachment belongs to a stale repair cycle.")
+        else:
+            raise HTTPException(status_code=422, detail="Baseline attachment must be ISSUE or BEFORE.")
+
+        # AFTER must originate from the submitting officer for the current repair cycle.
+        if after_att.purpose != "AFTER":
+            raise HTTPException(status_code=422, detail="Repair proof must use an AFTER attachment.")
+        if after_att.uploader_user_id != user.id:
+            raise HTTPException(status_code=403, detail="AFTER image must originate from the assigned officer.")
+        if after_att.repair_cycle != current_cycle:
+            raise HTTPException(status_code=409, detail="AFTER attachment belongs to a stale repair cycle.")
+        if req.task_id and (
+            (after_att.task_id and after_att.task_id != req.task_id)
+            or (base_att.purpose == "BEFORE" and base_att.task_id and base_att.task_id != req.task_id)
+        ):
+            raise HTTPException(status_code=409, detail="Attachment task mismatch.")
+        if base_att.sha256 == after_att.sha256:
+            raise HTTPException(status_code=422, detail="Identical baseline and after images are rejected.")
+
+        # Honest uncertainty signals — NEVER claim physical location equivalence or run visual AI!
+        if base_att.captured_at is None or after_att.captured_at is None:
+            flags.append("MISSING_CAPTURE_TIME")
+        if base_att.restricted_lat is None or after_att.restricted_lat is None:
+            flags.append("MISSING_GPS_HUMAN_CHECK")
+        if not req.landmark_confirmed:
+            flags.append("LANDMARK_UNCONFIRMED")
+        evidence_ids = [base_att.attachment_id, after_att.attachment_id]
+
+    ev = EvidenceSubmission(
+        evidence_id=f"EVD-{uuid.uuid4().hex[:16]}",
+        grievance_id=grievance_id,
+        task_id=req.task_id,
+        submitted_by_user_id=user.id,
+        repair_cycle=current_cycle,
+        evidence_mode=mode,
+        baseline_attachment_id=req.baseline_attachment_id,
+        after_attachment_id=req.after_attachment_id,
+        work_note=mask_pii(req.work_note.strip()),
+        landmark_confirmed=bool(req.landmark_confirmed),
+        uncertainty_flags=flags,
+        review_decision="PENDING",
+        # Reserved visual verification record — ALWAYS NOT_RUN in this pass; zero Gemini/AI calls!
+        ai_assessment_status="NOT_RUN",
+        ai_evidence_ids=evidence_ids,
+        ai_uncertainty="Automated visual verification is deferred; manual human review is required.",
+        ai_model_version=None,
+        ai_findings=[],
+    )
+    ticket.rev = int(ticket.rev or 1) + 1
+    ticket.updated_at = utcnow()
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="EVIDENCE_SUBMITTED",
+        confidence=0.0,
+        reasoning=f"Evidence {ev.evidence_id} submitted for manual review (cycle={current_cycle}, ai_assessment=NOT_RUN).",
+        actor="HUMAN_OFFICER",
+    )
+    return _to_evidence_response(ev)
+
+
+@app.patch("/api/officer/evidence/{ev_id}/review", response_model=EvidenceResponse, tags=["Evidence & Review"])
+def review_ticket_evidence(
+    ev_id: str,
+    req: EvidenceReviewRequest,
+    reviewer: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    ev = db.query(EvidenceSubmission).filter(EvidenceSubmission.evidence_id == ev_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence submission not found.")
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == ev.grievance_id).first()
+    if not ticket or not _ticket_in_staff_scope(reviewer, ticket):
+        raise HTTPException(status_code=404, detail="Evidence submission not found.")
+    if ev.submitted_by_user_id == reviewer.id:
+        raise HTTPException(status_code=403, detail="Self-review is prohibited; independent reviewer required.")
+    if ev.repair_cycle != int(ticket.repair_cycle or 1):
+        raise HTTPException(status_code=409, detail="Cannot review evidence from a superseded repair cycle.")
+
+    now = utcnow()
+    ev.review_decision = req.decision
+    ev.reviewer_user_id = reviewer.id
+    ev.review_reason = mask_pii(req.reason.strip())
+    ev.reviewed_at = now
+    db.add(
+        EvidenceReviewHistory(
+            evidence_id=ev.evidence_id,
+            grievance_id=ev.grievance_id,
+            reviewer_user_id=reviewer.id,
+            decision=req.decision,
+            reason=ev.review_reason,
+            created_at=now,
+        )
+    )
+    ticket.rev = int(ticket.rev or 1) + 1
+    ticket.updated_at = now
+    db.commit()
+    db.refresh(ev)
+
+    log_ai_action(
+        db=db,
+        grievance_id=ev.grievance_id,
+        action_type=f"EVIDENCE_{req.decision}",
+        confidence=1.0,
+        reasoning=f"Manual review of {ev.evidence_id}: {req.decision}.",
+        actor="HUMAN_OFFICER",
+    )
+    return _to_evidence_response(ev)
 
 
 # --- Officer Flow ---
@@ -787,6 +1975,8 @@ def list_officer_tickets(
     if department:
         query = query.filter(func.lower(GrievanceTicket.department) == department.strip().lower())
     tickets = query.order_by(GrievanceTicket.created_at.desc()).all()
+    if _effective_role(user.role) != "SENIOR_OFFICER":
+        tickets = [t for t in tickets if _ticket_in_staff_scope(user, t)]
     return OfficerTicketListResponse(
         total=len(tickets),
         tickets=[_to_officer_item(t) for t in tickets],
@@ -802,10 +1992,27 @@ def update_officer_ticket(
     db: Session = Depends(get_db),
 ):
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
-    if not ticket:
+    if not ticket or not _ticket_in_staff_scope(user, ticket):
         raise HTTPException(status_code=404, detail="Grievance not found.")
 
+    if req.status == "RESOLVED":
+        pending_or_rejected = (
+            db.query(EvidenceSubmission)
+            .filter(
+                EvidenceSubmission.grievance_id == grievance_id,
+                EvidenceSubmission.repair_cycle == int(ticket.repair_cycle or 1),
+            )
+            .order_by(EvidenceSubmission.created_at.desc())
+            .first()
+        )
+        if pending_or_rejected is not None and pending_or_rejected.review_decision != "APPROVED":
+            raise HTTPException(
+                status_code=409,
+                detail="Latest repair evidence must be independently APPROVED before resolving.",
+            )
+
     ticket.status = req.status
+    ticket.rev = int(ticket.rev or 1) + 1
     if req.resolution_notes is not None:
         ticket.resolution_notes = req.resolution_notes.strip()
     now = utcnow()
@@ -855,6 +2062,445 @@ def update_officer_ticket(
     )
 
 
+# --- Policy Admin Version Management Dashboard (Single Engine, Reuses extensions.policy) ---
+
+def _ensure_v1_snapshot(db: Session) -> PolicySnapshot:
+    existing = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == "V1").first()
+    if existing:
+        return existing
+    import hashlib
+    import json
+
+    depts = {
+        d.department_id: {"name": d.department_name or d.department_id, "mock_id": f"MOCK-WEBHOOK-{d.department_id}"}
+        for d in db.query(DepartmentDirectory).order_by(DepartmentDirectory.department_id.asc()).all()
+    }
+    cats = {
+        c.category_id: {
+            "label": c.subcategory_name or c.category_name,
+            "dept": c.department_id,
+            "days": max(1, int(c.sla_days or 3)),
+            "sensitive": bool(c.sensitive),
+            "hidden": bool(c.identity_hiding),
+            "auto_ok": bool(c.auto_resolve_eligible) and not (bool(c.sensitive) or bool(c.identity_hiding)),
+            "priority": (c.default_priority or "MEDIUM").upper(),
+            "mode": "legacy",
+            "sup": 24,
+            "sen": 12,
+            "required": [],
+        }
+        for c in db.query(CategoryMaster).order_by(CategoryMaster.category_id.asc()).all()
+    }
+    snap_data = {"departments": depts, "fields": {}, "categories": cats, "local_rules": {}}
+    digest = hashlib.sha256(json.dumps(snap_data, sort_keys=True).encode("utf-8")).hexdigest()
+    has_active = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first() is not None  # noqa: E712
+    snap = PolicySnapshot(
+        version_id="V1",
+        version_num=1,
+        content_digest=digest,
+        is_active=(not has_active),
+        snapshot_json=snap_data,
+        activated_by_user_id=None,
+        activated_at=utcnow(),
+    )
+    db.add(snap)
+    db.commit()
+    db.refresh(snap)
+    return snap
+
+
+def _serialize_policy_tables(tables) -> Dict[str, Any]:
+    depts, fields, cats, local = tables
+    return {
+        "departments": depts,
+        "fields": fields,
+        "categories": cats,
+        "local_rules": {f"{cat}|{taluka}": val for (cat, taluka), val in local.items()},
+    }
+
+
+def _deserialize_policy_tables(snap_json: Dict[str, Any]):
+    local = {}
+    for key, val in (snap_json.get("local_rules") or {}).items():
+        if "|" in key:
+            c, t = key.split("|", 1)
+            local[(c, t)] = val
+    return (
+        snap_json.get("departments") or {},
+        snap_json.get("fields") or {},
+        snap_json.get("categories") or {},
+        local,
+    )
+
+
+def _read_csv_part(upload: UploadFile) -> bytes:
+    raw = upload.file.read(262145)
+    if len(raw) > 262144:
+        raise HTTPException(status_code=422, detail="CSV file exceeds 256 KiB limit.")
+    return raw
+
+
+@app.get("/api/admin/policy-versions", tags=["Policy Admin"])
+def list_policy_versions(
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    del admin
+    _ensure_v1_snapshot(db)
+    snaps = db.query(PolicySnapshot).order_by(PolicySnapshot.version_num.asc()).all()
+    rejections = db.query(PolicyRejectionLog).order_by(PolicyRejectionLog.id.desc()).limit(100).all()
+    active_snap = next((s for s in snaps if s.is_active), snaps[-1])
+    return {
+        "active_version": active_snap.version_id,
+        "demo_reset_enabled": os.getenv("HF_DEMO_RESET", "0") == "1",
+        "versions": [
+            {
+                "version_id": s.version_id,
+                "version_num": s.version_num,
+                "content_digest": s.content_digest,
+                "is_active": bool(s.is_active),
+                "activated_at": format_iso(s.activated_at),
+                "counts": {
+                    "departments": len((s.snapshot_json or {}).get("departments") or {}),
+                    "fields": len((s.snapshot_json or {}).get("fields") or {}),
+                    "categories": len((s.snapshot_json or {}).get("categories") or {}),
+                    "local_rules": len((s.snapshot_json or {}).get("local_rules") or {}),
+                },
+            }
+            for s in snaps
+        ],
+        "rejections": [
+            {
+                "id": r.id,
+                "version_id": r.version_id,
+                "errors": r.errors_json or [],
+                "created_at": format_iso(r.created_at),
+            }
+            for r in rejections
+        ],
+    }
+
+
+@app.post("/api/admin/policy-versions/validate", tags=["Policy Admin"])
+def validate_policy_snapshot(
+    department_directory: UploadFile = File(...),
+    fields: UploadFile = File(...),
+    grievance_category_master: UploadFile = File(...),
+    local_rules: UploadFile = File(...),
+    version_id: str = Form(...),
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    from app.extensions import policy as policy_mod
+
+    vid = (version_id or "").strip().upper()
+    if vid not in ("V2", "V3", "V4"):
+        raise HTTPException(status_code=422, detail="version_id must be V2, V3, or V4.")
+    vnum = int(vid[1])
+    parts = [_read_csv_part(f) for f in (department_directory, fields, grievance_category_master, local_rules)]
+    parsed, errors = policy_mod.parse(vnum, parts)
+    if errors:
+        db.add(PolicyRejectionLog(version_id=vid, actor_user_id=admin.id, errors_json=errors))
+        db.commit()
+        raise HTTPException(status_code=422, detail=errors)
+    digest, tables = parsed
+    return {
+        "valid": True,
+        "version_id": vid,
+        "content_digest": digest,
+        "counts": {
+            "departments": len(tables[0]),
+            "fields": len(tables[1]),
+            "categories": len(tables[2]),
+            "local_rules": len(tables[3]),
+        },
+    }
+
+
+@app.post("/api/admin/policy-versions/activate", tags=["Policy Admin"])
+def activate_policy_snapshot(
+    department_directory: UploadFile = File(...),
+    fields: UploadFile = File(...),
+    grievance_category_master: UploadFile = File(...),
+    local_rules: UploadFile = File(...),
+    version_id: str = Form(...),
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    from app.extensions import policy as policy_mod
+
+    _ensure_v1_snapshot(db)
+    vid = (version_id or "").strip().upper()
+    if vid not in ("V2", "V3", "V4"):
+        raise HTTPException(status_code=422, detail="version_id must be V2, V3, or V4.")
+    vnum = int(vid[1])
+    parts = [_read_csv_part(f) for f in (department_directory, fields, grievance_category_master, local_rules)]
+    parsed, errors = policy_mod.parse(vnum, parts)
+    if errors:
+        # Log sanitized rejection without touching active policy or grievances.
+        db.add(PolicyRejectionLog(version_id=vid, actor_user_id=admin.id, errors_json=errors))
+        db.commit()
+        raise HTTPException(status_code=422, detail=errors)
+
+    digest, tables = parsed
+    existing = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == vid).first()
+    if existing and existing.content_digest == digest:
+        return {"active_version": vid, "noop": True, "affected_count": 0, "content_digest": digest}
+
+    active_snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    current_num = active_snap.version_num if active_snap else 1
+    if vnum != current_num + 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Sequential activation required: active is V{current_num}, next must be V{current_num + 1}.",
+        )
+
+    now = utcnow()
+    snap_json = _serialize_policy_tables(tables)
+    if active_snap:
+        active_snap.is_active = False
+    snap = PolicySnapshot(
+        version_id=vid,
+        version_num=vnum,
+        content_digest=digest,
+        is_active=True,
+        snapshot_json=snap_json,
+        activated_by_user_id=admin.id,
+        activated_at=now,
+    )
+    db.add(snap)
+
+    # Atomically re-evaluate ONLY open grievances; preserve ID, created_at, evidence & history!
+    open_tickets = (
+        db.query(GrievanceTicket)
+        .filter(GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]))
+        .order_by(GrievanceTicket.grievance_id.asc())
+        .all()
+    )
+    affected = 0
+    for tk in open_tickets:
+        if tk.category_id not in tables[2]:
+            continue
+        old_ver = tk.policy_version or f"V{current_num}"
+        old_dept = tk.department
+        old_due = tk.sla_deadline
+        submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)
+        ev = policy_mod.evaluate(tables, tk.category_id, tk.taluka or "Nanded", submitted_at, {})
+        new_dept_name = tables[0][ev["dept"]]["name"] if ev["dept"] in tables[0] else old_dept
+        new_due = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
+        tk.policy_version = vid
+        tk.department_id = ev["dept"]
+        tk.department = new_dept_name
+        tk.sla_deadline = new_due
+        tk.missing_fields_json = ev["missing"]
+        if ev["review"] and tk.status == "OPEN":
+            tk.status = "HUMAN_REVIEW"
+        tk.rev = int(tk.rev or 1) + 1
+        tk.updated_at = now
+        db.add(
+            PolicyImpactLog(
+                grievance_id=tk.grievance_id,
+                from_version=old_ver,
+                to_version=vid,
+                old_department=old_dept,
+                new_department=new_dept_name,
+                old_sla_deadline=old_due,
+                new_sla_deadline=new_due,
+                missing_fields_json=ev["missing"],
+                review_required=bool(ev["review"]),
+                created_at=now,
+            )
+        )
+        db.add(
+            AuditLog(
+                grievance_id=tk.grievance_id,
+                action_type="POLICY_REEVALUATED",
+                actor="POLICY_ADMIN",
+                model="policy-engine",
+                confidence=1.0,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reasoning=f"Re-evaluated {old_ver} -> {vid}: dept={new_dept_name}, missing={ev['missing']}, review={ev['review']}.",
+            )
+        )
+        affected += 1
+
+    _record_account_audit(
+        db,
+        "POLICY_VERSION_ACTIVATED",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        detail=f"Activated {vid} (digest={digest[:12]}...); re-evaluated {affected} open grievances.",
+    )
+    db.commit()
+    return {"active_version": vid, "noop": False, "affected_count": affected, "content_digest": digest}
+
+
+@app.get("/api/admin/policy-versions/compare", tags=["Policy Admin"])
+def compare_policy_versions(
+    from_v: str = Query(..., pattern="^V[1-4]$"),
+    to_v: str = Query(..., pattern="^V[1-4]$"),
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    del admin
+    _ensure_v1_snapshot(db)
+    s_from = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == from_v).first()
+    s_to = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == to_v).first()
+    if not s_from or not s_to:
+        raise HTTPException(status_code=404, detail="One or both policy versions have not been activated yet.")
+
+    a = s_from.snapshot_json or {}
+    b = s_to.snapshot_json or {}
+
+    def diff_map(map_a: Dict[str, Any], map_b: Dict[str, Any]):
+        added = sorted(k for k in map_b if k not in map_a)
+        removed = sorted(k for k in map_a if k not in map_b)
+        changed = [
+            {"key": k, "from": map_a[k], "to": map_b[k]}
+            for k in sorted(set(map_a) & set(map_b))
+            if map_a[k] != map_b[k]
+        ]
+        return {"added": added, "removed": removed, "changed": changed}
+
+    return {
+        "from_version": from_v,
+        "to_version": to_v,
+        "departments": diff_map(a.get("departments") or {}, b.get("departments") or {}),
+        "fields": diff_map(a.get("fields") or {}, b.get("fields") or {}),
+        "categories": diff_map(a.get("categories") or {}, b.get("categories") or {}),
+        "local_rules": diff_map(a.get("local_rules") or {}, b.get("local_rules") or {}),
+    }
+
+
+@app.post("/api/admin/policy-versions/demo-reset", tags=["Policy Admin"])
+def demo_reset_policy_versions(
+    req: PolicyDemoResetRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Isolated demo reset back to V1. Strictly gated by HF_DEMO_RESET=1.
+
+    Preserves ALL grievance IDs, original submission timestamps, evidence records,
+    and append-only audit logs!
+    """
+    del req
+    if os.getenv("HF_DEMO_RESET", "0") != "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Demo reset is disabled outside isolated demo environments (set HF_DEMO_RESET=1).",
+        )
+    v1_snap = _ensure_v1_snapshot(db)
+    v1_tables = _deserialize_policy_tables(v1_snap.snapshot_json or {})
+
+    # Remove only V2..V4 snapshots so V1->V4 demo can be replayed cleanly.
+    db.query(PolicySnapshot).filter(PolicySnapshot.version_num > 1).delete(synchronize_session=False)
+    v1_snap.is_active = True
+
+    # Re-evaluate open grievances back to V1 while preserving IDs, timestamps, evidence & history!
+    now = utcnow()
+    open_tickets = (
+        db.query(GrievanceTicket)
+        .filter(GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]))
+        .all()
+    )
+    from app.extensions import policy as policy_mod
+
+    for tk in open_tickets:
+        if tk.category_id not in v1_tables[2]:
+            continue
+        submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)
+        ev = policy_mod.evaluate(v1_tables, tk.category_id, tk.taluka or "Nanded", submitted_at, {})
+        tk.policy_version = "V1"
+        tk.department_id = ev["dept"]
+        tk.department = v1_tables[0][ev["dept"]]["name"] if ev["dept"] in v1_tables[0] else tk.department
+        tk.sla_deadline = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
+        tk.missing_fields_json = []
+        tk.rev = int(tk.rev or 1) + 1
+        tk.updated_at = now
+        db.add(
+            AuditLog(
+                grievance_id=tk.grievance_id,
+                action_type="DEMO_RESET_TO_V1",
+                actor="POLICY_ADMIN",
+                model="policy-engine",
+                confidence=1.0,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reasoning="Isolated demo reset re-applied V1 baseline; original ID, timestamps, evidence, and audit history preserved.",
+            )
+        )
+    _record_account_audit(
+        db,
+        "POLICY_DEMO_RESET_V1",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        detail=f"Reset active policy to V1 and re-evaluated {len(open_tickets)} open tickets (history/evidence preserved).",
+    )
+    db.commit()
+    return {"active_version": "V1", "reset_open_cases": len(open_tickets)}
+
+
+@app.get("/api/admin/policy-versions/{version_id}", tags=["Policy Admin"])
+def preview_policy_version(
+    version_id: str,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    del admin
+    _ensure_v1_snapshot(db)
+    vid = version_id.strip().upper()
+    snap = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == vid).first()
+    if not snap:
+        raise HTTPException(status_code=404, detail="Policy version not found.")
+    return {
+        "version_id": snap.version_id,
+        "version_num": snap.version_num,
+        "content_digest": snap.content_digest,
+        "is_active": bool(snap.is_active),
+        "activated_at": format_iso(snap.activated_at),
+        "read_only": True,
+        "snapshot": snap.snapshot_json,
+    }
+
+
+@app.get("/api/admin/policy-versions/{version_id}/impact", tags=["Policy Admin"])
+def policy_version_impact(
+    version_id: str,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Sanitized affected-grievance report (never exposes raw complaint text or citizen PII)."""
+    del admin
+    vid = version_id.strip().upper()
+    rows = (
+        db.query(PolicyImpactLog)
+        .filter(PolicyImpactLog.to_version == vid)
+        .order_by(PolicyImpactLog.id.desc())
+        .all()
+    )
+    out = []
+    for r in rows:
+        tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == r.grievance_id).first()
+        ev_count = db.query(func.count(EvidenceSubmission.evidence_id)).filter(EvidenceSubmission.grievance_id == r.grievance_id).scalar() or 0
+        audit_count = db.query(func.count(AuditLog.id)).filter(AuditLog.grievance_id == r.grievance_id).scalar() or 0
+        out.append(
+            {
+                "grievance_id": r.grievance_id,
+                "original_submitted_at": format_iso(tk.created_at) if tk else None,
+                "from_version": r.from_version,
+                "to_version": r.to_version,
+                "old_department": r.old_department,
+                "new_department": r.new_department,
+                "old_sla_deadline": format_iso(r.old_sla_deadline),
+                "new_sla_deadline": format_iso(r.new_sla_deadline),
+                "missing_fields": r.missing_fields_json or [],
+                "review_required": bool(r.review_required),
+                "evidence_count": ev_count,
+                "audit_count": audit_count,
+            }
+        )
+    return {"version_id": vid, "total_affected": len(out), "cases": out}
+
+
 # --- Webhooks ---
 
 @app.get("/api/webhooks/logs", response_model=List[WebhookLogItem], tags=["Webhooks"])
@@ -882,7 +2528,10 @@ def list_webhook_logs(user: User = Depends(require_officer), db: Session = Depen
 @app.post("/api/webhooks/mock-receiver", tags=["Webhooks"])
 @app.post("/api/mock-webhook-receiver", tags=["Webhooks"])
 async def mock_webhook_receiver(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Valid JSON body required.")
     return {
         "received": True,
         "event": request.headers.get("X-Webhook-Event"),

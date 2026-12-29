@@ -113,18 +113,25 @@ def format_iso(dt: Optional[datetime]) -> Optional[str]:
 
 
 class User(Base):
-    """Stores Citizen & Officer accounts. Replaces runtime users_auth.csv."""
+    """Stores Citizen & Staff accounts. Single identity authority across all 5 roles."""
 
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, autoincrement=True)
-    role = Column(String(20), nullable=False, index=True)  # CITIZEN | OFFICER
+    role = Column(String(20), nullable=False, index=True)  # CITIZEN | DUTY_OFFICER | SUPERVISOR | SENIOR_OFFICER | POLICY_ADMIN | (legacy OFFICER)
     mobile_number = Column(String(20), unique=True, nullable=True, index=True)
     email = Column(String(255), unique=True, nullable=True, index=True)
     name = Column(String(255), nullable=False)
+    district = Column(String(100), nullable=False, default="Nanded")
+    department_id = Column(String(32), nullable=True, index=True)
     taluka = Column(String(100), nullable=False, default="Nanded")
     salt = Column(String(64), nullable=False)            # Explicit 128-bit per-user random hex salt
     password_hash = Column(String(255), nullable=False)  # Salted + peppered bcrypt hash
     is_active = Column(Boolean, nullable=False, default=True)
+    is_verified = Column(Boolean, nullable=False, default=True)
+    mfa_enabled = Column(Boolean, nullable=False, default=False)
+    mfa_secret = Column(String(255), nullable=True)
+    session_version = Column(Integer, nullable=False, default=1)
+    invited_by_user_id = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
@@ -195,6 +202,11 @@ class GrievanceTicket(Base):
     sla_risk_reason = Column(Text, nullable=True)
     resolution_notes = Column(Text, default="")
     rag_indexed = Column(Boolean, default=False)
+    rev = Column(Integer, nullable=False, default=1)
+    repair_cycle = Column(Integer, nullable=False, default=1)
+    site_reference = Column(String(120), nullable=True)
+    policy_version = Column(String(16), nullable=False, default="V1")
+    missing_fields_json = Column(JSON, default=list)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -242,6 +254,230 @@ class WebhookLog(Base):
     attempt_count = Column(Integer, default=1)
     signature = Column(String(128), nullable=True)
     timestamp = Column(String, default=lambda: datetime.now(timezone.utc).isoformat())
+
+
+# --- Account Lifecycle Tables (4 core ops for 5 roles) ---
+
+class StaffInvitation(Base):
+    """Single-use staff invitation (raw token stored ONLY as SHA-256 digest)."""
+
+    __tablename__ = "staff_invitations"
+    invitation_id = Column(String(64), primary_key=True, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
+    contact_normalized = Column(String(255), nullable=False, index=True)
+    inviter_user_id = Column(Integer, nullable=False, index=True)
+    target_role = Column(String(32), nullable=False, index=True)
+    district = Column(String(100), nullable=False, default="Nanded")
+    department_id = Column(String(32), nullable=True)
+    taluka = Column(String(100), nullable=True)
+    token_digest = Column(String(64), unique=True, nullable=False, index=True)
+    status = Column(String(24), nullable=False, default="PENDING", index=True)  # PENDING | ACCEPTED | REVOKED | EXPIRED
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+    accepted_user_id = Column(Integer, nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_reason = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class StaffInvitationInbox(Base):
+    """Private lab/demo mock inbox holding single-use activation/verification tokens. Never exposed publicly."""
+
+    __tablename__ = "staff_invitation_inbox"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    recipient_contact = Column(String(255), nullable=False, index=True)
+    purpose = Column(String(32), nullable=False)  # STAFF_INVITE | CITIZEN_VERIFY
+    reference_id = Column(String(64), nullable=False, index=True)
+    token_once = Column(String(128), nullable=False)  # Lab-only mock delivery; never logged or returned in API
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class ManagerAssignment(Base):
+    """Audited reporting line assignment (separate from immutable `users.invited_by_user_id`)."""
+
+    __tablename__ = "manager_assignments"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    manager_user_id = Column(Integer, nullable=True, index=True)
+    role = Column(String(32), nullable=False)
+    district = Column(String(100), nullable=False, default="Nanded")
+    department_id = Column(String(32), nullable=True)
+    taluka = Column(String(100), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
+    end_reason = Column(String(255), nullable=True)
+
+
+class CitizenVerificationToken(Base):
+    """Single-use citizen verification token digest."""
+
+    __tablename__ = "citizen_verification_tokens"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    token_digest = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class AccountAuditEvent(Base):
+    """Redacted account lifecycle audit log (never stores passwords, raw tokens, or PII secrets)."""
+
+    __tablename__ = "account_audit_events"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    actor_user_id = Column(Integer, nullable=True, index=True)
+    actor_label = Column(String(128), nullable=False, default="SYSTEM")
+    target_user_id = Column(Integer, nullable=True, index=True)
+    invitation_id = Column(String(64), nullable=True, index=True)
+    detail = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class RateLimitBucket(Base):
+    """Shared actor+IP+operation fixed-window rate limiter."""
+
+    __tablename__ = "rate_limit_buckets"
+    bucket_key = Column(String(255), primary_key=True)
+    window_minute = Column(Integer, primary_key=True)
+    count = Column(Integer, nullable=False, default=1)
+
+
+# --- Draft, Private Attachment, Evidence & Manual Review Tables ---
+
+class CitizenDraft(Base):
+    """Citizen-owned draft supporting attachments before submission."""
+
+    __tablename__ = "citizen_drafts"
+    draft_id = Column(String(64), primary_key=True, index=True)
+    citizen_user_id = Column(Integer, nullable=False, index=True)
+    raw_text = Column(Text, nullable=False, default="")
+    category_id = Column(String(32), nullable=True)
+    taluka = Column(String(100), nullable=False, default="Nanded")
+    locality = Column(String(120), nullable=False, default="Unspecified")
+    answers_json = Column(JSON, default=dict)
+    status = Column(String(24), nullable=False, default="SAVED")  # SAVED | SUBMITTED
+    submitted_grievance_id = Column(String(64), nullable=True, index=True)
+    rev = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class Attachment(Base):
+    """Private quarantined image metadata. Strictly one owning draft OR case."""
+
+    __tablename__ = "attachments"
+    attachment_id = Column(String(64), primary_key=True, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
+    draft_id = Column(String(64), nullable=True, index=True)
+    grievance_id = Column(String(64), nullable=True, index=True)
+    task_id = Column(String(64), nullable=True, index=True)
+    uploader_user_id = Column(Integer, nullable=False, index=True)
+    uploader_role = Column(String(32), nullable=False)
+    purpose = Column(String(16), nullable=False)  # ISSUE | BEFORE | AFTER
+    object_key = Column(String(255), unique=True, nullable=False)
+    preview_object_key = Column(String(255), nullable=True)
+    validated_mime = Column(String(32), nullable=False)
+    width = Column(Integer, nullable=False, default=0)
+    height = Column(Integer, nullable=False, default=0)
+    byte_size = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False, index=True)
+    scan_status = Column(String(24), nullable=False, default="QUARANTINED", index=True)  # QUARANTINED | CLEAN | REJECTED
+    scan_reason = Column(String(255), nullable=True)
+    uploaded_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    captured_at = Column(DateTime(timezone=True), nullable=True)
+    # Restricted coordinates (NEVER returned in previews, citizen timelines, prompts, or logs)
+    restricted_lat = Column(Float, nullable=True)
+    restricted_lon = Column(Float, nullable=True)
+    restricted_accuracy_m = Column(Float, nullable=True)
+    location_reference = Column(String(120), nullable=True)
+    landmark_confirmed = Column(Boolean, nullable=False, default=False)
+    repair_cycle = Column(Integer, nullable=False, default=1)
+    retention_state = Column(String(24), nullable=False, default="ACTIVE")  # ACTIVE | ARCHIVED | PURGED
+
+
+class EvidenceSubmission(Base):
+    """Linked repair proof bundle awaiting independent manual human review."""
+
+    __tablename__ = "evidence_submissions"
+    evidence_id = Column(String(64), primary_key=True, index=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    task_id = Column(String(64), nullable=True, index=True)
+    submitted_by_user_id = Column(Integer, nullable=False, index=True)
+    repair_cycle = Column(Integer, nullable=False, default=1)
+    evidence_mode = Column(String(24), nullable=False, default="before_after")  # before_after | officer_note | legacy
+    baseline_attachment_id = Column(String(64), nullable=True)
+    after_attachment_id = Column(String(64), nullable=True)
+    work_note = Column(Text, nullable=False, default="")
+    landmark_confirmed = Column(Boolean, nullable=False, default=False)
+    uncertainty_flags = Column(JSON, default=list)
+    review_decision = Column(String(24), nullable=False, default="PENDING", index=True)  # PENDING | APPROVED | REJECTED | NEEDS_MORE_EVIDENCE
+    reviewer_user_id = Column(Integer, nullable=True)
+    review_reason = Column(Text, nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    # Reserved future visual verification record (ALWAYS NOT_RUN in this pass; zero AI calls)
+    ai_assessment_status = Column(String(24), nullable=False, default="NOT_RUN")
+    ai_evidence_ids = Column(JSON, default=list)
+    ai_uncertainty = Column(Text, nullable=True)
+    ai_model_version = Column(String(64), nullable=True)
+    ai_findings = Column(JSON, default=list)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class EvidenceReviewHistory(Base):
+    """Append-only history preserving every past manual review decision."""
+
+    __tablename__ = "evidence_review_history"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    evidence_id = Column(String(64), nullable=False, index=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    reviewer_user_id = Column(Integer, nullable=False)
+    decision = Column(String(24), nullable=False)  # APPROVED | REJECTED | NEEDS_MORE_EVIDENCE
+    reason = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# --- Policy Admin Snapshot, Rejection & Impact Tables (Single Schema V1-V4) ---
+
+class PolicySnapshot(Base):
+    """Immutable version-scoped policy snapshot (V1..V4). Never duplicated across tables."""
+
+    __tablename__ = "policy_snapshots"
+    version_id = Column(String(8), primary_key=True)  # V1 | V2 | V3 | V4
+    version_num = Column(Integer, unique=True, nullable=False)
+    content_digest = Column(String(64), unique=True, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=False, index=True)
+    snapshot_json = Column(JSON, nullable=False)  # {departments, fields, categories, local_rules}
+    activated_by_user_id = Column(Integer, nullable=True)
+    activated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class PolicyRejectionLog(Base):
+    """Immutable audit log of invalid policy snapshot uploads."""
+
+    __tablename__ = "policy_rejection_logs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    version_id = Column(String(8), nullable=False, index=True)
+    actor_user_id = Column(Integer, nullable=True)
+    errors_json = Column(JSON, nullable=False)  # list[{file, row, cause}]
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class PolicyImpactLog(Base):
+    """Affected grievance audit record produced on each policy activation (no PII/raw text)."""
+
+    __tablename__ = "policy_impact_logs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    from_version = Column(String(8), nullable=False)
+    to_version = Column(String(8), nullable=False, index=True)
+    old_department = Column(String(255), nullable=True)
+    new_department = Column(String(255), nullable=True)
+    old_sla_deadline = Column(DateTime(timezone=True), nullable=True)
+    new_sla_deadline = Column(DateTime(timezone=True), nullable=True)
+    missing_fields_json = Column(JSON, default=list)
+    review_required = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 def get_db() -> Generator[Session, None, None]:
