@@ -44,5 +44,12 @@ const api = {
   queue: async () => request(route("queue")),
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),
-  dispute: (g, reason) => post("dispute", { reason }, g)
+  dispute: (g, reason) => post("dispute", { reason }, g),
+  policyVersions: async () => request(route("policyVersions")),
+  policyValidate: body => post("policyValidate", body),
+  policyActivate: body => post("policyActivate", body),
+  policyPreview: async v => request(route("policyPreview", v)),
+  policyCompare: async (fromV, toV) => request(`${route("policyCompare")}?from_v=${encodeURIComponent(fromV)}&to_v=${encodeURIComponent(toV)}`),
+  policyImpact: async v => request(route("policyImpact", v)),
+  policyDemoReset: () => post("policyDemoReset", { confirm: "RESET_DEMO_POLICY" })
 };

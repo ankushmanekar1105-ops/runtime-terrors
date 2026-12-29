@@ -1,0 +1,11 @@
+26 paths validated
+28 secured operations
+2 8000 evaluated
+3 8000 evaluated
+4 8000 evaluated
+Mounted SQLAlchemy host and V1 to V2 case preservation passed
+invalid_V3/duplicate_id.csv {'file': 'grievance_category_master', 'row': 52, 'cause': 'duplicate key'}
+invalid_V3/unknown_department.csv {'file': 'grievance_category_master', 'row': 9, 'cause': 'unknown department'}
+invalid_V3/unknown_field.csv {'file': 'grievance_category_master', 'row': 8, 'cause': 'unknown or duplicate field'}
+invalid_V3/unsafe_closure.csv {'file': 'grievance_category_master', 'row': 18, 'cause': 'unsafe closure'}
+integration passed

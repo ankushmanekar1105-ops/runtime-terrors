@@ -15,5 +15,12 @@ const ROUTES = {
   queue: "/api/officer/tickets",
   detail: "/api/grievances/{id}",
   update: "/api/officer/tickets/{id}",
-  dispute: "/api/grievances/{id}/dispute"
+  dispute: "/api/grievances/{id}/dispute",
+  policyVersions: "/api/admin/policy-versions",
+  policyValidate: "/api/admin/policy-versions/validate",
+  policyActivate: "/api/admin/policy-versions/activate",
+  policyPreview: "/api/admin/policy-versions/{id}",
+  policyCompare: "/api/admin/policy-versions/compare",
+  policyImpact: "/api/admin/policy-versions/{id}/impact",
+  policyDemoReset: "/api/admin/policy-versions/demo-reset"
 };

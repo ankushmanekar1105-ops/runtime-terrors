@@ -103,7 +103,8 @@ function home(role = "CITIZEN", signup = false) {
       <label>Taluka<input name="taluka" value="Nanded" required></label>` : ""}
       ${officer
         ? `<label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
-           <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>`
+           <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>
+           <label>MFA Code (6-digit, if enabled)<input name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
         : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
@@ -112,8 +113,11 @@ function home(role = "CITIZEN", signup = false) {
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
   if (!officer) $("#swap").onclick = () => home(role, !signup);
   onSubmit($("#auth"), async data => {
-    session.user = await (signup ? api.signup(data) : api.login({ ...data, role }));
-    location.hash = officer ? "queue" : "home";
+    const payload = signup ? data : { ...data, ...(officer ? {} : { role }) };
+    if (!payload.totp_code) delete payload.totp_code;
+    session.user = await (signup ? api.signup(payload) : api.login(payload));
+    const r = session.user.role;
+    location.hash = r === "POLICY_ADMIN" ? "policy-admin" : (["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(r) ? "queue" : "home");
   });
 }
 
@@ -300,17 +304,172 @@ async function showDetail(t) {
   });
 }
 
+/* Policy Admin Version Management Dashboard (V1-V4) */
+function policyAdminView() {
+  app.innerHTML = `<h1>Policy Version Management</h1>
+    <p class="muted">Single database schema · immutable version-scoped snapshots · atomic sequential activation (V1 → V4). No citizen PII or raw complaint text is exposed here.</p>
+    <div id="pa-overview" class="panel"><p class="muted">Loading active policy…</p></div>
+    <section class="panel" style="margin-top:1.25rem">
+      <h2>Upload, Validate &amp; Activate Snapshot</h2>
+      <form id="pa-upload">
+        <label>Target Version<select name="version_id" required><option value="V2">V2</option><option value="V3">V3</option><option value="V4">V4</option></select></label>
+        <div class="row">
+          <label>department_directory.csv<input type="file" name="department_directory" accept=".csv" required></label>
+          <label>fields.csv<input type="file" name="fields" accept=".csv" required></label>
+        </div>
+        <div class="row">
+          <label>grievance_category_master.csv<input type="file" name="grievance_category_master" accept=".csv" required></label>
+          <label>local_rules.csv<input type="file" name="local_rules" accept=".csv" required></label>
+        </div>
+        <div class="row">
+          <button type="button" class="ghost" id="pa-validate">Validate (Dry Run)</button>
+          <button type="submit">Activate Sequentially</button>
+        </div>
+      </form>
+      <div id="pa-upload-result" style="margin-top:1rem"></div>
+    </section>
+    <section class="panel" style="margin-top:1.25rem">
+      <h2>Read-Only Historical Preview &amp; Affected Grievances</h2>
+      <div id="pa-version-buttons" class="row"></div>
+      <div id="pa-preview" style="margin-top:1rem"></div>
+      <div id="pa-impact" style="margin-top:1rem"></div>
+    </section>
+    <section class="panel" style="margin-top:1.25rem">
+      <h2>Side-by-Side Version Comparison</h2>
+      <form id="pa-compare" class="row">
+        <label>From<select name="from_v" id="pa-from"></select></label>
+        <label>To<select name="to_v" id="pa-to"></select></label>
+        <button type="submit">Compare Versions</button>
+      </form>
+      <div id="pa-diff" style="margin-top:1rem"></div>
+    </section>
+    <section class="panel" style="margin-top:1.25rem">
+      <h2>Invalid Policy Rejection Logs</h2>
+      <div id="pa-rejections"></div>
+    </section>`;
+
+  const renderErrors = (errs) => Array.isArray(errs)
+    ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>File</th><th>Row</th><th>Cause</th></tr></thead><tbody>${errs.map(e => `<tr><td>${esc(e.file)}</td><td>${esc(e.row)}</td><td>${esc(e.cause)}</td></tr>`).join("")}</tbody></table>`
+    : `<p class="error">${esc(errs)}</p>`;
+
+  const showPreview = async (vid) => {
+    const pBox = $("#pa-preview"), iBox = $("#pa-impact");
+    pBox.innerHTML = `<p class="muted">Loading ${esc(vid)} snapshot…</p>`;
+    try {
+      const [pv, imp] = await Promise.all([api.policyPreview(vid), api.policyImpact(vid)]);
+      const s = pv.snapshot || {};
+      const fieldRows = Object.entries(s.fields || {}).map(([k, f]) => `<tr><td><code>${esc(k)}</code></td><td>${esc(f.kind)}</td><td><code>${esc(f.rule || "—")}</code></td><td>${esc(f.prompt)}</td></tr>`).join("");
+      const catRows = Object.entries(s.categories || {}).slice(0, 15).map(([k, c]) => `<tr><td><code>${esc(k)}</code></td><td>${esc(c.dept)}</td><td>${esc(c.days)}d</td><td>${esc(c.mode)}</td><td>${esc(c.sup)}|${esc(c.sen)}h</td><td>${c.sensitive || c.hidden ? "Protected" : "Standard"}</td></tr>`).join("");
+      pBox.innerHTML = `<h3>${esc(pv.version_id)} (${pv.is_active ? "ACTIVE" : "READ-ONLY HISTORY"})</h3>
+        <p class="muted">Digest: <code>${esc((pv.content_digest || "").slice(0, 16))}…</code> · Activated: ${date(pv.activated_at)}</p>
+        <p><strong>${Object.keys(s.departments || {}).length}</strong> departments · <strong>${Object.keys(s.fields || {}).length}</strong> dynamic fields · <strong>${Object.keys(s.categories || {}).length}</strong> categories · <strong>${Object.keys(s.local_rules || {}).length}</strong> local rules</p>
+        ${fieldRows ? `<h4>Dynamic Fields</h4><table style="width:100%;border-collapse:collapse"><thead><tr><th>Field</th><th>Type</th><th>Constraint</th><th>Prompt</th></tr></thead><tbody>${fieldRows}</tbody></table>` : ""}
+        <h4>Categories (first 15 shown)</h4><table style="width:100%;border-collapse:collapse"><thead><tr><th>ID</th><th>Dept</th><th>SLA</th><th>Evidence</th><th>Escalation</th><th>Policy</th></tr></thead><tbody>${catRows}</tbody></table>`;
+
+      iBox.innerHTML = `<h4>Affected Grievances (${esc(imp.total_affected)})</h4>` + (imp.cases.length
+        ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>ID</th><th>Submitted</th><th>Dept</th><th>SLA Due</th><th>Missing</th><th>Evidence</th><th>Audit</th></tr></thead><tbody>${imp.cases.map(c => `<tr><td><code>${esc(c.grievance_id)}</code></td><td>${date(c.original_submitted_at)}</td><td>${esc(c.old_department)} → ${esc(c.new_department)}</td><td>${date(c.new_sla_deadline)}</td><td>${esc((c.missing_fields || []).join(", ") || "—")}</td><td>${esc(c.evidence_count)}</td><td>${esc(c.audit_count)}</td></tr>`).join("")}</tbody></table>`
+        : `<p class="muted">No grievances re-evaluated on ${esc(vid)}.</p>`);
+    } catch (e) {
+      pBox.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+  };
+
+  const refresh = async () => {
+    const ov = $("#pa-overview");
+    try {
+      const data = await api.policyVersions();
+      ov.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center">
+        <div><strong>Active Version: ${esc(data.active_version)}</strong> · ${esc(data.versions.length)} immutable snapshots · ${esc(data.rejections.length)} rejections logged</div>
+        ${data.demo_reset_enabled ? `<button type="button" class="ghost" id="pa-reset">Reset Isolated Demo to V1</button>` : `<span class="muted">Demo reset disabled (set HF_DEMO_RESET=1)</span>`}
+      </div>`;
+      const resetBtn = $("#pa-reset");
+      if (resetBtn) {
+        resetBtn.onclick = async () => {
+          if (!confirm("Reset active policy back to V1 for demo replay? All grievance IDs, timestamps, evidence, and audit logs are preserved.")) return;
+          try { await api.policyDemoReset(); toast("Demo reset to V1 complete."); refresh(); }
+          catch (e) { toast(e.message); }
+        };
+      }
+      const vBtns = $("#pa-version-buttons");
+      vBtns.innerHTML = data.versions.map(v => `<button type="button" class="${v.is_active ? "" : "ghost"}" data-pv="${esc(v.version_id)}">${esc(v.version_id)}${v.is_active ? " (Active)" : ""}</button>`).join("");
+      vBtns.querySelectorAll("[data-pv]").forEach(b => (b.onclick = () => showPreview(b.dataset.pv)));
+
+      const opts = data.versions.map(v => `<option value="${esc(v.version_id)}">${esc(v.version_id)}</option>`).join("");
+      $("#pa-from").innerHTML = opts;
+      $("#pa-to").innerHTML = opts;
+      if (data.versions.length >= 2) $("#pa-to").value = data.versions[data.versions.length - 1].version_id;
+
+      $("#pa-rejections").innerHTML = data.rejections.length
+        ? data.rejections.map(r => `<div class="box" style="margin-bottom:.75rem"><strong>${esc(r.version_id)}</strong> · ${date(r.created_at)}${renderErrors(r.errors)}</div>`).join("")
+        : `<p class="muted">No invalid policy uploads rejected yet.</p>`;
+      if (data.active_version) showPreview(data.active_version);
+    } catch (e) {
+      ov.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+  };
+
+  $("#pa-validate").onclick = async () => {
+    const out = $("#pa-upload-result");
+    const fd = new FormData($("#pa-upload"));
+    out.innerHTML = `<p class="muted">Validating snapshot…</p>`;
+    try {
+      const r = await api.policyValidate(fd);
+      out.innerHTML = `<div class="box"><strong>VALID:</strong> ${esc(r.version_id)} · digest <code>${esc(r.content_digest.slice(0, 16))}…</code> · ${esc(r.counts.departments)} depts, ${esc(r.counts.fields)} fields, ${esc(r.counts.categories)} cats, ${esc(r.counts.local_rules)} local rules</div>`;
+    } catch (e) {
+      out.innerHTML = `<p class="error">Validation rejected: ${esc(e.message)}</p>`;
+      refresh();
+    }
+  };
+
+  $("#pa-upload").addEventListener("submit", async e => {
+    e.preventDefault();
+    const out = $("#pa-upload-result");
+    const fd = new FormData(e.currentTarget);
+    out.innerHTML = `<p class="muted">Activating snapshot atomically…</p>`;
+    try {
+      const r = await api.policyActivate(fd);
+      out.innerHTML = `<div class="box"><strong>${r.noop ? "IDEMPOTENT NO-OP" : "ACTIVATED"}:</strong> ${esc(r.active_version)} · affected grievances: ${esc(r.affected_count)}</div>`;
+      refresh();
+    } catch (err) {
+      out.innerHTML = `<p class="error">Activation rejected (previous version preserved): ${esc(err.message)}</p>`;
+      refresh();
+    }
+  });
+
+  $("#pa-compare").addEventListener("submit", async e => {
+    e.preventDefault();
+    const box = $("#pa-diff");
+    const fromV = $("#pa-from").value, toV = $("#pa-to").value;
+    box.innerHTML = `<p class="muted">Comparing ${esc(fromV)} → ${esc(toV)}…</p>`;
+    try {
+      const d = await api.policyCompare(fromV, toV);
+      const section = (title, obj) => `<h4>${esc(title)}</h4><p class="muted">+${obj.added.length} added · -${obj.removed.length} removed · ${obj.changed.length} changed</p>` +
+        (obj.added.length ? `<p><strong>Added:</strong> ${esc(obj.added.join(", "))}</p>` : "") +
+        (obj.changed.length ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>Key</th><th>${esc(fromV)}</th><th>${esc(toV)}</th></tr></thead><tbody>${obj.changed.slice(0, 20).map(ch => `<tr><td><code>${esc(ch.key)}</code></td><td><code>${esc(JSON.stringify(ch.from))}</code></td><td><code>${esc(JSON.stringify(ch.to))}</code></td></tr>`).join("")}</tbody></table>` : "");
+      box.innerHTML = section("Departments", d.departments) + section("Dynamic Fields", d.fields) + section("Categories", d.categories) + section("Local Rules", d.local_rules);
+    } catch (err) {
+      box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+    }
+  });
+
+  refresh();
+}
+
 /* Routing */
 function render() {
   const user = session.user, page = location.hash.slice(1);
   if (dialog.open) dialog.close();
   if (!user) { $("#nav").innerHTML = ""; return home(); }
-  const links = user.role === "OFFICER" ? [["queue", "Queue"]] : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"]];
+  const links = user.role === "POLICY_ADMIN"
+    ? [["policy-admin", "Policy Versions"]]
+    : ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(user.role)
+      ? [["queue", "Queue"]]
+      : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"]];
   const current = links.some(([k]) => k === page) ? page : links[0][0];
   $("#nav").innerHTML = links.map(([k, v]) => `<a href="#${k}" ${k === current ? 'aria-current="page"' : ""}>${v}</a>`).join("") +
     `<button class="ghost" id="out">Sign out</button>`;
   $("#out").onclick = () => { session.user = null; location.hash = ""; render(); };
-  ({ home: dashView, file: fileView, mine: mineView, queue: queueView })[current]();
+  ({ home: dashView, file: fileView, mine: mineView, queue: queueView, "policy-admin": policyAdminView })[current]();
 }
 addEventListener("hashchange", () => { if (location.hash !== "#app") render(); });
 render();
