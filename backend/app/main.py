@@ -56,11 +56,19 @@ from app.database import (
     init_db_and_load_csvs,
     utcnow,
 )
+from app.gemini_chat import (
+    ChatError,
+    MAX_REQUEST_BYTES,
+    generate_chat_reply,
+    rate_limiter,
+)
 from app.rag_store import index_historical_grievances, persist_and_index_rag_case
 from app.schemas import (
     AudioDraftResponse,
     AuthResponse,
     CategoryItem,
+    ChatRequest,
+    ChatResponse,
     CitizenTicketItem,
     CitizenTicketListResponse,
     DisputeRequest,
@@ -890,3 +898,77 @@ async def mock_webhook_receiver(request: Request):
         "signature_present": bool(request.headers.get("X-Webhook-Signature")),
         "keys": sorted(body.keys()) if isinstance(body, dict) else [],
     }
+
+
+# --- AI Chatbot ---
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first = forwarded.split(",", 1)[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+@app.post("/api/chat", response_model=ChatResponse, tags=["Chatbot"])
+async def chat_with_gemini(request: Request):
+    """Handle multi-turn AI assistant chat requests securely via Google Gemini."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_REQUEST_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Request payload is too large. Please shorten your message.",
+                )
+        except ValueError:
+            pass
+
+    raw_body = await request.body()
+    if len(raw_body) > MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Request payload is too large. Please shorten your message.",
+        )
+
+    client_ip = _get_client_ip(request)
+    allowed, retry_after = rate_limiter.check(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="You are sending messages too quickly. Please wait a moment and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    try:
+        payload = ChatRequest.model_validate_json(raw_body)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid chat request. Please provide a non-empty message (max 4,000 characters).",
+        )
+
+    if not payload.message.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a message before sending.",
+        )
+
+    history_pairs = [(item.role, item.content) for item in payload.history]
+    try:
+        from starlette.concurrency import run_in_threadpool
+
+        reply = await run_in_threadpool(generate_chat_reply, payload.message, history_pairs)
+    except ChatError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except Exception:
+        logger.exception("Unexpected error in /api/chat")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Sorry, something went wrong while processing your message. Please try again.",
+        )
+
+    return ChatResponse(reply=reply)

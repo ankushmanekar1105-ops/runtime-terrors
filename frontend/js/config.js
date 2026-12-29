@@ -1,5 +1,10 @@
-// Backend address. For local testing use "http://127.0.0.1:8000"
-const API_BASE = "https://hackfusion04.onrender.com";
+// Backend address: auto-detect local development vs deployed API
+const API_BASE = (
+  location.protocol === "file:" ||
+  ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].includes(location.hostname)
+)
+  ? "http://127.0.0.1:8000"
+  : "https://hackfusion04.onrender.com";
 
 const ROUTES = {
   stats: "/api/stats",
@@ -15,5 +20,6 @@ const ROUTES = {
   queue: "/api/officer/tickets",
   detail: "/api/grievances/{id}",
   update: "/api/officer/tickets/{id}",
-  dispute: "/api/grievances/{id}/dispute"
+  dispute: "/api/grievances/{id}/dispute",
+  chat: "/api/chat"
 };
