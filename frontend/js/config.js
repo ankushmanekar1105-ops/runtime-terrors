@@ -9,6 +9,7 @@ const ROUTES = {
   voice: "/api/voice/letter",
   login: "/api/auth/login",
   signup: "/api/auth/signup",
+  categories: "/api/categories",
   draft: "/api/grievances/draft",
   submit: "/api/grievances/submit",
   mine: "/api/grievances/my",

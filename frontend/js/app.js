@@ -70,14 +70,19 @@ function home(role = "CITIZEN", signup = false) {
     const rs = [["reduce", "Reduce", "Buy and use only what you need, so less becomes waste."],
     ["reuse", "Reuse", "Repair, share and use things again before throwing them away."],
     ["recycle", "Recycle", "Keep wet and dry waste apart so it can be processed."]];
-  app.innerHTML = `<div class="split"><section><h1>Your complaint should not have to wait in a queue.</h1>
+  app.innerHTML = `<div class="split split-home"><section><h1>Your complaint should not have to wait in a queue.</h1>
       <p class="lead">Type or speak your problem. AI agents sort it, send it to the right department and set a deadline. Officers stay in charge of decisions.</p>
       <ol class="route">
         <li><b>You describe the problem</b><span>Text or voice, in English, Hindi or Marathi.</span></li>
         <li><b>Personal details are masked</b><span>Then the complaint is classified and prioritised.</span></li>
         <li><b>Past and duplicate cases are checked</b><span>So repeat problems are handled together.</span></li>
         <li><b>The department gets it with a deadline</b><span>You can follow every step and dispute the outcome.</span></li>
-      </ol></section>
+      </ol>
+      <ul class="highlights" aria-label="Key features">
+        <li>English · हिन्दी · मराठी</li>
+        <li>20 departments</li>
+        <li>Voice &amp; text intake</li>
+      </ul></section>
     <section class="panel" id="account"></section></div>
     <section class="band"><h2>What you can report</h2>${gallery()}</section>
     <section class="band"><h2>Waste less, keep your area clean</h2>
@@ -85,12 +90,12 @@ function home(role = "CITIZEN", signup = false) {
     <section class="band"><h2>Complaints on Sukrut so far</h2><div id="public"></div></section>
     <section class="band"><h2>Public grievances across India</h2>
       <p class="muted">Government of India’s CPGRAMS portal, 2016 to 28 February 2026. These are not Sukrut’s figures.</p>
-      ${chart(20419829, 293915, 0, [["Registered, 2016 to Feb 2026", 20264118], ["Carried over from before 2016", 449626]], "2.07 Cr")}
+      ${chart(20419829, 293915, 0, [["Registered, 2016 to Feb 2026", 20264118], ["Carried over from before 2016", 449626]], "2.07 Cr", "global")}
       <p class="muted">“Closed” means disposed of by a department, which may not mean the citizen was satisfied. <a href="https://www.pib.gov.in/PressReleasePage.aspx?PRID=2247914" target="_blank" rel="noopener">Source: Press Information Bureau</a></p></section>`;
   const box = $("#public");
   load(box, async () => {
     const n = await api.stats();
-    box.innerHTML = chart(n.solved, n.in_progress, n.waiting, [["Citizens registered", n.citizens ?? "–"], ["From urban areas", n.urban ?? "–"], ["From rural areas", n.rural ?? "–"], ["Area not recorded", n.unknown ?? "–"]]) + `<p class="muted">Live totals from this website. ${esc(n.sample ?? 0)} of these are sample records from the project data.</p>`;
+    box.innerHTML = chart(n.solved, n.in_progress, n.waiting, [["Citizens registered", n.citizens ?? "–"], ["From urban areas", n.urban ?? "–"], ["From rural areas", n.rural ?? "–"], ["Area not recorded", n.unknown ?? "–"]], "", "global") + `<p class="muted">Live totals from this website. ${esc(n.sample ?? 0)} of these are sample records from the project data.</p>`;
   });
   $("#account").innerHTML = `
     <div class="tabs">
@@ -102,7 +107,9 @@ function home(role = "CITIZEN", signup = false) {
     ${signup ? `<label>Full name<input name="name" required autocomplete="name"></label>
       <label>Taluka<input name="taluka" value="Nanded" required></label>` : ""}
       ${officer
-        ? `<label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
+        ? `<label>Officer post / role<select name="officer_role" id="officerRole" required>${buildOfficerRoleOptionsHtml()}</select></label>
+           <label id="officerDepartmentWrap" hidden>Associated department / post<select name="officer_department" id="officerDepartment">${buildDepartmentPostOptionsHtml()}</select></label>
+           <label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
            <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>`
         : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
@@ -110,10 +117,45 @@ function home(role = "CITIZEN", signup = false) {
     </form>
     ${officer ? "" : `<p class="muted" style="margin:1rem 0 0">${signup ? "Already registered?" : "New here?"} <button type="button" class="link" id="swap">${signup ? "Sign in" : "Create an account"}</button></p>`}`;
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
+  if (officer) {
+    const roleEl = $("#officerRole"), deptWrap = $("#officerDepartmentWrap"), deptEl = $("#officerDepartment");
+    const syncRoleInfo = () => {
+      const needsDept = roleRequiresDepartment(roleEl.value);
+      deptWrap.hidden = !needsDept;
+      deptEl.required = needsDept;
+      if (!needsDept) deptEl.value = "";
+    };
+    roleEl.addEventListener("change", syncRoleInfo);
+    syncRoleInfo();
+  }
   if (!officer) $("#swap").onclick = () => home(role, !signup);
   onSubmit($("#auth"), async data => {
+    if (officer) {
+      const officerRole = (data.officer_role || "").trim();
+      const needsDept = roleRequiresDepartment(officerRole);
+      const officerDepartment = needsDept ? (data.officer_department || "").trim() : "";
+      if (!ROLE_MATRIX[officerRole]) {
+        $("#officerRole").focus();
+        throw new Error("Please select your officer post / role before signing in.");
+      }
+      if (needsDept && !officerDepartment) {
+        $("#officerDepartment").focus();
+        throw new Error("Please select your associated department / post before signing in.");
+      }
+      const res = await api.login({ identifier: data.identifier, secret: data.secret, role: "OFFICER" });
+      const meta = ROLE_MATRIX[officerRole];
+      session.user = {
+        ...res,
+        officer_role: officerRole,
+        officer_role_label: meta.label,
+        officer_department_id: officerDepartment,
+        officer_department: officerDepartment ? getDepartmentPostLabel(officerDepartment) : ""
+      };
+      location.hash = "queue";
+      return;
+    }
     session.user = await (signup ? api.signup(data) : api.login({ ...data, role }));
-    location.hash = officer ? "queue" : "home";
+    location.hash = "home";
   });
 }
 
@@ -121,37 +163,86 @@ function home(role = "CITIZEN", signup = false) {
 const TALUKAS = "Nanded Ardhapur Mudkhed Bhokar Biloli Degloor Kandhar Loha Naigaon Hadgaon Kinwat Mahur Dharmabad Umri Himayatnagar Mukhed".split(" ");
 function donut(tickets) {
   const solved = tickets.filter(done).length, progress = tickets.filter(t => t.status === "IN_PROGRESS").length;
-  return chart(solved, progress, tickets.length - solved - progress);
+  return chart(solved, progress, tickets.length - solved - progress, [], "", "user");
 }
-function chart(solved, progress, waiting, extra = [], national = "") {
+function chart(solved, progress, waiting, extra = [], national = "", scope = "global") {
   const total = solved + progress + waiting;
-  const parts = [["Solved", solved, "#5fdda8"], ["In progress", progress, "#5b8ff9"], ["Waiting", waiting, "#f6bd16"]];
-  // Ring segments with rounded corners. Very small values keep a visible minimum.
-  const shown = parts.filter(p => p[1]);
-  const sweeps = shown.map(p => Math.max(18, (p[1] / total) * 360));
-  const scale = 360 / sweeps.reduce((a, b) => a + b, 0);
-  const point = (r, deg) => `${110 + r * Math.sin((deg * Math.PI) / 180)} ${110 - r * Math.cos((deg * Math.PI) / 180)}`;
-  let at = 0;
-  const ring = shown.map(([, , c], i) => {
-    const a = at + 5, b = (at += sweeps[i] * scale) - 5, big = b - a > 180 ? 1 : 0;
-    return `<path fill="${c}" stroke="${c}" stroke-width="10" stroke-linejoin="round" d="M${point(100, a)}A100 100 0 ${big} 1 ${point(100, b)}L${point(72, b)}A72 72 0 ${big} 0 ${point(72, a)}Z"/>`;
-  }).join("");
-  return `<div class="chart"><svg viewBox="0 0 220 220" role="img" aria-label="${total} complaints">${ring}<text x="110" y="112" class="big" style="${national ? "font-size:30px" : ""}">${national || total}</text><text x="110" y="134">${national ? "complaints" : "registered"}</text></svg>
-    <ul>${[...extra, ...(national ? [["Closed", solved, parts[0][2]], ["Pending", progress, parts[1][2]]] : parts)].map(([k, n, c]) => `<li><i style="background:${c || "transparent"}"></i>${k}<b>${esc(typeof n === "number" ? n.toLocaleString("en-IN") : n)}</b></li>`).join("")}</ul></div>`;
+  const parts = [["Solved", solved, "#157347"], ["In progress", progress, "#1f4fd1"], ["Waiting", waiting, "#d99026"]];
+  // Ring segments with rounded corners; show soft neutral ring when empty.
+  const shown = parts.filter(p => p[1] > 0);
+  let ring = `<circle cx="110" cy="110" r="86" fill="none" stroke="#e9edf4" stroke-width="26"/>`;
+  if (shown.length > 0 && total > 0) {
+    const sweeps = shown.map(p => Math.max(18, (p[1] / total) * 360));
+    const scale = 360 / sweeps.reduce((a, b) => a + b, 0);
+    const point = (r, deg) => `${110 + r * Math.sin((deg * Math.PI) / 180)} ${110 - r * Math.cos((deg * Math.PI) / 180)}`;
+    let at = 0;
+    const gap = shown.length > 1 ? 4 : 0;
+    ring = shown.map(([, , c], i) => {
+      const a = at + gap, b = (at += sweeps[i] * scale) - gap, big = b - a > 180 ? 1 : 0;
+      if (shown.length === 1) {
+        return `<circle cx="110" cy="110" r="86" fill="none" stroke="${c}" stroke-width="26"/>`;
+      }
+      return `<path fill="${c}" stroke="${c}" stroke-width="6" stroke-linejoin="round" d="M${point(100, a)}A100 100 0 ${big} 1 ${point(100, b)}L${point(72, b)}A72 72 0 ${big} 0 ${point(72, a)}Z"/>`;
+    }).join("");
+  }
+  const legendRows = [...extra, ...(national ? [["Closed", solved, parts[0][2]], ["Pending", progress, parts[1][2]]] : parts)];
+  return `<div class="chart chart-${esc(scope)}"><svg viewBox="0 0 220 220" role="img" aria-label="${total} complaints">${ring}<text x="110" y="112" class="big" style="${national ? "font-size:30px" : ""}">${national || total}</text><text x="110" y="135">${national ? "complaints" : "registered"}</text></svg>
+    <ul>${legendRows.map(([k, n, c]) => `<li><i style="background:${c || "#dde2ea"}"></i><span>${k}</span><b>${esc(typeof n === "number" ? n.toLocaleString("en-IN") : n)}</b></li>`).join("")}</ul></div>`;
 }
-const SERVICES = [["water", "Water supply"], ["garbage", "Cleanliness and garbage"], ["road", "Roads and potholes"], ["light", "Street lights"]];
-// Photos before login, names only after login.
+const SERVICES = [["water", "Water supply"], ["garbage", "Cleanliness and garbage"], ["road", "Roads and potholes"], ["light", "Street lights"], ["charging", "EV charging stations"]];
+const SERVICE_ICONS = {
+  water: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7s6.5 7 6.5 11.8a6.5 6.5 0 0 1-13 0C5.5 9.7 12 2.7 12 2.7Z"/></svg>`,
+  garbage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5"/></svg>`,
+  road: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20L9 4M20 20L15 4M12 6v2M12 11v3M12 17v2"/></svg>`,
+  light: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0 0 12 3Z"/></svg>`,
+  charging: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="10" height="16" rx="2"/><path d="M14 8h2a2 2 0 0 1 2 2v5a1.5 1.5 0 0 0 3 0V9l-2-2M9.5 8l-2 4h3l-2 4"/></svg>`
+};
+// Photos before login, crisp icon cards after login.
 const gallery = () => `<div class="gallery">${SERVICES.map(([f, t]) => `<figure><img src="img/${f}.jpg" alt="${t}" loading="lazy"><figcaption>${t}</figcaption></figure>`).join("")}</div>`;
-const serviceList = () => `<ul class="tickets">${SERVICES.map(([, t]) => `<li><a class="service" href="#file">${t}</a></li>`).join("")}</ul>`;
-let mode = "type";
+const serviceList = () => `<div class="service-grid">${SERVICES.map(([f, t]) => `<a class="service-card" href="#file" data-service="${f}"><span class="service-ico">${SERVICE_ICONS[f] || ""}</span><span>${t}</span></a>`).join("")}</div>`;
+let mode = "type", prefillService = null;
 function dashView() {
-  app.innerHTML = `<h1>Namaste, ${esc(session.user.name)}</h1><p class="lead">How would you like to file your complaint?</p>
-    <div class="modes"><a href="#file" data-mode="speak" class="mode talk"><span aria-hidden="true">🎙️</span><b>Talk</b>Speak and get a letter written for you</a>
-    <a href="#file" data-mode="type" class="mode"><span aria-hidden="true">✍️</span><b>Type</b>Write it in your own words</a></div>
-    <h2>Your complaints</h2><div id="chart"></div><h2>What you can report</h2>${serviceList()}`;
+  app.innerHTML = `<section class="dash-hero">
+      <h1>Namaste, ${esc(session.user.name)}</h1>
+      <p class="lead">File a complaint by voice or text, or track your recent reports.</p>
+      <div class="modes">
+        <a href="#file" data-mode="speak" class="mode talk"><span class="mode-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg></span><b>Talk</b><small>Speak and get a letter written for you</small></a>
+        <a href="#file" data-mode="type" class="mode"><span class="mode-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span><b>Type</b><small>Write it in your own words</small></a>
+      </div>
+    </section>
+    <section class="dash-overview">
+      <h2>Your complaints</h2>
+      <div id="chart"></div>
+    </section>
+    <section class="dash-recent">
+      <div class="row" style="justify-content:space-between;align-items:baseline;margin-bottom:.6rem">
+        <h2 style="margin:0;font-size:1.15rem">Recent complaints</h2>
+        <a href="#mine" class="muted" style="font-size:.88rem;font-weight:600">View all →</a>
+      </div>
+      <div id="recent"></div>
+    </section>
+    <section class="dash-services"><h2>What you can report</h2>${serviceList()}</section>`;
   app.querySelectorAll("[data-mode]").forEach(a => (a.onclick = () => (mode = a.dataset.mode)));
-  const box = $("#chart");
-  load(box, async () => (box.innerHTML = donut((await api.mine()).tickets)));
+  app.querySelectorAll("[data-service]").forEach(a => (a.onclick = () => (prefillService = a.dataset.service)));
+  const chartBox = $("#chart"), recentBox = $("#recent");
+  load(chartBox, async () => {
+    const tickets = (await api.mine()).tickets || [];
+    const active = tickets.filter(t => !done(t)).length;
+    const overdue = tickets.filter(t => !done(t) && Date.parse(t.sla_deadline) < Date.now()).length;
+    const solved = tickets.filter(done).length;
+    chartBox.innerHTML = `<div class="dash-chart-row">${donut(tickets)}
+      <div class="mini-stats">
+        <div><b>${active}</b><span>Active</span></div>
+        <div><b class="${overdue ? "CRITICAL" : ""}">${overdue}</b><span>Overdue</span></div>
+        <div><b class="LOW">${solved}</b><span>Solved</span></div>
+      </div></div>`;
+    if (!tickets.length) {
+      recentBox.innerHTML = `<div class="panel empty-compact"><p class="muted" style="margin:0">No complaints submitted yet. Choose <b>Talk</b> or <b>Type</b> above to file your first report.</p></div>`;
+    } else {
+      recentBox.innerHTML = `<ul class="tickets">${tickets.slice(0, 3).map(t => `<li><button type="button" class="ticket" data-recent="${esc(t.grievance_id)}"><strong>${esc(t.summary)}</strong><span class="tag ${esc(t.status)}">${label(t.status)}</span><span class="muted">${esc(t.grievance_id)} • ${esc(t.department)}</span></button></li>`).join("")}</ul>`;
+      recentBox.querySelectorAll("[data-recent]").forEach(b => (b.onclick = () => showDetail(tickets.find(t => t.grievance_id === b.dataset.recent))));
+    }
+  });
 }
 async function removeTicket(g) {
   if (!confirm(`Delete complaint ${g}? This cannot be undone.`)) return;
@@ -168,13 +259,38 @@ function fileView() {
     <form id="draft" hidden>
       <div class="row"><label>Language<select name="language"><option value="en">English</option><option value="hi">हिन्दी</option><option value="mr">मराठी</option></select></label>
       <label>Taluka<select name="taluka">${TALUKAS.map(t => `<option ${t === session.user.taluka ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
+      <label>Category ID<select name="category_id" id="categorySelect">${buildCategoryOptionsHtml("", true)}</select></label>
+      <label id="customCategoryWrap" hidden>Describe your category<input name="custom_category" id="customCategoryInput" placeholder="Enter the category or issue type (since it is not listed above)"></label>
       <label>Area type<select name="area" required><option value="">Choose one</option><option>Urban</option><option>Rural</option></select></label>
       <label>Area or ward<input name="locality" placeholder="For example, Ward 4, near the bus stand"></label>
       <label>Your complaint<textarea name="raw_text" required></textarea></label>
       <div class="row"><button>Review complaint</button></div>
     </form></section>
-    <section id="review" class="panel" aria-live="polite"><h2>Review</h2><p class="muted">The department, priority and deadline will appear here before anything is submitted.</p></section></div>`;
+    <section id="review" class="panel review-sticky" aria-live="polite"><h2>Review</h2><p class="muted">The department, priority and deadline will appear here before anything is submitted.</p>
+      <ol class="review-steps"><li><b>1. Describe the issue</b><span>Pick a language, category and location.</span></li><li><b>2. Privacy &amp; routing</b><span>Personal details are masked automatically.</span></li><li><b>3. Confirm &amp; track</b><span>Submit once you verify the deadline and department.</span></li></ol></section></div>`;
   const form = $("#draft");
+  const categorySelect = $("#categorySelect");
+  const customWrap = $("#customCategoryWrap");
+  const customInput = $("#customCategoryInput");
+  const syncCustomCategory = () => {
+    const isOther = categorySelect.value === OTHER_CATEGORY_VALUE;
+    customWrap.hidden = !isOther;
+    customInput.required = isOther;
+    if (!isOther) customInput.value = "";
+  };
+  categorySelect.addEventListener("change", syncCustomCategory);
+  if (prefillService === "charging") {
+    categorySelect.value = OTHER_CATEGORY_VALUE;
+    syncCustomCategory();
+    customInput.value = "EV charging station issue";
+  }
+  prefillService = null;
+  refreshCategoriesFromApi().then(() => {
+    if (!form.isConnected) return;
+    const prev = categorySelect.value;
+    categorySelect.innerHTML = buildCategoryOptionsHtml(prev, true);
+    syncCustomCategory();
+  });
   const choose = mode => {
     app.querySelectorAll("[data-mode]").forEach(b => b.setAttribute("aria-pressed", b.dataset.mode === mode));
     $("#voice").hidden = mode !== "speak";
@@ -194,20 +310,57 @@ function fileView() {
   let version = 0;
   const clearReview = () => { version++; $("#review").innerHTML = `<h2>Review</h2><p class="muted">Select “Review complaint” to see the result.</p>`; };
   form.addEventListener("input", clearReview);
+  form.addEventListener("change", clearReview);
   onSubmit(form, async data => {
     const asked = version;
-    const d = await api.draft({ raw_text: data.raw_text, language: data.language, taluka: data.taluka });
+    const selectedCategory = (data.category_id || "").trim();
+    const customCategory = (data.custom_category || "").trim();
+    const isOther = selectedCategory === OTHER_CATEGORY_VALUE;
+    if (isOther && !customCategory) {
+      customInput.focus();
+      throw new Error("Please describe your category since it is not in the listed options.");
+    }
+    const rawTextForApi = isOther
+      ? `[Custom Category: ${customCategory}] ${data.raw_text}`
+      : data.raw_text;
+    const draftPayload = { raw_text: rawTextForApi, language: data.language, taluka: data.taluka };
+    if (selectedCategory && !isOther) draftPayload.category_id = selectedCategory;
+
+    const d = await api.draft(draftPayload);
     if (asked !== version || !form.isConnected) return;
-    $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to<b>${esc(d.department)}</b>${esc(data.locality || "Area not given")}, ${esc(d.taluka)} taluka</div><p>${esc(d.summary)}</p>
+
+    const chosenCat = selectedCategory && !isOther ? getCategoryById(selectedCategory) : null;
+    const effectiveCategoryId = isOther ? OTHER_FALLBACK_CATEGORY_ID : (selectedCategory || d.category_id);
+    const effectiveCatMeta = getCategoryById(effectiveCategoryId);
+    const effectiveDepartment = isOther
+      ? (effectiveCatMeta?.department_name || "District Grievance Coordination Cell")
+      : (chosenCat?.department_name || d.department);
+    const effectiveSummary = isOther && !String(d.summary || "").includes(customCategory)
+      ? `[Custom Category: ${customCategory}] ${d.summary}`
+      : d.summary;
+    const categoryDisplay = isOther
+      ? `Other — ${customCategory} (routed to ${effectiveCategoryId}: ${effectiveDepartment})`
+      : `${effectiveCategoryId}${effectiveCatMeta?.subcategory_name ? ` — ${effectiveCatMeta.subcategory_name}` : ""}`;
+
+    $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to<b>${esc(effectiveDepartment)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
       ${d.duplicate_count ? `<p class="same">${esc(d.duplicate_count)} earlier report(s) of this type in your taluka.</p>` : ""}
-      <dl><dt>Priority</dt><dd class="${esc(d.priority)}">${label(d.priority)}</dd>
+      <dl><dt>Category</dt><dd>${esc(categoryDisplay)}</dd>
+      <dt>Priority</dt><dd class="${esc(d.priority)}">${label(d.priority)}</dd>
       <dt>Target time</dt><dd>${esc(d.estimated_sla_hours)} hours</dd></dl>
       <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
       ${d.similar_cases.length ? `<h3>How similar cases were resolved</h3>${d.similar_cases.slice(0, 3).map(c => `<div class="box">${esc(c.resolution_text)}<br><span class="muted">${esc(c.resolution_days)} days</span></div>`).join("")}` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
       const { duplicate_count, similar_cases, ...fields } = d;
-      const r = await api.submit({ ...fields, raw_text: data.raw_text, language: data.language, locality: `${data.area}: ${data.locality || "Not given"}` });
+      const r = await api.submit({
+        ...fields,
+        category_id: effectiveCategoryId,
+        department: effectiveDepartment,
+        summary: effectiveSummary,
+        raw_text: rawTextForApi,
+        language: data.language,
+        locality: `${data.area}: ${data.locality || "Not given"}`
+      });
       toast(`Complaint ${r.grievance_id} submitted.`);
       location.hash = "mine";
     });
@@ -251,7 +404,15 @@ function mineView() {
 
 function queueView() {
   const options = list => list.map(v => `<option value="${v}">${label(v)}</option>`).join("");
-  app.innerHTML = `<h1>Complaint queue</h1><div id="counts"></div>
+  const u = session.user || {};
+  const roleCard = u.officer_role ? `<div class="panel" style="margin-bottom:1.25rem">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <strong>${esc(u.officer_role_label || u.officer_role)}</strong>
+        <span class="tag">${esc(u.officer_role)}</span>
+      </div>
+      ${u.officer_department ? `<p class="muted" style="margin:.35rem 0 0">${esc(u.officer_department)}</p>` : ""}
+    </div>` : "";
+  app.innerHTML = `<h1>Complaint queue</h1>${roleCard}<div id="counts"></div>
     <div class="row"><label>Search<input id="search" type="search" placeholder="ID, summary or department"></label>
     <label>Status<select id="status"><option value="">All</option>${options(["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"])}</select></label>
     <label>Priority<select id="priority"><option value="">All</option>${options(["CRITICAL", "HIGH", "MEDIUM", "LOW"])}</select></label></div><div id="list"></div>`;

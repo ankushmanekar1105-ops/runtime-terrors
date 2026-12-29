@@ -38,6 +38,7 @@ const api = {
   voice: body => post("voice", body),
   login: body => post("login", body),
   signup: body => post("signup", body),
+  categories: async () => request(route("categories")),
   draft: body => post("draft", body),
   submit: body => post("submit", body),
   mine: async () => request(route("mine")),
