@@ -1318,6 +1318,7 @@ def submit_grievance(
         created_at=now,
         updated_at=now,
     )
+    ticket.policy_version = ticket.policy_version or "V1"
     db.add(ticket)
     # Atomically transfer citizen draft ISSUE attachments onto the new grievance.
     if req.draft_id:
@@ -1330,6 +1331,12 @@ def submit_grievance(
             draft_obj.status = "SUBMITTED"
             draft_obj.submitted_grievance_id = gid
             draft_obj.updated_at = now
+    if not IS_SQLITE:
+        from app.extensions.v1_bridge import hf_sync_new_host_grievance
+
+        active_v = hf_sync_new_host_grievance(db, ticket, actor_uid=str(user.id), raw_report=raw_stored)
+        if active_v is not None:
+            ticket.policy_version = f"V{active_v}"
     db.commit()
     db.refresh(ticket)
 
@@ -1378,6 +1385,49 @@ def get_grievance_detail(
 ):
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
     if not ticket:
+        if not IS_SQLITE:
+            from app.extensions.v1_bridge import hf_get_case_snapshot
+
+            snap = hf_get_case_snapshot(db, grievance_id)
+            if snap:
+                eff = _effective_role(user.role)
+                if eff not in _STAFF_ROLES and str(snap["citizen"]) != str(user.id):
+                    raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
+                if eff in ("DUTY_OFFICER", "SUPERVISOR") and (
+                    (user.taluka and user.taluka.lower() != (snap["taluka"] or "").lower())
+                    or (user.department_id and user.department_id != snap["dept"])
+                ):
+                    raise HTTPException(status_code=404, detail="Grievance not found.")
+                return {
+                    "grievance_id": snap["id"],
+                    "citizen_name": "Protected Citizen" if snap["protected"] else (snap["legacy_citizen_name"] or "Citizen"),
+                    "citizen_contact": "HIDDEN (Protected Identity)" if snap["protected"] else "On file",
+                    "summary": (snap["report"] or "")[:160],
+                    "masked_text": mask_pii(snap["report"] or ""),
+                    "category_id": snap["cat"],
+                    "department": snap["dept"],
+                    "taluka": snap["taluka"],
+                    "locality": snap["locality"],
+                    "priority": "HIGH" if snap["review"] else "MEDIUM",
+                    "status": snap["state"],
+                    "policy_version": f"V{snap['v']}",
+                    "source_origin": snap["source_origin"],
+                    "missing_fields": list(snap["missing"] or []),
+                    "sla_deadline": format_iso(snap["deadline"] or snap["due"]),
+                    "created_at": format_iso(snap["submitted"]),
+                    "audit_logs": [
+                        {
+                            "id": e["seq"],
+                            "action_type": e["kind"],
+                            "actor": "HF_ENGINE",
+                            "model": f"policy-v{e['v']}",
+                            "confidence": 1.0,
+                            "timestamp": e["at"],
+                            "reasoning": f"dept={e['dept']}, lvl={e['lvl']}, rev={e['rev']}",
+                        }
+                        for e in snap["events"]
+                    ],
+                }
         raise HTTPException(status_code=404, detail="Grievance not found.")
     if user.role != "OFFICER" and ticket.citizen_user_id != user.id:
         raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
@@ -2146,6 +2196,13 @@ def list_policy_versions(
     db: Session = Depends(get_db),
 ):
     del admin
+    if not IS_SQLITE:
+        from app.extensions.v1_bridge import hf_get_policy_overview
+
+        hf_ov = hf_get_policy_overview(db)
+        if hf_ov.get("versions"):
+            hf_ov["demo_reset_enabled"] = os.getenv("HF_DEMO_RESET", "0") == "1"
+            return hf_ov
     _ensure_v1_snapshot(db)
     snaps = db.query(PolicySnapshot).order_by(PolicySnapshot.version_num.asc()).all()
     rejections = db.query(PolicyRejectionLog).order_by(PolicyRejectionLog.id.desc()).limit(100).all()
@@ -2343,6 +2400,12 @@ def compare_policy_versions(
     db: Session = Depends(get_db),
 ):
     del admin
+    if not IS_SQLITE:
+        from app.extensions.v1_bridge import hf_compare_policy
+
+        res = hf_compare_policy(db, from_v, to_v)
+        if res is not None:
+            return res
     _ensure_v1_snapshot(db)
     s_from = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == from_v).first()
     s_to = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == to_v).first()
@@ -2446,6 +2509,12 @@ def preview_policy_version(
     db: Session = Depends(get_db),
 ):
     del admin
+    if not IS_SQLITE:
+        from app.extensions.v1_bridge import hf_preview_policy
+
+        res = hf_preview_policy(db, version_id)
+        if res is not None:
+            return res
     _ensure_v1_snapshot(db)
     vid = version_id.strip().upper()
     snap = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == vid).first()
@@ -2470,6 +2539,10 @@ def policy_version_impact(
 ):
     """Sanitized affected-grievance report (never exposes raw complaint text or citizen PII)."""
     del admin
+    if not IS_SQLITE:
+        from app.extensions.v1_bridge import hf_policy_impact
+
+        return hf_policy_impact(db, version_id)
     vid = version_id.strip().upper()
     rows = (
         db.query(PolicyImpactLog)

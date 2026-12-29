@@ -31,10 +31,17 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 logger = logging.getLogger(__name__)
 
-# Load repo-root .env without overriding explicit process environment variables
-# (so `python run.py sqlite` can override DATABASE_URL cleanly).
+# Load env file without overriding explicit process environment variables.
+# Optional HF_ENV_FILE lets local dev target the isolated test branch cleanly
+# without ever overwriting root .env (production credentials).
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
+_env_override = os.getenv("HF_ENV_FILE", "").strip()
+if _env_override:
+    _env_path = Path(_env_override)
+    if not _env_path.is_absolute():
+        _env_path = (REPO_ROOT / _env_path).resolve()
+    load_dotenv(_env_path, override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 load_dotenv(BACKEND_DIR / ".env", override=False)
 
@@ -80,6 +87,7 @@ def resolve_data_dir() -> Path:
 
 
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", ""))
+DATABASE_URL_DIRECT = normalize_database_url(os.getenv("DATABASE_URL_DIRECT") or os.getenv("DATABASE_URL", ""))
 IS_SQLITE = DATABASE_URL.startswith("sqlite:")
 
 _engine_kwargs: dict = {"future": True}

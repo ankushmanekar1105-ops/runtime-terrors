@@ -1304,6 +1304,310 @@
         }
       }
     },
+    "/api/admin/policy-versions": {
+      "get": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "List Policy Versions",
+        "operationId": "list_policy_versions_api_admin_policy_versions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/admin/policy-versions/validate": {
+      "post": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Validate Policy Snapshot",
+        "operationId": "validate_policy_snapshot_api_admin_policy_versions_validate_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_validate_policy_snapshot_api_admin_policy_versions_validate_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/admin/policy-versions/activate": {
+      "post": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Activate Policy Snapshot",
+        "operationId": "activate_policy_snapshot_api_admin_policy_versions_activate_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_activate_policy_snapshot_api_admin_policy_versions_activate_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/admin/policy-versions/compare": {
+      "get": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Compare Policy Versions",
+        "operationId": "compare_policy_versions_api_admin_policy_versions_compare_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "from_v",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^V[1-4]$",
+              "title": "From V"
+            }
+          },
+          {
+            "name": "to_v",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^V[1-4]$",
+              "title": "To V"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/policy-versions/demo-reset": {
+      "post": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Demo Reset Policy Versions",
+        "description": "Isolated demo reset back to V1. Strictly gated by HF_DEMO_RESET=1.\n\nPreserves ALL grievance IDs, original submission timestamps, evidence records,\nand append-only audit logs!",
+        "operationId": "demo_reset_policy_versions_api_admin_policy_versions_demo_reset_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyDemoResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/admin/policy-versions/{version_id}": {
+      "get": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Preview Policy Version",
+        "operationId": "preview_policy_version_api_admin_policy_versions__version_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "version_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Version Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/policy-versions/{version_id}/impact": {
+      "get": {
+        "tags": [
+          "Policy Admin"
+        ],
+        "summary": "Policy Version Impact",
+        "description": "Sanitized affected-grievance report (never exposes raw complaint text or citizen PII).",
+        "operationId": "policy_version_impact_api_admin_policy_versions__version_id__impact_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "version_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Version Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/webhooks/logs": {
       "get": {
         "tags": [
@@ -1725,6 +2029,47 @@
         ],
         "title": "AuthResponse"
       },
+      "Body_activate_policy_snapshot_api_admin_policy_versions_activate_post": {
+        "properties": {
+          "department_directory": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Department Directory"
+          },
+          "fields": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Fields"
+          },
+          "grievance_category_master": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Grievance Category Master"
+          },
+          "local_rules": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Local Rules"
+          },
+          "version_id": {
+            "type": "string",
+            "title": "Version Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "department_directory",
+          "fields",
+          "grievance_category_master",
+          "local_rules",
+          "version_id"
+        ],
+        "title": "Body_activate_policy_snapshot_api_admin_policy_versions_activate_post"
+      },
       "Body_draft_grievance_audio_api_grievances_draft_audio_post": {
         "properties": {
           "file": {
@@ -1816,6 +2161,47 @@
           "file"
         ],
         "title": "Body_upload_draft_image_api_grievances_drafts__draft_id__images_post"
+      },
+      "Body_validate_policy_snapshot_api_admin_policy_versions_validate_post": {
+        "properties": {
+          "department_directory": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Department Directory"
+          },
+          "fields": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Fields"
+          },
+          "grievance_category_master": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Grievance Category Master"
+          },
+          "local_rules": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Local Rules"
+          },
+          "version_id": {
+            "type": "string",
+            "title": "Version Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "department_directory",
+          "fields",
+          "grievance_category_master",
+          "local_rules",
+          "version_id"
+        ],
+        "title": "Body_validate_policy_snapshot_api_admin_policy_versions_validate_post"
       },
       "CategoryItem": {
         "properties": {
@@ -2995,6 +3381,21 @@
           "rag_indexed"
         ],
         "title": "OfficerTicketUpdateResponse"
+      },
+      "PolicyDemoResetRequest": {
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "const": "RESET_DEMO_POLICY",
+            "title": "Confirm"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "confirm"
+        ],
+        "title": "PolicyDemoResetRequest"
       },
       "SignupAcceptedResponse": {
         "properties": {
