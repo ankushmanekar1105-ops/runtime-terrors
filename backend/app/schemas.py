@@ -217,3 +217,19 @@ class WebhookLogItem(BaseModel):
     attempt_count: int
     signature: Optional[str] = None
     timestamp: str
+
+
+# --- AI Chatbot ---
+
+class ChatHistoryItem(BaseModel):
+    role: Literal["user", "assistant", "model"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    history: List[ChatHistoryItem] = Field(default_factory=list, max_length=30)
+
+
+class ChatResponse(BaseModel):
+    reply: str
