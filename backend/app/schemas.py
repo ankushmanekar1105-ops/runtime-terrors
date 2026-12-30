@@ -151,6 +151,8 @@ class GrievanceDraftResponse(BaseModel):
     draft_source: str = "gemini"
     ai_warning: Optional[str] = None
     secondary_category_id: Optional[str] = None
+    policy_version: str = "V1"
+    planned_tasks: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AudioDraftResponse(GrievanceDraftResponse):

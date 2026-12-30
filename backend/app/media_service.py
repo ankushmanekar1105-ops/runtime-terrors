@@ -28,6 +28,20 @@ ALLOWED_MIME_BY_FORMAT = {
     "webp": "image/webp",
 }
 
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def validate_upload_extension(filename: Optional[str]) -> None:
+    """Reject clearly disallowed file extensions before reading/uploading bytes."""
+    if not filename:
+        return
+    ext = os.path.splitext(filename.strip().lower())[1]
+    if ext and ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise MediaValidationError(
+            f"Unsupported file extension '{ext}'. Allowed: .jpg, .jpeg, .png, .webp.",
+            415,
+        )
+
 _STORAGE_ROOT = Path(
     os.getenv(
         "PRIVATE_MEDIA_DIR",
@@ -254,7 +268,7 @@ def _strip_webp_metadata(data: bytes) -> bytes:
 def validate_and_inspect_image(data: bytes) -> dict:
     """Validate signature, size, frame count, and dimensions. Never calls AI."""
     if not data:
-        raise MediaValidationError("Uploaded image is empty.", 415)
+        raise MediaValidationError("Uploaded image is empty.", 400)
     if len(data) > MAX_IMAGE_BYTES:
         raise MediaValidationError("Image exceeds 5 MiB limit.", 413)
 
@@ -307,37 +321,35 @@ def _ensure_storage_dir(subdir: str) -> Path:
     return d
 
 
-def store_private_object(data: bytes, ext: str, subdir: str = "quarantine") -> str:
-    """Store bytes privately under an opaque generated object key (never user filename)."""
+def store_private_object(
+    data: bytes,
+    ext: str,
+    subdir: str = "quarantine",
+    content_type: Optional[str] = None,
+) -> str:
+    """Store bytes privately under an opaque generated object key via S3-compatible storage (or local fallback)."""
+    from app.storage import generate_object_key, put_object
+
     safe_ext = ext.lstrip(".").lower()
     if safe_ext not in ALLOWED_MIME_BY_FORMAT:
         safe_ext = "bin"
-    object_key = f"{subdir}/{secrets.token_hex(16)}.{safe_ext}"
-    full_path = _STORAGE_ROOT / object_key
-    full_path.parent.mkdir(parents=True, exist_ok=True)
-    full_path.write_bytes(data)
-    return object_key
+    object_key = generate_object_key(safe_ext, subdir=subdir)
+    mime = content_type or ALLOWED_MIME_BY_FORMAT.get(safe_ext, "application/octet-stream")
+    return put_object(data, object_key, content_type=mime)
 
 
 def read_private_object(object_key: str) -> bytes:
-    """Read a private object, guarding against path traversal."""
-    root = _STORAGE_ROOT.resolve()
-    target = (root / object_key).resolve()
-    if not str(target).startswith(str(root) + os.sep) and target != root:
-        raise FileNotFoundError("Invalid object key.")
-    return target.read_bytes()
+    """Read a private object from S3-compatible storage (or local fallback)."""
+    from app.storage import get_object_bytes
+
+    return get_object_bytes(object_key)
 
 
 def delete_private_object(object_key: Optional[str]) -> None:
-    if not object_key:
-        return
-    try:
-        root = _STORAGE_ROOT.resolve()
-        target = (root / object_key).resolve()
-        if str(target).startswith(str(root) + os.sep) and target.exists():
-            target.unlink()
-    except OSError:
-        pass
+    """Best-effort delete of a private object from S3-compatible storage (or local fallback)."""
+    from app.storage import delete_object
+
+    delete_object(object_key)
 
 
 def scan_and_sanitize_attachment(db, attachment_id: str) -> Optional[dict]:
@@ -391,7 +403,12 @@ def scan_and_sanitize_attachment(db, attachment_id: str) -> Optional[dict]:
             exif_note = "exif_unreadable"
 
         clean_bytes = strip_image_metadata(raw, meta["format"])
-        preview_key = store_private_object(clean_bytes, meta["format"], subdir="previews")
+        preview_key = store_private_object(
+            clean_bytes,
+            meta["format"],
+            subdir="previews",
+            content_type=meta["mime_type"],
+        )
         att.preview_object_key = preview_key
         att.scan_status = "CLEAN"
         att.scan_reason = f"Validated signature/dimensions/single-frame; preview metadata stripped; {exif_note} (unverified hint, no visual AI)."

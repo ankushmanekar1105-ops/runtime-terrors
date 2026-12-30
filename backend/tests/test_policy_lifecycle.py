@@ -55,8 +55,10 @@ def test_single_backend_frontend_engine_and_migration_chain():
     cfg = Config(str(ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "backend" / "alembic"))
     sd = ScriptDirectory.from_config(cfg)
-    assert sd.get_heads() == ["0004_policy_admin_snapshots"]
+    assert sd.get_heads() == ["0006_hf_unified_consolidation"]
     assert [r.revision for r in sd.walk_revisions()] == [
+        "0006_hf_unified_consolidation",
+        "0005_widen_mfa_secret",
         "0004_policy_admin_snapshots",
         "0003_immutable_policy_snapshots",
         "0002_accounts_and_media",

@@ -33,7 +33,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response as RawResponse
+from fastapi.responses import RedirectResponse, Response as RawResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
@@ -114,6 +114,8 @@ from app.hotspot_service import (
 from app.task_service import (
     _record_status_change,
     add_dependency,
+    auto_create_multi_dept_tasks,
+    detect_multi_departments,
     get_incomplete_mandatory_tasks,
     get_incomplete_prerequisites,
     get_loop_threshold,
@@ -130,12 +132,15 @@ from app.media_service import (
     MAX_IMAGE_BYTES,
     MAX_ISSUE_IMAGES_PER_CASE,
     MediaValidationError,
+    delete_private_object,
     read_private_object,
     scan_and_sanitize_attachment,
     store_private_object,
     strip_image_metadata,
     validate_and_inspect_image,
+    validate_upload_extension,
 )
+from app.storage import StorageError, log_storage_backend_status, presign_get_url
 from app.security_guard import (
     detect_adversarial_intent,
     record_security_event,
@@ -273,6 +278,7 @@ async def lifespan(_app: FastAPI):
     init_db_and_load_csvs()
     index_historical_grievances()
     _init_langfuse()
+    log_storage_backend_status()
 
     scheduler_task = None
     sched_enabled = os.getenv("ENABLE_REMINDER_SCHEDULER", "true").strip().lower() in ("1", "true", "yes")
@@ -1565,14 +1571,72 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
         )
         for c in rag_out["similar_cases"]
     ]
+    # Apply active policy (V2-V4) so Review shows the real live department and SLA.
+    eff_dept_id = category.department_id
+    eff_dept_name = category.department_name or "District Grievance Coordination Cell"
+    eff_sla_hours = int(gate["estimated_sla_hours"])
+    policy_ver_used = "V1"
+    active_vid, active_vnum, active_tables = _get_active_policy_tables(db)
+    if active_tables is not None and category.category_id in active_tables[2]:
+        from app.extensions import policy as policy_mod
+
+        policy_ver_used = active_vid or "V1"
+        if active_vnum >= 2:
+            ev = policy_mod.evaluate(
+                active_tables,
+                category.category_id,
+                intake["taluka"],
+                datetime.now(timezone.utc),
+                {},
+            )
+            eff_dept_id = ev["dept"]
+            if ev["dept"] in active_tables[0]:
+                eff_dept_name = active_tables[0][ev["dept"]]["name"]
+            else:
+                _, eff_dept_name = resolve_department(db, eff_dept_id, eff_dept_name)
+            due_delta_h = int(round((ev["due"] - datetime.now(timezone.utc)).total_seconds() / 3600.0))
+            if due_delta_h > 0:
+                eff_sla_hours = due_delta_h
+
+    # Preview linked multi-department tasks (Extension 03) right on the Review screen.
+    multi_specs = detect_multi_departments(
+        f"{intake['masked_text']} {intake.get('ai_summary', '')}",
+        eff_dept_id,
+    )
+    planned_tasks: List[Dict[str, Any]] = []
+    if multi_specs:
+        blocker_spec = next((s for s in multi_specs if s["group"] == "water"), None) or next(
+            (s for s in multi_specs if s["group"] == "drainage"), None
+        )
+        blocker_dname = (
+            resolve_department(db, blocker_spec["department_id"], eff_dept_name if blocker_spec["department_id"] == eff_dept_id else None)[1]
+            if blocker_spec
+            else None
+        )
+        for s in multi_specs:
+            sdid, sdname = resolve_department(
+                db,
+                s["department_id"],
+                eff_dept_name if s["department_id"] == eff_dept_id else None,
+            )
+            is_blocked = bool(s["group"] == "road" and blocker_spec and blocker_spec["department_id"] != sdid)
+            planned_tasks.append({
+                "department_id": sdid,
+                "department_name": sdname,
+                "title": s["title"],
+                "priority": s["priority"],
+                "status": "BLOCKED" if is_blocked else "READY",
+                "blocked_by_department": blocker_dname if is_blocked else None,
+            })
+
     return GrievanceDraftResponse(
         masked_text=intake["masked_text"],
         category_id=category.category_id,
-        department=category.department_name or "District Grievance Coordination Cell",
+        department=eff_dept_name,
         taluka=intake["taluka"],
         summary=intake["ai_summary"],
         priority=gate["priority"],
-        estimated_sla_hours=gate["estimated_sla_hours"],
+        estimated_sla_hours=eff_sla_hours,
         duplicate_cluster_id=cluster_id,
         duplicate_count=dup_count,
         suggested_sop=rag_out["suggested_sop"],
@@ -1587,6 +1651,8 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
         draft_source=str(intake.get("draft_source", "gemini")),
         ai_warning=intake.get("ai_warning"),
         secondary_category_id=intake.get("secondary_category_id"),
+        policy_version=policy_ver_used,
+        planned_tasks=planned_tasks,
     )
 
 
@@ -1924,6 +1990,17 @@ def submit_grievance(
             outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
         )
 
+    linked_tasks = auto_create_multi_dept_tasks(db, ticket)
+    submit_msg = "Grievance submitted and routed successfully."
+    if linked_tasks:
+        dept_names = ", ".join(t.department_name for t in linked_tasks)
+        blocked_count = sum(1 for t in linked_tasks if t.status == "BLOCKED")
+        submit_msg = (
+            f"Grievance submitted and split into {len(linked_tasks)} linked department tasks "
+            f"({dept_names})"
+            + (f" — {blocked_count} task(s) waiting on prerequisites." if blocked_count else ".")
+        )
+
     background_tasks.add_task(_bg_dispatch_webhook, gid, category.department_id, "TICKET_SUBMITTED")
 
     return GrievanceSubmitResponse(
@@ -1934,7 +2011,7 @@ def submit_grievance(
         taluka=ticket.taluka or "",
         sla_deadline=format_iso(ticket.sla_deadline),
         created_at=format_iso(ticket.created_at) or "",
-        message="Grievance submitted and routed successfully.",
+        message=submit_msg,
         idempotency_key=idem_key,
         duplicate_prevented=False,
         last_synced_at=format_iso(ticket.last_synced_at),
@@ -2202,8 +2279,16 @@ def get_grievance_detail(
             if fk in active_tables[1]:
                 field_specs[fk] = active_tables[1][fk]
 
+    linked_task_rows = (
+        db.query(DepartmentTask)
+        .filter(DepartmentTask.grievance_id == ticket.grievance_id)
+        .order_by(DepartmentTask.created_at.asc())
+        .all()
+    )
+
     return {
         "grievance_id": ticket.grievance_id,
+        "linked_tasks": [serialize_task(db, lt) for lt in linked_task_rows],
         "citizen_name": "Protected Citizen" if str(ticket.citizen_contact or "").startswith("HIDDEN:") else ticket.citizen_name,
         "citizen_contact": _redact_contact_for_response(ticket.citizen_contact),
         "summary": ticket.ai_summary or "",
@@ -2353,8 +2438,16 @@ def submit_missing_policy_answers(
         reasoning=f"Citizen supplied {len(req.answers)} policy field answer(s) for {vid or ticket.policy_version}; remaining missing={ev['missing']}.",
         actor="CITIZEN_PORTAL",
     )
+    linked_task_rows = (
+        db.query(DepartmentTask)
+        .filter(DepartmentTask.grievance_id == ticket.grievance_id)
+        .order_by(DepartmentTask.created_at.asc())
+        .all()
+    )
+
     return {
         "grievance_id": ticket.grievance_id,
+        "linked_tasks": [serialize_task(db, lt) for lt in linked_task_rows],
         "policy_version": ticket.policy_version or vid or "V1",
         "missing_fields": list(ticket.missing_fields_json or []),
         "answers": dict(ticket.answers_json or {}),
@@ -2557,14 +2650,24 @@ def upload_draft_image(
     if issue_count >= MAX_ISSUE_IMAGES_PER_CASE:
         raise HTTPException(status_code=429, detail="Maximum 5 issue images per draft/case.", headers={"Retry-After": "60"})
 
-    raw = _read_bounded_upload(file)
     try:
+        validate_upload_extension(file.filename)
+        raw = _read_bounded_upload(file)
         meta = validate_and_inspect_image(raw)
     except MediaValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
     # Store strictly in private quarantine; ZERO AI calls; unscanned files remain inaccessible.
-    obj_key = store_private_object(raw, meta["format"], subdir="quarantine")
+    try:
+        obj_key = store_private_object(
+            raw,
+            meta["format"],
+            subdir="quarantine",
+            content_type=meta["mime_type"],
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"Storage unavailable: {exc}")
+
     att_id = f"ATT-{uuid.uuid4().hex[:20]}"
     att = Attachment(
         attachment_id=att_id,
@@ -2585,7 +2688,12 @@ def upload_draft_image(
         repair_cycle=1,
     )
     db.add(att)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        delete_private_object(obj_key)
+        raise HTTPException(status_code=503, detail="Failed to record attachment metadata; upload rolled back.")
     return AttachmentAcceptedResponse(
         attachment_id=att.attachment_id,
         purpose=att.purpose,
@@ -2656,14 +2764,24 @@ def upload_case_image(
         if issue_count >= MAX_ISSUE_IMAGES_PER_CASE:
             raise HTTPException(status_code=429, detail="Maximum 5 issue images per case.", headers={"Retry-After": "60"})
 
-    raw = _read_bounded_upload(file)
     try:
+        validate_upload_extension(file.filename)
+        raw = _read_bounded_upload(file)
         meta = validate_and_inspect_image(raw)
     except MediaValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
     # NOTE: Photo upload alone NEVER changes ticket.status to RESOLVED.
-    obj_key = store_private_object(raw, meta["format"], subdir="quarantine")
+    try:
+        obj_key = store_private_object(
+            raw,
+            meta["format"],
+            subdir="quarantine",
+            content_type=meta["mime_type"],
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"Storage unavailable: {exc}")
+
     att = Attachment(
         attachment_id=f"ATT-{uuid.uuid4().hex[:20]}",
         idempotency_key=idem,
@@ -2686,7 +2804,12 @@ def upload_case_image(
         repair_cycle=int(ticket.repair_cycle or 1),
     )
     db.add(att)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        delete_private_object(obj_key)
+        raise HTTPException(status_code=503, detail="Failed to record attachment metadata; upload rolled back.")
     return AttachmentAcceptedResponse(
         attachment_id=att.attachment_id,
         purpose=att.purpose,
@@ -2711,6 +2834,7 @@ def get_attachment_metadata(
 @app.get("/api/attachments/{attachment_id}/content", tags=["Drafts & Media"])
 def get_attachment_preview_content(
     attachment_id: str,
+    redirect: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -2719,10 +2843,19 @@ def get_attachment_preview_content(
         raise HTTPException(status_code=404, detail="Attachment not found.")
     if att.scan_status != "CLEAN" or not att.preview_object_key:
         raise HTTPException(status_code=409, detail="Attachment is quarantined or unavailable until scanned.")
+    if redirect:
+        try:
+            url = presign_get_url(att.preview_object_key, expires_in=300)
+        except StorageError as exc:
+            raise HTTPException(status_code=503, detail=f"Storage unavailable: {exc}")
+        if url:
+            return RedirectResponse(url=url, status_code=307, headers={"Cache-Control": "no-store"})
     try:
         data = read_private_object(att.preview_object_key)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Preview object unavailable.")
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=f"Storage unavailable: {exc}")
     return RawResponse(
         content=data,
         media_type=att.validated_mime,
