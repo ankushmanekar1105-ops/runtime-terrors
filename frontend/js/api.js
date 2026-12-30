@@ -59,6 +59,8 @@ const api = {
   analyzeHotspots: (use_ai = true) => post("hotspotsAnalyze", { use_ai }),
   runHotspotDemo: (scope = "BOTH", use_ai = true) => post("hotspotsDemo", { scope, use_ai }),
   reviewHotspot: async (id, body) => request(route("hotspotReview", id), { method: "PATCH", body }),
+  securityEvents: async () => request(route("securityEvents")),
+  runSecurityDemo: () => post("securityDemo", {}),
   mine: async () => request(route("mine")),
   queue: async () => request(route("queue")),
   detail: async g => request(route("detail", g)),

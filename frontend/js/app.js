@@ -935,6 +935,14 @@ function policyAdminView() {
     <section class="panel" style="margin-top:1.25rem">
       <h2>Invalid Policy Rejection Logs</h2>
       <div id="pa-rejections"></div>
+    </section>
+    <section class="panel" style="margin-top:1.25rem">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <h2 style="margin:0">Security &amp; Prompt-Injection Audit Events</h2>
+        <button type="button" class="ghost" id="pa-sec-demo">Run Ext 02 Demo Check</button>
+      </div>
+      <div id="pa-sec-demo-out" style="margin-top:.6rem"></div>
+      <div id="pa-security-events" style="margin-top:.75rem"></div>
     </section>`;
 
   const fmtMode = m => ({ before_after: "Before & after photos", officer_note: "Officer note", legacy: "Legacy" }[m] || m || "—");
@@ -1019,6 +1027,21 @@ function policyAdminView() {
       if (data.active_version) showPreview(data.active_version);
     } catch (e) {
       ov.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+    const secBox = $("#pa-security-events");
+    if (secBox) {
+      try {
+        const se = await api.securityEvents();
+        const evs = se.events || [];
+        secBox.innerHTML = evs.length
+          ? wrapTable(
+              ["When", "Event", "Outcome", "Categories", "Case", "Reason"],
+              evs.slice(0, 20).map(e => `<tr><td class="pa-num">${date(e.created_at)}</td><td><b>${esc(e.event_type)}</b></td><td><span class="pa-chip">${esc(e.outcome)}</span></td><td>${fmtReq(e.detection_categories)}</td><td><code>${esc(e.grievance_id || "—")}</code></td><td>${esc(e.reason)}</td></tr>`).join("")
+            )
+          : `<p class="pa-empty">No adversarial prompt-injection attempts recorded yet.</p>`;
+      } catch (err) {
+        secBox.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
+      }
     }
   };
 
@@ -1287,6 +1310,11 @@ function policyAdminView() {
 
   refreshSeniorOfficers();
   refresh();
+  const secBtn = $("#pa-sec-demo");
+  if (secBtn) secBtn.onclick = () => busy(secBtn, async () => {
+    const res = await api.runSecurityDemo();
+    $("#pa-sec-demo-out").innerHTML = `<div class="box"><strong>${esc(res.summary_message)}</strong><br><span class="muted">Detected: ${esc((res.detected_categories || []).join(", "))} · Synthetic demo only (no production data modified).</span></div>`;
+  });
 }
 
 function generateBase32Secret(bytesLen = 20) {

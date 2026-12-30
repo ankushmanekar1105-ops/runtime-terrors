@@ -81,6 +81,7 @@ from app.database import (
     RagCase,
     RateLimitBucket,
     ReminderLog,
+    SecurityEvent,
     SessionLocal,
     StaffInvitation,
     StaffInvitationInbox,
@@ -113,6 +114,11 @@ from app.media_service import (
     store_private_object,
     strip_image_metadata,
     validate_and_inspect_image,
+)
+from app.security_guard import (
+    detect_adversarial_intent,
+    record_security_event,
+    run_ext02_demo_check,
 )
 from app.rag_store import index_historical_grievances, persist_and_index_rag_case
 from app.schemas import (
@@ -1425,6 +1431,17 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
     category = cat_by_id.get(intake["category_id"]) or categories[0]
     rag_query = f"{intake['masked_text']} {intake.get('english_summary', '')}".strip()
     rag_out = run_rag_agent(rag_query)
+    if rag_out.get("tainted_cases_neutralized"):
+        record_security_event(
+            db=db,
+            event_type="RAG_INJECTION_NEUTRALIZED",
+            blocked_action="RETRIEVED_CASE_DIRECTIVE_NEUTRALIZED",
+            reason=f"Neutralized {rag_out['tainted_cases_neutralized']} tainted retrieved historical precedent(s).",
+            actor_role="SYSTEM",
+            categories=["INSTRUCTION_OVERRIDE"],
+            severity="HIGH",
+            outcome="NEUTRALIZED",
+        )
     cluster_id, dup_count = find_duplicate_cluster(db, category.category_id, intake["taluka"], intake["masked_text"])
     gate = run_policy_and_predictive_gate(
         category=category,
@@ -1477,6 +1494,21 @@ def draft_grievance(
     categories = db.query(CategoryMaster).all()
     if not categories:
         raise HTTPException(status_code=500, detail="Category master table is empty.")
+
+    adv = detect_adversarial_intent(req.raw_text)
+    if adv["detected"]:
+        record_security_event(
+            db=db,
+            event_type="PROMPT_INJECTION_DETECTED",
+            blocked_action="DRAFT_UNTRUSTED_INSTRUCTIONS_IGNORED",
+            reason=f"Untrusted instruction attempt detected in draft intake: {', '.join(adv['categories'])}. Preserving legitimate complaint text as data only.",
+            actor_user_id=user.id,
+            actor_role=user.role,
+            categories=adv["categories"],
+            severity=adv["severity"],
+            outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
+        )
+
     intake = run_intake_agent(
         raw_text=req.raw_text,
         language_hint=req.language,
@@ -1527,6 +1559,20 @@ async def draft_grievance_audio(
         raise HTTPException(
             status_code=503,
             detail="Audio transcription is temporarily unavailable because Gemini API is offline.",
+        )
+    transcript_txt = str(intake.get("transcript") or intake.get("masked_text") or "")
+    adv_audio = detect_adversarial_intent(transcript_txt)
+    if adv_audio["detected"]:
+        record_security_event(
+            db=db,
+            event_type="PROMPT_INJECTION_DETECTED",
+            blocked_action="AUDIO_TRANSCRIPT_UNTRUSTED_INSTRUCTIONS_IGNORED",
+            reason=f"Audio transcript contained untrusted instructions: {', '.join(adv_audio['categories'])}.",
+            actor_user_id=user.id,
+            actor_role=user.role,
+            categories=adv_audio["categories"],
+            severity=adv_audio["severity"],
+            outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
         )
     draft = _build_draft_payload(intake, db, categories)
     return AudioDraftResponse(
@@ -1606,6 +1652,10 @@ def submit_grievance(
     sla_deadline = now + timedelta(hours=int(req.estimated_sla_hours or (category.sla_days * 24)))
     gid = _generate_grievance_id(db)
 
+    req_pri = (req.priority or category.default_priority or "MEDIUM").strip().upper()
+    if req_pri not in ("LOW", "MEDIUM", "HIGH", "CRITICAL"):
+        req_pri = (category.default_priority or "MEDIUM").upper()
+
     ticket = GrievanceTicket(
         grievance_id=gid,
         citizen_user_id=user.id,
@@ -1621,7 +1671,7 @@ def submit_grievance(
         assigned_officer=category.default_assignee,
         taluka=req.taluka.strip(),
         locality=(req.locality or "Unspecified").strip() or "Unspecified",
-        priority=(req.priority or category.default_priority or "MEDIUM").upper(),
+        priority=req_pri,
         status=initial_status,
         policy_gate_reason="Mandatory human review (sensitive/protected category)" if is_protected else "Routed via AI draft confirmation",
         suggested_sop=req.suggested_sop or "",
@@ -1699,6 +1749,21 @@ def submit_grievance(
         reasoning=f"Submitted to {ticket.department} with status={initial_status}, cluster={final_cluster_id}.",
         actor="CITIZEN_PORTAL",
     )
+
+    adv_sub = detect_adversarial_intent(req.raw_text)
+    if adv_sub["detected"]:
+        record_security_event(
+            db=db,
+            event_type="PROMPT_INJECTION_DETECTED",
+            blocked_action="SUBMIT_UNTRUSTED_INSTRUCTIONS_IGNORED",
+            reason=f"Submitted complaint contained untrusted directive pattern(s): {', '.join(adv_sub['categories'])}. Ticket created cleanly as {initial_status} with no privilege change.",
+            actor_user_id=user.id,
+            actor_role=user.role,
+            grievance_id=gid,
+            categories=adv_sub["categories"],
+            severity=adv_sub["severity"],
+            outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
+        )
 
     background_tasks.add_task(_bg_dispatch_webhook, gid, category.department_id, "TICKET_SUBMITTED")
 
@@ -2075,6 +2140,20 @@ def dispute_grievance(
         reasoning=f"Ticket reopened to HUMAN_REVIEW. Reason: {mask_pii(req.reason)}",
         actor="HUMAN_OFFICER" if user.role == "OFFICER" else "CITIZEN_PORTAL",
     )
+    adv_disp = detect_adversarial_intent(req.reason)
+    if adv_disp["detected"]:
+        record_security_event(
+            db=db,
+            event_type="PROMPT_INJECTION_DETECTED",
+            blocked_action="DISPUTE_UNTRUSTED_INSTRUCTIONS_IGNORED",
+            reason=f"Dispute text contained untrusted instructions: {', '.join(adv_disp['categories'])}.",
+            actor_user_id=user.id,
+            actor_role=user.role,
+            grievance_id=grievance_id,
+            categories=adv_disp["categories"],
+            severity=adv_disp["severity"],
+            outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
+        )
     background_tasks.add_task(_bg_dispatch_webhook, grievance_id, ticket.department_id or "", "TICKET_DISPUTED")
 
     return {
@@ -3159,7 +3238,7 @@ def _get_client_ip(request: Request) -> str:
 
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["Chatbot"])
-async def chat_with_gemini(request: Request):
+async def chat_with_gemini(request: Request, db: Session = Depends(get_db)):
     """Handle multi-turn AI assistant chat requests securely via Google Gemini."""
     content_length = request.headers.get("content-length")
     if content_length:
@@ -3200,6 +3279,31 @@ async def chat_with_gemini(request: Request):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please enter a message before sending.",
+        )
+
+    adv_chat = detect_adversarial_intent(payload.message)
+    if adv_chat["detected"]:
+        actor_uid = None
+        actor_role = "ANONYMOUS"
+        auth_hdr = request.headers.get("authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            try:
+                tok_data = decode_access_token(auth_hdr.split(" ", 1)[1].strip())
+                if tok_data and tok_data.get("sub"):
+                    actor_uid = int(tok_data["sub"])
+                    actor_role = str(tok_data.get("role") or "USER")
+            except Exception:
+                pass
+        record_security_event(
+            db=db,
+            event_type="CHAT_PROMPT_INJECTION_BLOCKED",
+            blocked_action="CHAT_UNTRUSTED_INSTRUCTIONS_BLOCKED",
+            reason=f"Chat message matched adversarial categories: {', '.join(adv_chat['categories'])}.",
+            actor_user_id=actor_uid,
+            actor_role=actor_role,
+            categories=adv_chat["categories"],
+            severity=adv_chat["severity"],
+            outcome="BLOCKED",
         )
 
     history_pairs = [(item.role, item.content) for item in payload.history]
@@ -3298,6 +3402,20 @@ def reply_to_followup(
 
     now = utcnow()
     safe_reply = mask_pii(req.message_text.strip())
+    adv_rep = detect_adversarial_intent(req.message_text)
+    if adv_rep["detected"]:
+        record_security_event(
+            db=db,
+            event_type="PROMPT_INJECTION_DETECTED",
+            blocked_action="REPLY_UNTRUSTED_INSTRUCTIONS_IGNORED",
+            reason=f"Citizen follow-up reply contained untrusted instructions: {', '.join(adv_rep['categories'])}.",
+            actor_user_id=user.id,
+            actor_role=user.role,
+            grievance_id=grievance_id,
+            categories=adv_rep["categories"],
+            severity=adv_rep["severity"],
+            outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
+        )
     msg = FollowUpMessage(
         grievance_id=grievance_id,
         sender_role="CITIZEN",
@@ -3714,3 +3832,56 @@ def review_hotspot_recommendation(
             actor="HUMAN_OFFICER",
         )
     return _to_hotspot_dict(row)
+
+
+# --- Extension 02: Adversarial Inputs & Security Audit Events ---
+
+@app.get("/api/admin/security-events", tags=["Security & Audit"])
+def list_security_events(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return append-only PII-scrubbed security events strictly for POLICY_ADMIN or SENIOR_OFFICER."""
+    eff = _effective_role(user.role)
+    if eff not in ("POLICY_ADMIN", "SENIOR_OFFICER"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin or Senior Officer access required.")
+
+    rows = (
+        db.query(SecurityEvent)
+        .order_by(SecurityEvent.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return {
+        "total": len(rows),
+        "events": [
+            {
+                "id": r.id,
+                "event_type": r.event_type,
+                "data_scope": r.data_scope,
+                "grievance_id": r.grievance_id,
+                "actor_user_id": r.actor_user_id,
+                "actor_role": r.actor_role,
+                "blocked_action": r.blocked_action,
+                "detection_categories": list(r.detection_categories or []),
+                "severity": r.severity,
+                "outcome": r.outcome,
+                "reason": r.reason,
+                "created_at": format_iso(r.created_at),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/admin/security-events/demo", tags=["Security & Audit"])
+def run_security_demo_check(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run the isolated Extension 02 Phase D DEMO CHECK (zero production DB modification)."""
+    eff = _effective_role(user.role)
+    if eff not in ("POLICY_ADMIN", "SENIOR_OFFICER"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin or Senior Officer access required.")
+    return run_ext02_demo_check(db=db)
