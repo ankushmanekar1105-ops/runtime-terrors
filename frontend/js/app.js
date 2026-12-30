@@ -509,8 +509,18 @@ function policyAdminView() {
       <div id="pa-rejections"></div>
     </section>`;
 
+  const fmtMode = m => ({ before_after: "Before & after photos", officer_note: "Officer note", legacy: "Legacy" }[m] || m || "—");
+  const fmtEsc = (sup, sen) => (sup != null && sen != null) ? `Sup ${sup}h · Sen ${sen}h` : "—";
+  const deptName = (id, dMap) => (dMap && dMap[id] && dMap[id].name) ? `${id} — ${dMap[id].name}` : (id || "—");
+  const fmtReq = arr => (Array.isArray(arr) && arr.length) ? arr.map(f => `<span class="pa-chip">${esc(f)}</span>`).join("") : `<span class="muted">None</span>`;
+  const policyBadge = (sensitive, hidden) => (sensitive || hidden)
+    ? `<span class="pa-chip pa-chip-prot">${sensitive && hidden ? "Sensitive · Hidden ID" : sensitive ? "Sensitive" : "Hidden ID"}</span>`
+    : `<span class="pa-chip pa-chip-std">Standard</span>`;
+  const wrapTable = (headers, rowsHtml) => `<div class="pa-table-wrap"><table class="pa-table"><thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+  const changeLine = (fieldLabel, oldVal, newVal) => `<li><span class="pa-field-name">${esc(fieldLabel)}</span><span class="pa-old">${oldVal}</span><span class="pa-arrow">→</span><span class="pa-new">${newVal}</span></li>`;
+
   const renderErrors = (errs) => Array.isArray(errs)
-    ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>File</th><th>Row</th><th>Cause</th></tr></thead><tbody>${errs.map(e => `<tr><td>${esc(e.file)}</td><td>${esc(e.row)}</td><td>${esc(e.cause)}</td></tr>`).join("")}</tbody></table>`
+    ? wrapTable(["File", "Row", "Cause"], errs.map(e => `<tr><td><code>${esc(e.file)}</code></td><td class="pa-num">${esc(e.row)}</td><td>${esc(e.cause)}</td></tr>`).join(""))
     : `<p class="error">${esc(errs)}</p>`;
 
   const showPreview = async (vid) => {
@@ -519,17 +529,32 @@ function policyAdminView() {
     try {
       const [pv, imp] = await Promise.all([api.policyPreview(vid), api.policyImpact(vid)]);
       const s = pv.snapshot || {};
-      const fieldRows = Object.entries(s.fields || {}).map(([k, f]) => `<tr><td><code>${esc(k)}</code></td><td>${esc(f.kind)}</td><td><code>${esc(f.rule || "—")}</code></td><td>${esc(f.prompt)}</td></tr>`).join("");
-      const catRows = Object.entries(s.categories || {}).slice(0, 15).map(([k, c]) => `<tr><td><code>${esc(k)}</code></td><td>${esc(c.dept)}</td><td>${esc(c.days)}d</td><td>${esc(c.mode)}</td><td>${esc(c.sup)}|${esc(c.sen)}h</td><td>${c.sensitive || c.hidden ? "Protected" : "Standard"}</td></tr>`).join("");
+      const dMap = s.departments || {};
+      const fieldRows = Object.entries(s.fields || {}).map(([k, f]) =>
+        `<tr><td><code>${esc(k)}</code></td><td>${esc(f.kind)}</td><td>${f.rule ? `<code>${esc(f.rule)}</code>` : `<span class="muted">—</span>`}</td><td>${esc(f.prompt)}</td></tr>`
+      ).join("");
+      const catEntries = Object.entries(s.categories || {});
+      const catRows = catEntries.map(([k, c]) =>
+        `<tr><td><code>${esc(k)}</code></td><td>${esc(c.label || "—")}</td><td>${esc(deptName(c.dept, dMap))}</td><td class="pa-num">${esc(c.days)} day${Number(c.days) === 1 ? "" : "s"}</td><td>${esc(fmtMode(c.mode))}</td><td class="pa-num">${esc(fmtEsc(c.sup, c.sen))}</td><td>${fmtReq(c.required)}</td><td>${policyBadge(c.sensitive, c.hidden)}</td></tr>`
+      ).join("");
       pBox.innerHTML = `<h3>${esc(pv.version_id)} (${pv.is_active ? "ACTIVE" : "READ-ONLY HISTORY"})</h3>
         <p class="muted">Digest: <code>${esc((pv.content_digest || "").slice(0, 16))}…</code> · Activated: ${date(pv.activated_at)}</p>
-        <p><strong>${Object.keys(s.departments || {}).length}</strong> departments · <strong>${Object.keys(s.fields || {}).length}</strong> dynamic fields · <strong>${Object.keys(s.categories || {}).length}</strong> categories · <strong>${Object.keys(s.local_rules || {}).length}</strong> local rules</p>
-        ${fieldRows ? `<h4>Dynamic Fields</h4><table style="width:100%;border-collapse:collapse"><thead><tr><th>Field</th><th>Type</th><th>Constraint</th><th>Prompt</th></tr></thead><tbody>${fieldRows}</tbody></table>` : ""}
-        <h4>Categories (first 15 shown)</h4><table style="width:100%;border-collapse:collapse"><thead><tr><th>ID</th><th>Dept</th><th>SLA</th><th>Evidence</th><th>Escalation</th><th>Policy</th></tr></thead><tbody>${catRows}</tbody></table>`;
+        <div class="pa-summary">
+          <span class="pa-chip">${Object.keys(dMap).length} departments</span>
+          <span class="pa-chip">${Object.keys(s.fields || {}).length} dynamic fields</span>
+          <span class="pa-chip">${catEntries.length} categories</span>
+          <span class="pa-chip">${Object.keys(s.local_rules || {}).length} local rules</span>
+        </div>
+        ${fieldRows ? `<h4>Dynamic Questions</h4>${wrapTable(["Field", "Type", "Constraint", "Question Asked"], fieldRows)}` : ""}
+        <h4>Categories (${catEntries.length})</h4>
+        ${wrapTable(["ID", "Category", "Department", "SLA", "Evidence", "Escalation", "Required Questions", "Policy"], catRows)}`;
 
       iBox.innerHTML = `<h4>Affected Grievances (${esc(imp.total_affected)})</h4>` + (imp.cases.length
-        ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>ID</th><th>Submitted</th><th>Dept</th><th>SLA Due</th><th>Missing</th><th>Evidence</th><th>Audit</th></tr></thead><tbody>${imp.cases.map(c => `<tr><td><code>${esc(c.grievance_id)}</code></td><td>${date(c.original_submitted_at)}</td><td>${esc(c.old_department)} → ${esc(c.new_department)}</td><td>${date(c.new_sla_deadline)}</td><td>${esc((c.missing_fields || []).join(", ") || "—")}</td><td>${esc(c.evidence_count)}</td><td>${esc(c.audit_count)}</td></tr>`).join("")}</tbody></table>`
-        : `<p class="muted">No grievances re-evaluated on ${esc(vid)}.</p>`);
+        ? wrapTable(
+            ["Case ID", "Submitted", "Department Change", "New SLA Due", "Missing Questions", "Evidence", "Audit"],
+            imp.cases.map(c => `<tr><td><code>${esc(c.grievance_id)}</code></td><td class="pa-num">${date(c.original_submitted_at)}</td><td>${c.old_department && c.old_department !== c.new_department ? `<span class="pa-old">${esc(deptName(c.old_department, dMap))}</span> <span class="pa-arrow">→</span> ` : ""}${esc(deptName(c.new_department, dMap))}</td><td class="pa-num">${date(c.new_sla_deadline)}</td><td>${fmtReq(c.missing_fields)}</td><td class="pa-num">${esc(c.evidence_count)}</td><td class="pa-num">${esc(c.audit_count)}</td></tr>`).join("")
+          )
+        : `<p class="pa-empty">No grievances re-evaluated on ${esc(vid)}.</p>`);
     } catch (e) {
       pBox.innerHTML = `<p class="error">${esc(e.message)}</p>`;
     }
@@ -603,11 +628,160 @@ function policyAdminView() {
     const fromV = $("#pa-from").value, toV = $("#pa-to").value;
     box.innerHTML = `<p class="muted">Comparing ${esc(fromV)} → ${esc(toV)}…</p>`;
     try {
-      const d = await api.policyCompare(fromV, toV);
-      const section = (title, obj) => `<h4>${esc(title)}</h4><p class="muted">+${obj.added.length} added · -${obj.removed.length} removed · ${obj.changed.length} changed</p>` +
-        (obj.added.length ? `<p><strong>Added:</strong> ${esc(obj.added.join(", "))}</p>` : "") +
-        (obj.changed.length ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th>Key</th><th>${esc(fromV)}</th><th>${esc(toV)}</th></tr></thead><tbody>${obj.changed.slice(0, 20).map(ch => `<tr><td><code>${esc(ch.key)}</code></td><td><code>${esc(JSON.stringify(ch.from))}</code></td><td><code>${esc(JSON.stringify(ch.to))}</code></td></tr>`).join("")}</tbody></table>` : "");
-      box.innerHTML = section("Departments", d.departments) + section("Dynamic Fields", d.fields) + section("Categories", d.categories) + section("Local Rules", d.local_rules);
+      const [d, pvFrom, pvTo] = await Promise.all([
+        api.policyCompare(fromV, toV),
+        api.policyPreview(fromV).catch(() => ({ snapshot: {} })),
+        api.policyPreview(toV).catch(() => ({ snapshot: {} }))
+      ]);
+      const sFrom = pvFrom.snapshot || {}, sTo = pvTo.snapshot || {};
+      const allDepts = { ...(sFrom.departments || {}), ...(sTo.departments || {}) };
+      const allCats = { ...(sFrom.categories || {}), ...(sTo.categories || {}) };
+
+      const summaryChips = obj => `<div class="pa-summary">
+        <span class="pa-chip ${obj.added.length ? "pa-chip-add" : ""}">+${obj.added.length} added</span>
+        <span class="pa-chip ${obj.removed.length ? "pa-chip-rem" : ""}">−${obj.removed.length} removed</span>
+        <span class="pa-chip ${obj.changed.length ? "pa-chip-chg" : ""}">${obj.changed.length} changed</span>
+      </div>`;
+
+      const renderDeptSection = obj => {
+        if (!obj.added.length && !obj.removed.length && !obj.changed.length)
+          return `<div class="pa-section"><h4>Departments</h4>${summaryChips(obj)}<p class="pa-empty">No department changes between ${esc(fromV)} and ${esc(toV)}.</p></div>`;
+        let html = `<div class="pa-section"><h4>Departments</h4>${summaryChips(obj)}`;
+        if (obj.added.length) {
+          html += wrapTable(["Status", "ID", "Department Name"], obj.added.map(k =>
+            `<tr><td><span class="pa-chip pa-chip-add">Added</span></td><td><code>${esc(k)}</code></td><td>${esc((sTo.departments || {})[k]?.name || "—")}</td></tr>`
+          ).join(""));
+        }
+        if (obj.removed.length) {
+          html += wrapTable(["Status", "ID", "Department Name"], obj.removed.map(k =>
+            `<tr><td><span class="pa-chip pa-chip-rem">Removed</span></td><td><code>${esc(k)}</code></td><td>${esc((sFrom.departments || {})[k]?.name || "—")}</td></tr>`
+          ).join(""));
+        }
+        if (obj.changed.length) {
+          html += wrapTable(["ID", "What Changed"], obj.changed.map(ch => {
+            const lines = [];
+            if (ch.from.name !== ch.to.name) lines.push(changeLine("Name", esc(ch.from.name || "—"), esc(ch.to.name || "—")));
+            if (ch.from.mock_id !== ch.to.mock_id) lines.push(changeLine("Webhook ID", esc(ch.from.mock_id || "—"), esc(ch.to.mock_id || "—")));
+            return `<tr><td><code>${esc(ch.key)}</code></td><td><ul class="pa-list">${lines.join("") || "<li>Updated</li>"}</ul></td></tr>`;
+          }).join(""));
+        }
+        return html + `</div>`;
+      };
+
+      const renderFieldSection = obj => {
+        if (!obj.added.length && !obj.removed.length && !obj.changed.length)
+          return `<div class="pa-section"><h4>Dynamic Questions</h4>${summaryChips(obj)}<p class="pa-empty">No dynamic question changes between ${esc(fromV)} and ${esc(toV)}.</p></div>`;
+        let html = `<div class="pa-section"><h4>Dynamic Questions</h4>${summaryChips(obj)}`;
+        if (obj.added.length) {
+          html += wrapTable(["Status", "Field", "Type", "Constraint", "Question Asked"], obj.added.map(k => {
+            const f = (sTo.fields || {})[k] || {};
+            return `<tr><td><span class="pa-chip pa-chip-add">Added</span></td><td><code>${esc(k)}</code></td><td>${esc(f.kind || "—")}</td><td>${f.rule ? `<code>${esc(f.rule)}</code>` : `<span class="muted">—</span>`}</td><td>${esc(f.prompt || "—")}</td></tr>`;
+          }).join(""));
+        }
+        if (obj.removed.length) {
+          html += wrapTable(["Status", "Field", "Type", "Constraint", "Question Asked"], obj.removed.map(k => {
+            const f = (sFrom.fields || {})[k] || {};
+            return `<tr><td><span class="pa-chip pa-chip-rem">Removed</span></td><td><code>${esc(k)}</code></td><td>${esc(f.kind || "—")}</td><td>${f.rule ? `<code>${esc(f.rule)}</code>` : `<span class="muted">—</span>`}</td><td>${esc(f.prompt || "—")}</td></tr>`;
+          }).join(""));
+        }
+        if (obj.changed.length) {
+          html += wrapTable(["Field", "What Changed"], obj.changed.map(ch => {
+            const lines = [];
+            if (ch.from.kind !== ch.to.kind) lines.push(changeLine("Type", esc(ch.from.kind || "—"), esc(ch.to.kind || "—")));
+            if ((ch.from.rule || "") !== (ch.to.rule || "")) lines.push(changeLine("Constraint", esc(ch.from.rule || "None"), esc(ch.to.rule || "None")));
+            if (ch.from.prompt !== ch.to.prompt) lines.push(changeLine("Question", esc(ch.from.prompt || "—"), esc(ch.to.prompt || "—")));
+            return `<tr><td><code>${esc(ch.key)}</code></td><td><ul class="pa-list">${lines.join("") || "<li>Updated</li>"}</ul></td></tr>`;
+          }).join(""));
+        }
+        return html + `</div>`;
+      };
+
+      const renderCatDiffLines = (a, b) => {
+        const lines = [];
+        if (a.label !== b.label) lines.push(changeLine("Name", esc(a.label || "—"), esc(b.label || "—")));
+        if (a.dept !== b.dept) lines.push(changeLine("Department", esc(deptName(a.dept, allDepts)), esc(deptName(b.dept, allDepts))));
+        if (a.days !== b.days) lines.push(changeLine("Deadline (SLA)", `${esc(a.days)} day${Number(a.days) === 1 ? "" : "s"}`, `${esc(b.days)} day${Number(b.days) === 1 ? "" : "s"}`));
+        if (a.priority !== b.priority) lines.push(changeLine("Priority", esc(a.priority || "—"), esc(b.priority || "—")));
+        const reqA = (a.required || []).join(", ") || "None";
+        const reqB = (b.required || []).join(", ") || "None";
+        if (reqA !== reqB) lines.push(changeLine("Required Qs", esc(reqA), esc(reqB)));
+        if (Boolean(a.sensitive) !== Boolean(b.sensitive)) lines.push(changeLine("Sensitive", a.sensitive ? "Yes" : "No", b.sensitive ? "Yes" : "No"));
+        if (Boolean(a.hidden) !== Boolean(b.hidden)) lines.push(changeLine("Hide Identity", a.hidden ? "Yes" : "No", b.hidden ? "Yes" : "No"));
+        if (Boolean(a.auto_ok) !== Boolean(b.auto_ok)) lines.push(changeLine("Auto-resolve", a.auto_ok ? "Allowed" : "Manual review", b.auto_ok ? "Allowed" : "Manual review"));
+        if (a.mode !== b.mode) lines.push(changeLine("Evidence Mode", esc(fmtMode(a.mode)), esc(fmtMode(b.mode))));
+        if (a.sup !== b.sup || a.sen !== b.sen) lines.push(changeLine("Escalation", esc(fmtEsc(a.sup, a.sen)), esc(fmtEsc(b.sup, b.sen))));
+        return lines;
+      };
+
+      const renderCatSection = obj => {
+        if (!obj.added.length && !obj.removed.length && !obj.changed.length)
+          return `<div class="pa-section"><h4>Categories</h4>${summaryChips(obj)}<p class="pa-empty">No category changes between ${esc(fromV)} and ${esc(toV)}.</p></div>`;
+        let html = `<div class="pa-section"><h4>Categories</h4>${summaryChips(obj)}`;
+        if (obj.changed.length) {
+          html += wrapTable(["Category", "What Changed (" + fromV + " → " + toV + ")"], obj.changed.map(ch => {
+            const label = ch.to.label || ch.from.label || "";
+            const lines = renderCatDiffLines(ch.from, ch.to);
+            return `<tr><td><code>${esc(ch.key)}</code>${label ? `<br><span class="muted">${esc(label)}</span>` : ""}</td><td><ul class="pa-list">${lines.join("") || "<li>No displayable differences</li>"}</ul></td></tr>`;
+          }).join(""));
+        }
+        if (obj.added.length) {
+          const rows = obj.added.map(k => {
+            const c = (sTo.categories || {})[k] || {};
+            return `<tr><td><span class="pa-chip pa-chip-add">Added</span></td><td><code>${esc(k)}</code></td><td>${esc(c.label || "—")}</td><td>${esc(deptName(c.dept, allDepts))}</td><td class="pa-num">${esc(c.days ?? "—")}d</td><td>${esc(c.priority || "—")}</td><td>${fmtReq(c.required)}</td><td>${policyBadge(c.sensitive, c.hidden)}</td></tr>`;
+          }).join("");
+          html += `<details class="pa-details" ${obj.added.length <= 10 ? "open" : ""}><summary>Added categories (${obj.added.length})</summary>${wrapTable(["Status", "ID", "Category", "Department", "SLA", "Priority", "Required Qs", "Policy"], rows)}</details>`;
+        }
+        if (obj.removed.length) {
+          const rows = obj.removed.map(k => {
+            const c = (sFrom.categories || {})[k] || {};
+            return `<tr><td><span class="pa-chip pa-chip-rem">Removed</span></td><td><code>${esc(k)}</code></td><td>${esc(c.label || "—")}</td><td>${esc(deptName(c.dept, allDepts))}</td><td class="pa-num">${esc(c.days ?? "—")}d</td></tr>`;
+          }).join("");
+          html += `<details class="pa-details" open><summary>Removed categories (${obj.removed.length})</summary>${wrapTable(["Status", "ID", "Category", "Department", "SLA"], rows)}</details>`;
+        }
+        return html + `</div>`;
+      };
+
+      const renderLocalGroupTable = (keys, ruleMap, statusLabel, chipCls) => {
+        const grouped = new Map();
+        for (const k of keys) {
+          const [cat, taluka] = k.includes("|") ? k.split("|", 2) : [k, "—"];
+          if (!grouped.has(cat)) grouped.set(cat, []);
+          grouped.get(cat).push({ taluka, rule: ruleMap[k] || {} });
+        }
+        const rows = [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([cat, items]) => {
+          const catLabel = allCats[cat]?.label || "";
+          const towns = items.map(x => `<span class="pa-chip">${esc(x.taluka)}</span>`).join("");
+          const sample = items[0].rule;
+          const allSame = items.every(x => x.rule.dept === sample.dept && x.rule.days === sample.days && Boolean(x.rule.review) === Boolean(sample.review));
+          const ruleSummary = allSame && sample.dept
+            ? `${esc(deptName(sample.dept, allDepts))} · ${esc(sample.days)}d · ${sample.review ? "Manual review" : "Standard"}`
+            : items.map(x => `${esc(x.taluka)}: ${esc(x.rule.dept || "—")} (${esc(x.rule.days ?? "—")}d${x.rule.review ? ", review" : ""})`).join("; ");
+          return `<tr><td><span class="pa-chip ${chipCls}">${esc(statusLabel)}</span></td><td><code>${esc(cat)}</code>${catLabel ? `<br><span class="muted">${esc(catLabel)}</span>` : ""}</td><td>${towns}</td><td>${ruleSummary}</td></tr>`;
+        }).join("");
+        return `<details class="pa-details"><summary>${esc(statusLabel)} local rules (${keys.length} rule${keys.length === 1 ? "" : "s"} across ${grouped.size} categor${grouped.size === 1 ? "y" : "ies"}) — click to expand</summary>${wrapTable(["Status", "Category", "Talukas Covered", "Rule Override"], rows)}</details>`;
+      };
+
+      const renderLocalSection = obj => {
+        if (!obj.added.length && !obj.removed.length && !obj.changed.length)
+          return `<div class="pa-section"><h4>Local Rules (Taluka Overrides)</h4>${summaryChips(obj)}<p class="pa-empty">No local rule changes between ${esc(fromV)} and ${esc(toV)}.</p></div>`;
+        let html = `<div class="pa-section"><h4>Local Rules (Taluka Overrides)</h4>${summaryChips(obj)}`;
+        if (obj.changed.length) {
+          html += wrapTable(["Category", "Taluka", "What Changed (" + fromV + " → " + toV + ")"], obj.changed.map(ch => {
+            const [cat, taluka] = ch.key.includes("|") ? ch.key.split("|", 2) : [ch.key, "—"];
+            const catLabel = allCats[cat]?.label || "";
+            const lines = [];
+            if (ch.from.dept !== ch.to.dept) lines.push(changeLine("Department", esc(deptName(ch.from.dept, allDepts)), esc(deptName(ch.to.dept, allDepts))));
+            if (ch.from.days !== ch.to.days) lines.push(changeLine("Deadline (SLA)", `${esc(ch.from.days)}d`, `${esc(ch.to.days)}d`));
+            if (Boolean(ch.from.review) !== Boolean(ch.to.review)) lines.push(changeLine("Manual Review", ch.from.review ? "Required" : "Not required", ch.to.review ? "Required" : "Not required"));
+            return `<tr><td><code>${esc(cat)}</code>${catLabel ? `<br><span class="muted">${esc(catLabel)}</span>` : ""}</td><td>${esc(taluka)}</td><td><ul class="pa-list">${lines.join("") || "<li>Updated</li>"}</ul></td></tr>`;
+          }).join(""));
+        }
+        if (obj.added.length) html += renderLocalGroupTable(obj.added, sTo.local_rules || {}, "Added", "pa-chip-add");
+        if (obj.removed.length) html += renderLocalGroupTable(obj.removed, sFrom.local_rules || {}, "Removed", "pa-chip-rem");
+        return html + `</div>`;
+      };
+
+      box.innerHTML = renderDeptSection(d.departments) + renderFieldSection(d.fields) + renderCatSection(d.categories) + renderLocalSection(d.local_rules);
     } catch (err) {
       box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
     }
