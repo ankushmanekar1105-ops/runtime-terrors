@@ -34,7 +34,7 @@ class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     identifier: str = Field(..., min_length=1, max_length=255)
     role: Optional[
-        Literal["CITIZEN", "OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER", "POLICY_ADMIN"]
+        Literal["CITIZEN", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER", "POLICY_ADMIN"]
     ] = None
     secret: str = Field(..., min_length=1, max_length=128)
     totp_code: Optional[str] = Field(default=None, min_length=6, max_length=6)
@@ -365,3 +365,19 @@ class EvidenceReviewRequest(BaseModel):
 class PolicyDemoResetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal["RESET_DEMO_POLICY"]
+
+
+# --- AI Chatbot ---
+
+class ChatHistoryItem(BaseModel):
+    role: Literal["user", "assistant", "model"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    history: List[ChatHistoryItem] = Field(default_factory=list, max_length=30)
+
+
+class ChatResponse(BaseModel):
+    reply: str

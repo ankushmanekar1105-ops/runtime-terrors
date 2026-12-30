@@ -40,7 +40,12 @@ _env_override = os.getenv("HF_ENV_FILE", "").strip()
 if _env_override:
     _env_path = Path(_env_override)
     if not _env_path.is_absolute():
-        _env_path = (REPO_ROOT / _env_path).resolve()
+        _candidates = [Path.cwd() / _env_path, BACKEND_DIR / _env_path, REPO_ROOT / _env_path]
+        _env_path = next((p.resolve() for p in _candidates if p.exists()), _candidates[0].resolve())
+    if not _env_path.exists():
+        raise FileNotFoundError(
+            f"HF_ENV_FILE={_env_override!r} not found (refusing to silently fall back to .env)."
+        )
     load_dotenv(_env_path, override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 load_dotenv(BACKEND_DIR / ".env", override=False)
