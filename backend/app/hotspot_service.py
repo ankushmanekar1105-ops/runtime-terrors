@@ -149,9 +149,27 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return round(2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 3)
 
 
+_CIVIC_SYNONYMS: Dict[str, str] = {
+    "pipe": "pipe", "pipeline": "pipe", "main": "pipe", "line": "pipe",
+    "burst": "leak", "broke": "leak", "broken": "leak", "leak": "leak",
+    "leakage": "leak", "leaking": "leak", "seepage": "leak", "rupture": "leak",
+    "flood": "flood", "flooding": "flood", "flooded": "flood",
+    "overflow": "flood", "overflowing": "flood",
+    "pothole": "roaddmg", "potholes": "roaddmg", "crater": "roaddmg",
+    "road": "road", "street": "road", "lane": "road", "stretch": "road",
+    "drain": "drain", "drainage": "drain", "sewer": "drain", "gutter": "drain",
+    "blocked": "block", "blockage": "block", "clogged": "block",
+    "streetlight": "light", "lamp": "light", "pole": "light", "light": "light",
+}
+
+
 def _tokenize(text: str) -> set[str]:
     tokens = re.findall(r"[a-zA-Z0-9\u0900-\u097F]+", (text or "").lower())
-    return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
+    return {
+        _CIVIC_SYNONYMS.get(t, t)
+        for t in tokens
+        if len(t) >= 3 and t not in _STOPWORDS
+    }
 
 
 def _jaccard_similarity(a: str, b: str) -> float:
@@ -218,12 +236,19 @@ def _locations_match(a: Dict[str, Any], b: Dict[str, Any], proximity_km: float) 
         if dist <= proximity_km:
             return True, f"GPS within {dist:.2f} km"
         return False, f"GPS too far ({dist:.2f} km > {proximity_km} km)"
-    # Fallback to normalized locality match when GPS is unavailable
+    # Fallback to normalized locality match when GPS is unavailable (numeric tokens must match exactly so "Ward 1" != "Ward 12")
     la, lb = _locality_key(a.get("locality", "")), _locality_key(b.get("locality", ""))
     if la == "unspecified" or lb == "unspecified":
         return False, "missing_locality_and_gps"
-    if la == lb or la in lb or lb in la:
+    if la == lb:
         return True, f"same locality '{_normalize_locality(a.get('locality', ''))}'"
+    nums_a = re.findall(r"\d+", la)
+    nums_b = re.findall(r"\d+", lb)
+    if nums_a == nums_b:
+        pat_a = rf"\b{re.escape(la)}\b"
+        pat_b = rf"\b{re.escape(lb)}\b"
+        if re.search(pat_a, lb) or re.search(pat_b, la):
+            return True, f"same locality '{_normalize_locality(a.get('locality', ''))}'"
     return False, "different_locality"
 
 
@@ -427,7 +452,18 @@ def analyze_records_into_hotspots(
                     continue
                 if days_gap <= window_days:
                     sim = _jaccard_similarity(inc["description"], rec["_desc"])
-                    if sim >= min_sim:
+                    same_spot_same_day = False
+                    if (
+                        days_gap <= 1.0
+                        and inc.get("latitude") is not None and inc.get("longitude") is not None
+                        and rec.get("latitude") is not None and rec.get("longitude") is not None
+                    ):
+                        spot_km = _haversine_km(
+                            float(inc["latitude"]), float(inc["longitude"]),
+                            float(rec["latitude"]), float(rec["longitude"]),
+                        )
+                        same_spot_same_day = spot_km <= 0.15
+                    if sim >= min_sim or same_spot_same_day:
                         inc["report_ids"].append(rec["grievance_id"])
                         inc["report_count"] += 1
                         inc["_last_dt"] = rec["_dt"]
@@ -438,8 +474,9 @@ def analyze_records_into_hotspots(
                             inc["resolved_date"] = rec["_resolved_dt"].isoformat().replace("+00:00", "Z")
                             inc["status"] = rec.get("status", inc["status"])
                         merged = True
+                        why = f"similarity={sim:.2f}" if sim >= min_sim else "same-day exact location (<=0.15 km)"
                         grouping_reasons.append(
-                            f"Merged {rec['grievance_id']} with {inc['report_ids'][0]} (within {days_gap:.1f}d, similarity={sim:.2f})"
+                            f"Merged {rec['grievance_id']} with {inc['report_ids'][0]} (within {days_gap:.1f}d, {why})"
                         )
                         break
                     else:
@@ -600,7 +637,12 @@ def analyze_records_into_hotspots(
             recommendation = det["recommendation"]
             insp_area = det["suggested_inspection_area"]
 
-        hotspot_id = f"HOT-{_safe_slug(data_scope, 8)}-{_safe_slug(cat_id, 6)}-{_safe_slug(taluka, 6)}-{_safe_slug(locality, 14)}"
+        import hashlib
+        geo_suffix = ""
+        if lats and lons and center_lat is not None and center_lon is not None:
+            geo_key = f"{round(center_lat, 2)}:{round(center_lon, 2)}"
+            geo_suffix = "-" + hashlib.sha1(geo_key.encode("utf-8")).hexdigest()[:6].upper()
+        hotspot_id = f"HOT-{_safe_slug(data_scope, 8)}-{_safe_slug(cat_id, 6)}-{_safe_slug(taluka, 6)}-{_safe_slug(locality, 14)}{geo_suffix}"
         results.append({
             "hotspot_id": hotspot_id,
             "data_scope": data_scope,
@@ -648,7 +690,10 @@ def persist_hotspots(db: Session, items: List[Dict[str, Any]], data_scope: str) 
         seen_ids.add(hid)
         existing = db.query(HotspotCluster).filter(HotspotCluster.hotspot_id == hid).first()
         if existing:
+            preserve_rec = existing.inspection_status in ("MODIFIED", "APPROVED", "ASSIGNED", "COMPLETED", "REJECTED")
             for k, v in data.items():
+                if preserve_rec and k == "recommendation_text":
+                    continue
                 setattr(existing, k, v)
             existing.updated_at = now
             saved.append(existing)

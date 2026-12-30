@@ -132,7 +132,6 @@
 
   window.renderHotspotsPanel = async function renderHotspotsPanel(container) {
     if (!container) return;
-    let activeScope = "BOTH_DEMO_PROMPT";
     let scopeValue = "ALL";
     let filterStrength = "";
     let filterStatus = "";
