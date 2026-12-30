@@ -221,6 +221,7 @@ class GrievanceTicket(Base):
     site_reference = Column(String(120), nullable=True)
     policy_version = Column(String(16), nullable=False, default="V1")
     missing_fields_json = Column(JSON, default=list)
+    answers_json = Column(JSON, default=dict)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -235,6 +236,9 @@ class GrievanceTicket(Base):
     needs_human_attention = Column(Boolean, nullable=False, default=False, index=True)
     escalation_reason = Column(Text, nullable=True)
     escalated_at = Column(DateTime(timezone=True), nullable=True)
+    escalation_level = Column(Integer, nullable=False, default=0)
+    escalation_owner_role = Column(String(32), nullable=False, default="DUTY_OFFICER")
+    prior_sla_deadline = Column(DateTime(timezone=True), nullable=True)
 
     # Extension 06: Optional GPS & Resolution date for Recurring Hotspots
     latitude = Column(Float, nullable=True)
@@ -945,6 +949,10 @@ def _ensure_grievance_columns() -> None:
         ("site_reference", "VARCHAR(120)"),
         ("policy_version", "VARCHAR(16) DEFAULT 'V1'"),
         ("missing_fields_json", "JSON" if not IS_SQLITE else "TEXT"),
+        ("answers_json", "JSON" if not IS_SQLITE else "TEXT"),
+        ("escalation_level", "INTEGER NOT NULL DEFAULT 0"),
+        ("escalation_owner_role", "VARCHAR(32) NOT NULL DEFAULT 'DUTY_OFFICER'"),
+        ("prior_sla_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:

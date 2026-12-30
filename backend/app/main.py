@@ -51,6 +51,7 @@ from app.agents import (
     run_rag_agent,
 )
 from app.connectivity_service import (
+    advance_sla_escalation_ladder,
     compute_citizen_display_status,
     create_notification,
     get_connectivity_config,
@@ -150,6 +151,7 @@ from app.schemas import (
     CategoryItem,
     ChatRequest,
     ChatResponse,
+    CitizenAnswersRequest,
     CitizenReplyRequest,
     CitizenTicketItem,
     CitizenTicketListResponse,
@@ -607,6 +609,11 @@ def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
         needs_human_attention=bool(t.needs_human_attention),
         escalation_reason=t.escalation_reason,
         citizen_display_status=compute_citizen_display_status(t),
+        policy_version=t.policy_version or "V1",
+        missing_fields=list(t.missing_fields_json or []),
+        escalation_level=int(t.escalation_level or 0),
+        escalation_owner_role=t.escalation_owner_role or "DUTY_OFFICER",
+        prior_sla_deadline=format_iso(t.prior_sla_deadline),
     )
 
 
@@ -638,6 +645,11 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         needs_human_attention=bool(t.needs_human_attention),
         escalation_reason=t.escalation_reason,
         last_synced_at=format_iso(t.last_synced_at or t.created_at),
+        policy_version=t.policy_version or "V1",
+        missing_fields=list(t.missing_fields_json or []),
+        escalation_level=int(t.escalation_level or 0),
+        escalation_owner_role=t.escalation_owner_role or "DUTY_OFFICER",
+        prior_sla_deadline=format_iso(t.prior_sla_deadline),
     )
 
 
@@ -1731,16 +1743,54 @@ def submit_grievance(
                 )
 
     masked = req.masked_text or mask_pii(req.raw_text)
+    now = utcnow()
+    active_vid, active_vnum, active_tables = _get_active_policy_tables(db)
+    submitted_answers: Dict[str, Any] = dict(req.answers or {})
+    missing_fields: List[str] = []
+    policy_ver_used = "V1"
+    eff_dept_id = category.department_id
+    eff_dept_name = category.department_name or req.department
     is_protected = bool(category.sensitive or category.identity_hiding)
+    initial_status = "HUMAN_REVIEW" if (is_protected or not category.auto_resolve_eligible) else "OPEN"
+    sla_deadline = now + timedelta(hours=int(req.estimated_sla_hours or (category.sla_days * 24)))
+
+    if active_tables is not None and category.category_id in active_tables[2]:
+        from app.extensions import policy as policy_mod
+
+        field_defs = active_tables[1]
+        for fk, fval in submitted_answers.items():
+            if fk not in field_defs:
+                raise HTTPException(status_code=422, detail=f"Unknown policy field: {fk}")
+            if not policy_mod.valid(field_defs[fk], fval):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid value type or range for field '{fk}' ({field_defs[fk]['kind']}).",
+                )
+        ev = policy_mod.evaluate(
+            active_tables,
+            category.category_id,
+            req.taluka.strip(),
+            _utc_aware(now) or datetime.now(timezone.utc),
+            submitted_answers,
+        )
+        missing_fields = list(ev["missing"])
+        policy_ver_used = active_vid or "V1"
+        if active_vnum >= 2:
+            eff_dept_id = ev["dept"]
+            if ev["dept"] in active_tables[0]:
+                eff_dept_name = active_tables[0][ev["dept"]]["name"]
+            is_protected = bool(ev["protected"])
+            initial_status = "HUMAN_REVIEW" if ev["review"] else "OPEN"
+            sla_deadline = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
+        elif ev["review"]:
+            initial_status = "HUMAN_REVIEW"
+
     raw_stored = masked if is_protected else req.raw_text
     contact_stored = f"HIDDEN:{user.mobile_number or user.email or user.id}" if is_protected else (user.mobile_number or user.email)
 
     cluster_id, dup_count = find_duplicate_cluster(db, category.category_id, req.taluka, masked)
     final_cluster_id = req.duplicate_cluster_id or cluster_id
 
-    initial_status = "HUMAN_REVIEW" if (is_protected or not category.auto_resolve_eligible) else "OPEN"
-    now = utcnow()
-    sla_deadline = now + timedelta(hours=int(req.estimated_sla_hours or (category.sla_days * 24)))
     gid = _generate_grievance_id(db)
 
     req_pri = (req.priority or category.default_priority or "MEDIUM").strip().upper()
@@ -1757,8 +1807,8 @@ def submit_grievance(
         masked_text=masked,
         ai_summary=mask_pii(req.summary),
         category_id=category.category_id,
-        department_id=category.department_id,
-        department=category.department_name or req.department,
+        department_id=eff_dept_id,
+        department=eff_dept_name,
         assigned_officer=category.default_assignee,
         taluka=req.taluka.strip(),
         locality=(req.locality or "Unspecified").strip() or "Unspecified",
@@ -1772,13 +1822,15 @@ def submit_grievance(
         sla_deadline=sla_deadline,
         resolution_notes="",
         rag_indexed=False,
+        policy_version=policy_ver_used,
+        missing_fields_json=missing_fields,
+        answers_json=submitted_answers,
         idempotency_key=idem_key,
         last_synced_at=now,
         needs_human_attention=(initial_status == "HUMAN_REVIEW"),
         created_at=now,
         updated_at=now,
     )
-    ticket.policy_version = ticket.policy_version or "V1"
     # Atomically transfer citizen draft ISSUE attachments onto the new grievance.
     if req.draft_id:
         draft_obj = db.query(CitizenDraft).filter(CitizenDraft.draft_id == req.draft_id, CitizenDraft.citizen_user_id == user.id).first()
@@ -1791,11 +1843,12 @@ def submit_grievance(
             draft_obj.submitted_grievance_id = gid
             draft_obj.updated_at = now
     if not IS_SQLITE:
-        from app.extensions.v1_bridge import hf_sync_new_host_grievance
+        try:
+            from app.extensions.v1_bridge import hf_sync_new_host_grievance
 
-        active_v = hf_sync_new_host_grievance(db, ticket, actor_uid=str(user.id), raw_report=raw_stored)
-        if active_v is not None:
-            ticket.policy_version = f"V{active_v}"
+            hf_sync_new_host_grievance(db, ticket, actor_uid=str(user.id), raw_report=raw_stored, answers=submitted_answers)
+        except Exception:
+            pass
     try:
         db.add(ticket)
         db.commit()
@@ -2126,6 +2179,14 @@ def get_grievance_detail(
             .scalar()
             or 1
         )
+    missing_list = list(ticket.missing_fields_json or [])
+    field_specs: Dict[str, Any] = {}
+    _, _, active_tables = _get_active_policy_tables(db)
+    if active_tables is not None and missing_list:
+        for fk in missing_list:
+            if fk in active_tables[1]:
+                field_specs[fk] = active_tables[1][fk]
+
     return {
         "grievance_id": ticket.grievance_id,
         "citizen_name": "Protected Citizen" if str(ticket.citizen_contact or "").startswith("HIDDEN:") else ticket.citizen_name,
@@ -2138,6 +2199,15 @@ def get_grievance_detail(
         "locality": ticket.locality or "Unspecified",
         "priority": ticket.priority,
         "status": ticket.status,
+        "policy_version": ticket.policy_version or "V1",
+        "missing_fields": missing_list,
+        "missing_field_specs": field_specs,
+        "answers": dict(ticket.answers_json or {}),
+        "rev": int(ticket.rev or 1),
+        "repair_cycle": int(ticket.repair_cycle or 1),
+        "escalation_level": int(ticket.escalation_level or 0),
+        "escalation_owner_role": ticket.escalation_owner_role or "DUTY_OFFICER",
+        "prior_sla_deadline": format_iso(ticket.prior_sla_deadline),
         "suggested_sop": ticket.suggested_sop or "",
         "policy_gate_reason": ticket.policy_gate_reason,
         "duplicate_cluster_id": ticket.incident_cluster_id,
@@ -2205,6 +2275,80 @@ def get_grievance_detail(
     }
 
 
+@app.patch("/api/grievances/{grievance_id}/answers", tags=["Grievances"])
+def submit_missing_policy_answers(
+    grievance_id: str,
+    req: CitizenAnswersRequest,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Allow citizen owner to supply only the currently missing dynamic policy fields."""
+    from app.extensions import policy as policy_mod
+
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=403, detail="You can only update answers for your own grievances.")
+    if ticket.status in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+        raise HTTPException(status_code=409, detail="Cannot answer fields on a resolved or closed grievance.")
+
+    vid, _, tables = _get_active_policy_tables(db)
+    if tables is None or ticket.category_id not in tables[2]:
+        raise HTTPException(status_code=409, detail="Active policy schema does not define dynamic fields for this category.")
+
+    missing = set(ticket.missing_fields_json or [])
+    if not missing:
+        raise HTTPException(status_code=409, detail="No missing policy fields remain for this grievance.")
+    bad_keys = sorted(k for k in req.answers if k not in missing)
+    if bad_keys:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only requested missing fields may be answered ({', '.join(bad_keys)} not requested).",
+        )
+
+    field_defs = tables[1]
+    for fk, val in req.answers.items():
+        if fk not in field_defs:
+            raise HTTPException(status_code=422, detail=f"Unknown policy field: {fk}")
+        if not policy_mod.valid(field_defs[fk], val):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid value for field '{fk}' (expected {field_defs[fk]['kind']}).",
+            )
+
+    merged_answers = dict(ticket.answers_json or {})
+    merged_answers.update(req.answers)
+    submitted_at = _utc_aware(ticket.created_at) or datetime.now(timezone.utc)
+    ev = policy_mod.evaluate(tables, ticket.category_id, ticket.taluka or "Nanded", submitted_at, merged_answers)
+
+    now = utcnow()
+    ticket.answers_json = merged_answers
+    ticket.missing_fields_json = list(ev["missing"])
+    ticket.rev = int(ticket.rev or 1) + 1
+    ticket.updated_at = now
+    db.commit()
+    db.refresh(ticket)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="ANSWERS_UPDATED",
+        confidence=1.0,
+        reasoning=f"Citizen supplied {len(req.answers)} policy field answer(s) for {vid or ticket.policy_version}; remaining missing={ev['missing']}.",
+        actor="CITIZEN_PORTAL",
+    )
+    return {
+        "grievance_id": ticket.grievance_id,
+        "policy_version": ticket.policy_version or vid or "V1",
+        "missing_fields": list(ticket.missing_fields_json or []),
+        "answers": dict(ticket.answers_json or {}),
+        "rev": int(ticket.rev or 1),
+        "sla_deadline": format_iso(ticket.sla_deadline),
+        "created_at": format_iso(ticket.created_at),
+    }
+
+
 @app.post("/api/grievances/{grievance_id}/dispute", tags=["Grievances"])
 def dispute_grievance(
     grievance_id: str,
@@ -2218,12 +2362,30 @@ def dispute_grievance(
         raise HTTPException(status_code=404, detail="Grievance not found.")
     if _effective_role(user.role) not in _STAFF_ROLES and ticket.citizen_user_id != user.id:
         raise HTTPException(status_code=403, detail="You do not have access to dispute this grievance.")
+    if req.rev is not None and int(req.rev) != int(ticket.rev or 1):
+        raise HTTPException(status_code=409, detail="Stale case revision.")
+    if ticket.status == "HUMAN_REVIEW" and str(ticket.policy_gate_reason or "").startswith("Disputed:"):
+        raise HTTPException(status_code=409, detail="Complaint has already been reopened and is awaiting human review.")
 
+    now = utcnow()
+    safe_reason = mask_pii(req.reason)
+    new_cycle = int(ticket.repair_cycle or 1) + 1
+    ticket.repair_cycle = new_cycle
     ticket.status = "HUMAN_REVIEW"
-    ticket.policy_gate_reason = f"Disputed: {mask_pii(req.reason)}"
-    ticket.repair_cycle = int(ticket.repair_cycle or 1) + 1
-    ticket.rev = int(ticket.rev or 1) + 1
-    ticket.updated_at = utcnow()
+    ticket.resolved_at = None
+
+    actor_label = "HUMAN_OFFICER" if _effective_role(user.role) in _STAFF_ROLES else "CITIZEN_PORTAL"
+    advance_sla_escalation_ladder(
+        db=db,
+        ticket=ticket,
+        now_dt=now,
+        reason_prefix="DISPUTE_REOPEN",
+        detail_override=f"Ticket reopened on same ID (cycle {new_cycle}): {safe_reason}",
+        escalated_by=actor_label,
+        deadline_base=now,
+    )
+    ticket.policy_gate_reason = f"Disputed: {safe_reason}"
+    ticket.updated_at = now
     db.commit()
     db.refresh(ticket)
 
@@ -2232,8 +2394,8 @@ def dispute_grievance(
         grievance_id=grievance_id,
         action_type="TICKET_DISPUTED",
         confidence=1.0,
-        reasoning=f"Ticket reopened to HUMAN_REVIEW. Reason: {mask_pii(req.reason)}",
-        actor="HUMAN_OFFICER" if _effective_role(user.role) in _STAFF_ROLES else "CITIZEN_PORTAL",
+        reasoning=f"Ticket reopened to HUMAN_REVIEW (level {ticket.escalation_level}: {ticket.escalation_owner_role}, prior_deadline={format_iso(ticket.prior_sla_deadline)}). Reason: {safe_reason}",
+        actor=actor_label,
     )
     adv_disp = detect_adversarial_intent(req.reason)
     if adv_disp["detected"]:
@@ -2254,6 +2416,12 @@ def dispute_grievance(
     return {
         "grievance_id": grievance_id,
         "status": ticket.status,
+        "repair_cycle": int(ticket.repair_cycle or 1),
+        "escalation_level": int(ticket.escalation_level or 0),
+        "escalation_owner_role": ticket.escalation_owner_role,
+        "prior_sla_deadline": format_iso(ticket.prior_sla_deadline),
+        "sla_deadline": format_iso(ticket.sla_deadline),
+        "rev": int(ticket.rev or 1),
         "message": "Dispute recorded and ticket reopened for human review.",
     }
 
@@ -3025,6 +3193,13 @@ def _deserialize_policy_tables(snap_json: Dict[str, Any]):
     )
 
 
+def _get_active_policy_tables(db: Session):
+    snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    if not snap or not snap.snapshot_json:
+        return None, 1, None
+    return snap.version_id, int(snap.version_num or 1), _deserialize_policy_tables(snap.snapshot_json)
+
+
 def _read_csv_part(upload: UploadFile) -> bytes:
     raw = upload.file.read(262145)
     if len(raw) > 262144:
@@ -3038,13 +3213,6 @@ def list_policy_versions(
     db: Session = Depends(get_db),
 ):
     del admin
-    if not IS_SQLITE:
-        from app.extensions.v1_bridge import hf_get_policy_overview
-
-        hf_ov = hf_get_policy_overview(db)
-        if hf_ov.get("versions"):
-            hf_ov["demo_reset_enabled"] = os.getenv("HF_DEMO_RESET", "0") == "1"
-            return hf_ov
     _ensure_v1_snapshot(db)
     snaps = db.query(PolicySnapshot).order_by(PolicySnapshot.version_num.asc()).all()
     rejections = db.query(PolicyRejectionLog).order_by(PolicyRejectionLog.id.desc()).limit(100).all()
@@ -3184,7 +3352,7 @@ def activate_policy_snapshot(
         old_dept = tk.department
         old_due = tk.sla_deadline
         submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)
-        ev = policy_mod.evaluate(tables, tk.category_id, tk.taluka or "Nanded", submitted_at, {})
+        ev = policy_mod.evaluate(tables, tk.category_id, tk.taluka or "Nanded", submitted_at, dict(tk.answers_json or {}))
         new_dept_name = tables[0][ev["dept"]]["name"] if ev["dept"] in tables[0] else old_dept
         new_due = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
         tk.policy_version = vid
@@ -3242,12 +3410,6 @@ def compare_policy_versions(
     db: Session = Depends(get_db),
 ):
     del admin
-    if not IS_SQLITE:
-        from app.extensions.v1_bridge import hf_compare_policy
-
-        res = hf_compare_policy(db, from_v, to_v)
-        if res is not None:
-            return res
     _ensure_v1_snapshot(db)
     s_from = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == from_v).first()
     s_to = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == to_v).first()
@@ -3351,12 +3513,6 @@ def preview_policy_version(
     db: Session = Depends(get_db),
 ):
     del admin
-    if not IS_SQLITE:
-        from app.extensions.v1_bridge import hf_preview_policy
-
-        res = hf_preview_policy(db, version_id)
-        if res is not None:
-            return res
     _ensure_v1_snapshot(db)
     vid = version_id.strip().upper()
     snap = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == vid).first()
@@ -3381,10 +3537,6 @@ def policy_version_impact(
 ):
     """Sanitized affected-grievance report (never exposes raw complaint text or citizen PII)."""
     del admin
-    if not IS_SQLITE:
-        from app.extensions.v1_bridge import hf_policy_impact
-
-        return hf_policy_impact(db, version_id)
     vid = version_id.strip().upper()
     rows = (
         db.query(PolicyImpactLog)
@@ -3786,6 +3938,20 @@ def trigger_followup_and_escalation_sweep(
     db: Session = Depends(get_db),
 ):
     """Run configurable reminder & urgent/silent escalation sweep (supports simulated hours for demo)."""
+    return run_reminder_and_escalation_sweep(
+        db=db,
+        simulate_hours_forward=req.simulate_hours_forward,
+        reminder_interval_hours=req.reminder_interval_hours,
+    )
+
+
+@app.post("/api/system/escalations/run", tags=["Connectivity"])
+def run_sla_escalations_sweep(
+    req: SweepRequest = SweepRequest(),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Advance missed-deadline SLA escalation ladder (Duty -> Supervisor -> Senior -> Human Intervention)."""
     return run_reminder_and_escalation_sweep(
         db=db,
         simulate_hours_forward=req.simulate_hours_forward,

@@ -173,6 +173,12 @@ class GrievanceSubmitRequest(BaseModel):
     locality: str = "Unspecified"
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
     draft_id: Optional[str] = Field(default=None, max_length=64)
+    answers: Dict[str, Any] = Field(default_factory=dict)
+
+
+class CitizenAnswersRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answers: Dict[str, Any] = Field(..., min_length=1)
 
 
 class GrievanceSubmitResponse(BaseModel):
@@ -207,6 +213,11 @@ class CitizenTicketItem(BaseModel):
     needs_human_attention: bool = False
     escalation_reason: Optional[str] = None
     citizen_display_status: str = "Submitted successfully"
+    policy_version: str = "V1"
+    missing_fields: List[str] = Field(default_factory=list)
+    escalation_level: int = 0
+    escalation_owner_role: str = "DUTY_OFFICER"
+    prior_sla_deadline: Optional[str] = None
 
 
 class CitizenTicketListResponse(BaseModel):
@@ -243,6 +254,11 @@ class OfficerTicketItem(BaseModel):
     needs_human_attention: bool = False
     escalation_reason: Optional[str] = None
     last_synced_at: Optional[str] = None
+    policy_version: str = "V1"
+    missing_fields: List[str] = Field(default_factory=list)
+    escalation_level: int = 0
+    escalation_owner_role: str = "DUTY_OFFICER"
+    prior_sla_deadline: Optional[str] = None
 
 
 class OfficerTicketListResponse(BaseModel):
@@ -270,6 +286,7 @@ class OfficerTicketUpdateResponse(BaseModel):
 
 class DisputeRequest(BaseModel):
     reason: str = Field(..., min_length=3, max_length=1000)
+    rev: Optional[int] = None
 
 
 class HealthResponse(BaseModel):

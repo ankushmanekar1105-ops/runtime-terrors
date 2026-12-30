@@ -19,7 +19,7 @@
 
   function currentRole() {
     try {
-      const r = (typeof user !== "undefined" && user && user.role) ? user.role : "";
+      const r = (typeof session !== "undefined" && session.user?.role) ? session.user.role : "";
       return r === "OFFICER" ? "DUTY_OFFICER" : r;
     } catch (_) {
       return "";

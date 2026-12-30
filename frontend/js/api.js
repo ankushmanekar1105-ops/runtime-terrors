@@ -87,6 +87,8 @@ const api = {
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),
   dispute: (g, reason) => post("dispute", { reason }, g),
+  submitAnswers: (g, answers) => request(route("answers", g), { method: "PATCH", body: { answers } }),
+  runEscalations: (simulate_hours_forward = 0) => post("escalationsRun", { simulate_hours_forward }),
   policyVersions: async () => request(route("policyVersions")),
   policyValidate: body => post("policyValidate", body),
   policyActivate: body => post("policyActivate", body),

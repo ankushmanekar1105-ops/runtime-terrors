@@ -22,14 +22,19 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
 import tempfile as _tempfile
-os.environ.setdefault("DATABASE_URL", f"sqlite:///{Path(_tempfile.mkdtemp(prefix='rt_pl_'), 'pl.db').as_posix()}")
+os.environ["DATABASE_URL"] = f"sqlite:///{Path(_tempfile.mkdtemp(prefix='rt_pl_'), 'pl.db').as_posix()}"
 os.environ.setdefault("GEMINI_API_KEY", "")
 os.environ.setdefault("LANGFUSE_PUBLIC_KEY", "")
 os.environ.setdefault("LANGFUSE_SECRET_KEY", "")
 os.environ.setdefault("BCRYPT_ROUNDS", "4")
 
-from alembic.config import Config  # noqa: E402
-from alembic.script import ScriptDirectory  # noqa: E402
+import pytest  # noqa: E402
+try:
+    from alembic.config import Config  # type: ignore  # noqa: E402
+    from alembic.script import ScriptDirectory  # type: ignore  # noqa: E402
+except ImportError:  # pragma: no cover
+    Config = None  # type: ignore
+    ScriptDirectory = None  # type: ignore
 
 from app.extensions import policy  # noqa: E402
 from app.main import app  # noqa: E402
@@ -44,6 +49,7 @@ def _bundle(z: zipfile.ZipFile, v: int, bad_master: str | None = None) -> list[b
     ]
 
 
+@pytest.mark.skipif(Config is None, reason="alembic package not installed in this venv")
 def test_single_backend_frontend_engine_and_migration_chain():
     # Single Alembic head descending linearly 0001 -> 0002 -> 0003
     cfg = Config(str(ROOT / "backend" / "alembic.ini"))
@@ -327,8 +333,72 @@ def test_policy_admin_dashboard_api_end_to_end_and_demo_reset():
             assert db.query(AuditLog).filter(AuditLog.grievance_id == "GRV-DEMO-0001").count() >= 5  # history preserved + DEMO_RESET_TO_V1
             db.close()
 
-            # Replay V2 cleanly after reset!
+            # Replay V2 cleanly after reset, then test missing-field prompting, JSON type checks, and V4 narrowing!
             assert client.post("/api/admin/policy-versions/activate", files=files_for(2), data={"version_id": "V2"}, headers=pa_hdr).status_code == 200
+            cit_hdr = {"Authorization": f"Bearer {cit_tok}"}
+
+            # policy_cases.csv in zip must NEVER be imported as policy or history
+            assert "V2/policy_cases.csv" in z.namelist()
+            db = test_sl()
+            assert db.query(GrievanceTicket).count() == 1
+            db.close()
+
+            # Protected / non-auto-resolve category review cannot be weakened even when local_rules require_review=False
+            _, t2 = policy.parse(2, [z.read(f"V2/{name}.csv") for name in policy.FILES])[0]
+            t2[3][("C030", "Nanded")] = {"dept": t2[2]["C030"]["dept"], "days": 1, "review": False}
+            ev_prot = policy.evaluate(t2, "C030", "Nanded", orig_ts, {})
+            assert ev_prot["review"] is True and ev_prot["protected"] is True
+            # Also verify auto_ok=False forces review=True even when local_rules require_review=False
+            non_auto_cid = next(k for k, v in t2[2].items() if not v["auto_ok"] and not v["sensitive"] and not v["hidden"])
+            t2[3][(non_auto_cid, "Nanded")] = {"dept": t2[2][non_auto_cid]["dept"], "days": 1, "review": False}
+            ev_non_auto = policy.evaluate(t2, non_auto_cid, "Nanded", orig_ts, {})
+            assert ev_non_auto["review"] is True
+
+            # Activate V3 -> GRV-DEMO-0001 (C001) now requires landmark + access_blocked
+            assert client.post("/api/admin/policy-versions/activate", files=files_for(3), data={"version_id": "V3"}, headers=pa_hdr).status_code == 200
+            det_v3 = client.get("/api/grievances/GRV-DEMO-0001", headers=cit_hdr).json()
+            assert set(det_v3["missing_fields"]) == {"landmark", "access_blocked"}
+
+            # Reject bad types / unrequested field cleanly (422) without leaking PII
+            assert client.patch("/api/grievances/GRV-DEMO-0001/answers", json={"answers": {"access_blocked": "yes"}}, headers=cit_hdr).status_code == 422
+            assert client.patch("/api/grievances/GRV-DEMO-0001/answers", json={"answers": {"landmark": "   "}}, headers=cit_hdr).status_code == 422
+            assert client.patch("/api/grievances/GRV-DEMO-0001/answers", json={"answers": {"unknown_x": 1}}, headers=cit_hdr).status_code == 422
+
+            # Submit valid missing answers (text + bool) -> missing_fields clears!
+            ok_ans = client.patch(
+                "/api/grievances/GRV-DEMO-0001/answers",
+                json={"answers": {"landmark": "Clock Tower", "access_blocked": True}},
+                headers=cit_hdr,
+            )
+            assert ok_ans.status_code == 200 and ok_ans.json()["missing_fields"] == []
+
+            # Submit a V3 C002 ticket with affected_sites=150 (valid under V3 1..500); verify integer & enum checks
+            assert client.post("/api/grievances/submit", headers=cit_hdr, json={
+                "raw_text": "Broken footpath near bus stand", "category_id": "C002",
+                "department": "Public Works Department", "taluka": "Nanded",
+                "summary": "Broken footpath", "answers": {"affected_sites": "150"},
+            }).status_code == 422
+            assert client.post("/api/grievances/submit", headers=cit_hdr, json={
+                "raw_text": "Broken footpath near bus stand", "category_id": "C002",
+                "department": "Public Works Department", "taluka": "Nanded",
+                "summary": "Broken footpath", "answers": {"affected_sites": 150, "impact": "invalid_enum"},
+            }).status_code == 422
+            sub_c2 = client.post("/api/grievances/submit", headers=cit_hdr, json={
+                "raw_text": "Broken footpath near bus stand", "category_id": "C002",
+                "department": "Public Works Department", "taluka": "Nanded",
+                "summary": "Broken footpath", "answers": {"affected_sites": 150, "impact": "street", "access_blocked": False},
+            })
+            assert sub_c2.status_code == 201
+            gid_c2 = sub_c2.json()["grievance_id"]
+
+            # Activate V4 -> C001 prompts ONLY days_seen; C002 (150 outside V4 1..100) flags affected_sites!
+            assert client.post("/api/admin/policy-versions/activate", files=files_for(4), data={"version_id": "V4"}, headers=pa_hdr).status_code == 200
+            det_v4 = client.get("/api/grievances/GRV-DEMO-0001", headers=cit_hdr).json()
+            assert det_v4["missing_fields"] == ["days_seen"]
+            det_c2 = client.get(f"/api/grievances/{gid_c2}", headers=cit_hdr).json()
+            assert "affected_sites" in det_c2["missing_fields"]
+            assert client.patch(f"/api/grievances/{gid_c2}/answers", json={"answers": {"affected_sites": 999}}, headers=cit_hdr).status_code == 422
+            assert client.patch(f"/api/grievances/{gid_c2}/answers", json={"answers": {"affected_sites": 40}}, headers=cit_hdr).status_code == 200
             z.close()
     finally:
         test_engine.dispose()
