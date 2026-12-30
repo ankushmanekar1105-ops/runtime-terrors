@@ -3,23 +3,23 @@
  * open the portal, draft reports, and queue submissions in IndexedDB.
  * Never caches /api/ responses so submission status is always honest.
  */
-const CACHE_NAME = "sukrut-shell-v4";
+const CACHE_NAME = "sukrut-shell-v6";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
-  "./css/styles.css",
-  "./css/chatbot.css",
-  "./js/config.js",
-  "./js/api.js",
-  "./js/offline.js",
-  "./js/categories.js",
-  "./js/roles.js",
-  "./js/app.js",
-  "./js/officers.js",
-  "./js/evidence.js",
-  "./js/hotspots.js",
-  "./js/tasks.js",
-  "./js/chatbot.js"
+  "./css/styles.css?v=20261230e",
+  "./css/chatbot.css?v=20261230e",
+  "./js/config.js?v=20261230e",
+  "./js/api.js?v=20261230e",
+  "./js/offline.js?v=20261230e",
+  "./js/categories.js?v=20261230e",
+  "./js/roles.js?v=20261230e",
+  "./js/app.js?v=20261230e",
+  "./js/officers.js?v=20261230e",
+  "./js/evidence.js?v=20261230e",
+  "./js/hotspots.js?v=20261230e",
+  "./js/tasks.js?v=20261230e",
+  "./js/chatbot.js?v=20261230e"
 ];
 
 self.addEventListener("install", event => {

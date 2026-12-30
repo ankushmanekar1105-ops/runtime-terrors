@@ -232,6 +232,11 @@ button,input,select{min-height:44px}
 .pa-details summary{cursor:pointer;font-weight:600;font-size:.9rem;color:var(--ink);padding:.25rem 0;user-select:none}
 .pa-details[open] .pa-table-wrap{margin-bottom:.35rem}
 .pa-empty{color:var(--muted);font-size:.9rem;margin:.35rem 0 .75rem}
+.pa-invite-actions{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:.75rem 0}
+.pa-btn-link{display:inline-flex;align-items:center;justify-content:center;gap:.4rem;font:inherit;font-weight:600;padding:.6rem 1.05rem;min-height:44px;border-radius:99px;text-decoration:none;border:1px solid var(--brand);background:var(--brand);color:#fff;cursor:pointer}
+.pa-btn-wa{background:#128c7e;border-color:#128c7e;color:#fff}
+.pa-btn-wa:hover{background:#0f766a;border-color:#0f766a}
+.pa-msg-preview{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:.75rem .9rem;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.88rem;margin:.5rem 0}
 
 /* Extension 05: Silent Citizens & Poor Connectivity UI */
 .conn-banner{border-radius:12px;padding:.85rem 1rem;margin:.75rem 0;border:1px solid #f5c26b;background:#fff8eb;color:#6b4000}

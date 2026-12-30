@@ -45,8 +45,9 @@ function recorder(box, onResult) {
         if (!box.isConnected) return;
         mic.classList.remove("on"); mic.disabled = true; status.textContent = "Writing your letter…";
         const form = new FormData();
-        form.append("audio", new Blob(chunks, { type }), "speech." + (type.includes("mp4") ? "mp4" : "webm"));
+        form.append("file", new Blob(chunks, { type }), "speech." + (type.includes("mp4") ? "mp4" : "webm"));
         form.append("language", language.value);
+        form.append("taluka", session.user?.taluka || "Nanded");
         try { const result = await api.voice(form); if (box.isConnected) onResult(result, language.value); }
         catch (e) { toast(e.message); }
         reset();
@@ -146,6 +147,7 @@ function home(role = "CITIZEN", signup = false) {
       const loginPayload = { identifier: data.identifier, secret: data.secret };
       if (data.totp_code) loginPayload.totp_code = data.totp_code;
       const res = await api.login(loginPayload);
+      if (!res?.access_token) throw new Error("Sign in did not return an access token.");
       const meta = ROLE_MATRIX[officerRole];
       session.user = {
         ...res,
@@ -166,7 +168,17 @@ function home(role = "CITIZEN", signup = false) {
               : "home";
       return;
     }
-    session.user = await (signup ? api.signup(data) : api.login({ ...data, role }));
+    if (signup) {
+      const res = await api.signup(data);
+      if (!res?.access_token) throw new Error("Account created, but sign in failed. Please sign in with your mobile number and PIN.");
+      session.user = res;
+      toast("Account created! Welcome.");
+      location.hash = "home";
+      return;
+    }
+    const res = await api.login({ ...data, role });
+    if (!res?.access_token) throw new Error("Sign in did not return an access token.");
+    session.user = res;
     location.hash = "home";
   });
 }
@@ -525,10 +537,10 @@ function fileView() {
   app.querySelectorAll("[data-mode]").forEach(b => (b.onclick = () => choose(b.dataset.mode)));
   recorder($("#voice"), (r, language) => {
     form.hidden = false;
-    form.raw_text.value = r.letter;
+    form.raw_text.value = r.transcript || r.masked_text || "";
     $("#voice").scrollIntoView();
     form.language.value = language;
-    $("#summary").textContent = "Summary: " + r.summary;
+    $("#summary").textContent = r.summary ? "Summary: " + r.summary : "";
     clearReview();
   });
   choose(mode);
@@ -819,8 +831,11 @@ async function showDetail(t) {
     <p>${esc(t.summary)}</p><div class="box">${esc(t.masked_text)}</div>
     <dl><dt>Status</dt><dd>${label(t.status)}</dd><dt>Department</dt><dd>${esc(t.department)}</dd>
     <dt>Filed</dt><dd>${date(t.created_at)}</dd><dt>Deadline</dt><dd>${date(t.sla_deadline)}</dd>
+    <dt>Policy Version</dt><dd><span id="detPolicyVer">${esc(t.policy_version || "V1")}</span></dd>
+    <dt>Escalation</dt><dd id="detEscLevel">Level ${esc(t.escalation_level ?? 0)} (${esc(label(t.escalation_owner_role || "DUTY_OFFICER"))})</dd>
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
+    <div id="missingFieldsBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
@@ -844,6 +859,47 @@ async function showDetail(t) {
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
+    const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox");
+    if (pvEl) pvEl.textContent = d.policy_version || "V1";
+    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
+    if (mfBox) {
+      const mList = d.missing_fields || [];
+      const specs = d.missing_field_specs || {};
+      if (!officer && mList.length && !done(d)) {
+        mfBox.innerHTML = `<form id="missingAnswersForm" class="ev-card" style="margin:.75rem 0">
+          <strong>Additional Details Required (${esc(d.policy_version || "Policy")})</strong>
+          ${mList.map(k => {
+            const sp = specs[k] || { prompt: k, kind: "text", rule: "" };
+            if (sp.kind === "boolean") {
+              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="boolean" required><option value="">Choose…</option><option value="true">Yes</option><option value="false">No</option></select></label>`;
+            }
+            if (sp.kind === "enum") {
+              const opts = String(sp.rule || "").split("|").filter(Boolean);
+              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="enum" required><option value="">Choose…</option>${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>`;
+            }
+            if (sp.kind === "integer") {
+              return `<label>${esc(sp.prompt)} (${esc(sp.rule)})<input type="number" name="${esc(k)}" data-kind="integer" required></label>`;
+            }
+            return `<label>${esc(sp.prompt)}<input type="text" name="${esc(k)}" data-kind="text" required></label>`;
+          }).join("")}
+          <button type="submit">Submit missing details</button>
+        </form>`;
+        const mfForm = $("#missingAnswersForm", mfBox);
+        if (mfForm) onSubmit(mfForm, async () => {
+          const payload = {};
+          mfForm.querySelectorAll("[name]").forEach(el => {
+            const kind = el.dataset.kind;
+            if (kind === "boolean") payload[el.name] = el.value === "true";
+            else if (kind === "integer") payload[el.name] = parseInt(el.value, 10);
+            else payload[el.name] = el.value.trim();
+          });
+          await api.submitAnswers(t.grievance_id, payload);
+          saved("Additional details saved.");
+        });
+      } else {
+        mfBox.innerHTML = "";
+      }
+    }
     if (followupsBox) {
       const fList = d.follow_ups || [];
       const rList = d.reminders || [];
@@ -885,6 +941,20 @@ function policyAdminView() {
   app.innerHTML = `<h1>Policy Version Management</h1>
     <p class="muted">Single database schema · immutable version-scoped snapshots · atomic sequential activation (V1 → V4). No citizen PII or raw complaint text is exposed here.</p>
     <div id="pa-overview" class="panel"><p class="muted">Loading active policy…</p></div>
+    <section class="panel" style="margin-top:1.25rem">
+      <h2>Create Senior Officer &amp; Send Invite</h2>
+      <p class="muted">Invite a Senior Officer for your district and send the one-time activation link via <strong>WhatsApp</strong>, <strong>Email</strong>, or <strong>Copy Message</strong> (100% free — optional SMTP auto-send if configured).</p>
+      <form id="pa-so-form">
+        <div class="row">
+          <label>Full name<input name="name" placeholder="e.g. Rajesh Deshmukh" required></label>
+          <label>Official email<input name="email" type="email" placeholder="senior.officer@nanded.gov.in" required></label>
+          <label>WhatsApp number (optional)<input name="whatsapp_number" inputmode="tel" placeholder="10-digit or +919876543210"></label>
+        </div>
+        <button type="submit">Create Invite &amp; Get WhatsApp / Email Links</button>
+      </form>
+      <div id="pa-so-result" style="margin-top:1rem"></div>
+      <div id="pa-so-list" style="margin-top:1.25rem"><p class="muted">Loading senior officers…</p></div>
+    </section>
     <section class="panel" style="margin-top:1.25rem">
       <h2>Upload, Validate &amp; Activate Snapshot</h2>
       <form id="pa-upload">
@@ -1225,6 +1295,77 @@ function policyAdminView() {
     }
   });
 
+  const refreshSeniorOfficers = async () => {
+    const listBox = $("#pa-so-list");
+    try {
+      const data = await api.seniorOfficers();
+      const officers = data.officers || [];
+      const invs = data.invitations || [];
+      const officerHtml = officers.length
+        ? wrapTable(
+            ["Name", "Email", "District", "MFA", "Status"],
+            officers.map(u => `<tr><td>${esc(u.name)}</td><td><code>${esc(u.email)}</code></td><td>${esc(u.district)}</td><td>${u.mfa_enabled ? `<span class="pa-chip pa-chip-add">Enabled</span>` : `<span class="pa-chip">Off</span>`}</td><td>${u.is_active ? `<span class="pa-chip pa-chip-add">Active</span>` : `<span class="pa-chip pa-chip-rem">Inactive</span>`}</td></tr>`).join("")
+          )
+        : `<p class="pa-empty">No Senior Officer accounts created yet.</p>`;
+      const statusChip = st => {
+        const cls = st === "ACCEPTED" ? "pa-chip-add" : st === "PENDING" ? "pa-chip-chg" : "pa-chip-rem";
+        return `<span class="pa-chip ${cls}">${esc(st)}</span>`;
+      };
+      const invHtml = invs.length
+        ? wrapTable(
+            ["Email", "District", "Status", "Expires", "Action"],
+            invs.map(i => `<tr><td><code>${esc(i.email)}</code></td><td>${esc(i.district)}</td><td>${statusChip(i.status)}</td><td class="pa-num">${date(i.expires_at)}</td><td>${i.status === "PENDING" ? `<button type="button" class="ghost" style="padding:.35rem .75rem;min-height:0;font-size:.82rem" data-revoke-inv="${esc(i.invitation_id)}">Revoke</button>` : `<span class="muted">—</span>`}</td></tr>`).join("")
+          )
+        : `<p class="pa-empty">No Senior Officer invitations sent yet.</p>`;
+      listBox.innerHTML = `<h4>Senior Officers (${officers.length})</h4>${officerHtml}<h4>Invitations (${invs.length})</h4>${invHtml}`;
+      listBox.querySelectorAll("[data-revoke-inv]").forEach(btn => {
+        btn.onclick = async () => {
+          if (!confirm("Revoke this pending invitation? The link will stop working immediately.")) return;
+          try {
+            await api.revokeInvitation(btn.dataset.revokeInv, "Revoked from Policy Admin dashboard");
+            toast("Invitation revoked.");
+            refreshSeniorOfficers();
+          } catch (err) {
+            toast(err.message);
+          }
+        };
+      });
+    } catch (err) {
+      listBox.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+    }
+  };
+
+  onSubmit($("#pa-so-form"), async data => {
+    const out = $("#pa-so-result");
+    const frontendOrigin = location.origin && location.origin.startsWith("http")
+      ? `${location.origin}${location.pathname.replace(/\/index\.html$/i, "").replace(/\/$/, "")}`
+      : "";
+    const payload = {
+      name: data.name.trim(),
+      email: data.email.trim(),
+      whatsapp_number: (data.whatsapp_number || "").trim() || null,
+      frontend_origin: frontendOrigin || null
+    };
+    const r = await api.inviteSeniorOfficer(payload);
+    out.innerHTML = `<div class="conn-banner ok">
+      <strong>Invite created for ${esc(r.name)} (<code>${esc(r.email)}</code>)</strong> — expires ${date(r.expires_at)}.
+      <div class="pa-invite-actions">
+        <a class="pa-btn-link pa-btn-wa" href="${esc(r.whatsapp_url)}" target="_blank" rel="noopener">Send via WhatsApp</a>
+        <a class="pa-btn-link" href="${esc(r.mailto_url)}">Send via Email App</a>
+        <button type="button" class="ghost" id="pa-copy-msg">Copy Message</button>
+        <button type="button" class="ghost" id="pa-copy-link">Copy Activation Link</button>
+      </div>
+      <div class="pa-msg-preview">${esc(r.message_text)}</div>
+      <p class="muted" style="margin:.25rem 0 0">${esc(r.email_note)}</p>
+    </div>`;
+    $("#pa-copy-msg").onclick = () => navigator.clipboard?.writeText(r.message_text).then(() => toast("Invite message copied!")).catch(() => toast("Select and copy the message above."));
+    $("#pa-copy-link").onclick = () => navigator.clipboard?.writeText(r.activation_url).then(() => toast("Activation link copied!")).catch(() => toast("Copy the link from the message above."));
+    $("#pa-so-form").reset();
+    toast("Senior Officer invite created.");
+    refreshSeniorOfficers();
+  });
+
+  refreshSeniorOfficers();
   refresh();
   const secBtn = $("#pa-sec-demo");
   if (secBtn) secBtn.onclick = () => busy(secBtn, async () => {
@@ -1233,13 +1374,70 @@ function policyAdminView() {
   });
 }
 
+function generateBase32Secret(bytesLen = 20) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bytes = new Uint8Array(bytesLen);
+  crypto.getRandomValues(bytes);
+  let bits = 0, value = 0, out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function acceptInviteView(token) {
+  if (!token) {
+    app.innerHTML = `<section class="panel" style="max-width:560px;margin:2rem auto"><h1>Invalid invite link</h1><p class="error">No invitation token was found in this link. Ask your Policy Admin to send a fresh invite.</p><a class="pa-btn-link" href="#">Back to Sign in</a></section>`;
+    return;
+  }
+  const mfaSecret = generateBase32Secret(20);
+  app.innerHTML = `<section class="panel" style="max-width:600px;margin:1.5rem auto">
+    <h1>Activate Staff Account</h1>
+    <p class="muted">Complete your one-time onboarding by setting a strong password and linking a 6-digit authenticator app (Google Authenticator, Authy, or Microsoft Authenticator).</p>
+    <div class="box" style="margin:1rem 0">
+      <strong>Step 1 — Add this MFA Setup Key to your Authenticator App:</strong>
+      <div class="row" style="margin-top:.5rem;align-items:center">
+        <code id="inv-mfa-key" style="font-size:1.05rem;letter-spacing:.08em;word-break:break-all">${esc(mfaSecret)}</code>
+        <button type="button" class="ghost" id="inv-copy-key" style="min-height:36px;padding:.35rem .8rem">Copy Key</button>
+      </div>
+    </div>
+    <form id="inv-accept">
+      <label>Full name<input name="name" required autocomplete="name"></label>
+      <label>Password (min 10 characters)<input name="password" type="password" minlength="10" required autocomplete="new-password"></label>
+      <label>Confirm password<input name="confirm_password" type="password" minlength="10" required autocomplete="new-password"></label>
+      <label>6-digit MFA code from your app<input name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" required autocomplete="one-time-code"></label>
+      <button type="submit">Activate Account</button>
+    </form>
+    <div id="inv-result" style="margin-top:1rem"></div>
+  </section>`;
+  $("#inv-copy-key").onclick = () => navigator.clipboard?.writeText(mfaSecret).then(() => toast("MFA setup key copied!")).catch(() => toast("Select and copy the key manually."));
+  onSubmit($("#inv-accept"), async data => {
+    if (data.password !== data.confirm_password) throw new Error("Passwords do not match.");
+    await api.acceptInvitation({
+      token,
+      name: data.name.trim(),
+      password: data.password,
+      mfa_secret: mfaSecret,
+      totp_code: data.totp_code.trim()
+    });
+    $("#inv-accept").hidden = true;
+    $("#inv-result").innerHTML = `<div class="conn-banner ok"><strong>Account activated!</strong> You can now sign in on the Officer tab using your email, password, and 6-digit MFA code.<div style="margin-top:.75rem"><a class="pa-btn-link" href="#">Go to Sign in</a></div></div>`;
+    toast("Account activated successfully!");
+  });
+}
+
 /* Routing */
 function render() {
-  const user = session.user;
-  const rawHash = location.hash.slice(1);
-  const page = rawHash.split("?")[0];
+  const user = session.user, rawHash = location.hash.slice(1);
+  const [page, queryStr = ""] = rawHash.split("?");
   if (dialog.open) dialog.close();
-  if (page === "accept-invite" && window.renderAcceptInviteView) {
+  if (page === "accept-invite") {
     $("#nav").innerHTML = user
       ? `<a href="#">Portal Home</a><button class="ghost" id="out">Sign out</button>`
       : `<a href="#">Sign in</a>`;
@@ -1251,9 +1449,13 @@ function render() {
       render();
     };
     if (window.syncChatbotAuth) window.syncChatbotAuth();
-    return window.renderAcceptInviteView();
+    const params = new URLSearchParams(queryStr);
+    return window.renderAcceptInviteView
+      ? window.renderAcceptInviteView()
+      : acceptInviteView(params.get("token") || "");
   }
-  if (!user) {
+  if (!user || !user.access_token) {
+    if (user) session.user = null;
     $("#nav").innerHTML = "";
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     return home();

@@ -18,7 +18,7 @@ async function request(path, { method = "GET", body, extraHeaders = {} } = {}) {
   if (!res.ok) {
     if (method === "DELETE" && (res.status === 405 || data.detail === "Not Found"))
       throw new Error("Delete is not on the server yet. Redeploy the backend with the new main.py.");
-    if (res.status === 401 && token) { session.user = null; location.hash = ""; dispatchEvent(new Event("hashchange")); }
+    if (res.status === 401 && session.user) { session.user = null; location.hash = ""; dispatchEvent(new Event("hashchange")); }
     const d = data.detail;
     throw new Error(typeof d === "string" ? d : d?.[0]?.msg || `Request failed (${res.status}).`);
   }
@@ -38,6 +38,7 @@ const api = {
   voice: body => post("voice", body),
   login: body => post("login", body),
   signup: body => post("signup", body),
+  verify: token => post("verify", { token }),
   categories: async () => request(route("categories")),
   draft: body => post("draft", body),
   submit: (body, idempotencyKey = "") => post("submit", body, "", idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
@@ -92,11 +93,17 @@ const api = {
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),
   dispute: (g, reason) => post("dispute", { reason }, g),
+  submitAnswers: (g, answers) => request(route("answers", g), { method: "PATCH", body: { answers } }),
+  runEscalations: (simulate_hours_forward = 0) => post("escalationsRun", { simulate_hours_forward }),
   policyVersions: async () => request(route("policyVersions")),
   policyValidate: body => post("policyValidate", body),
   policyActivate: body => post("policyActivate", body),
   policyPreview: async v => request(route("policyPreview", v)),
   policyCompare: async (fromV, toV) => request(`${route("policyCompare")}?from_v=${encodeURIComponent(fromV)}&to_v=${encodeURIComponent(toV)}`),
   policyImpact: async v => request(route("policyImpact", v)),
-  policyDemoReset: () => post("policyDemoReset", { confirm: "RESET_DEMO_POLICY" })
+  policyDemoReset: () => post("policyDemoReset", { confirm: "RESET_DEMO_POLICY" }),
+  seniorOfficers: async () => request(route("seniorOfficers")),
+  inviteSeniorOfficer: body => post("seniorOfficerInvite", body),
+  revokeInvitation: (id, reason = "Revoked by Policy Admin") => post("inviteRevoke", { reason }, id),
+  acceptInvitation: body => post("inviteAccept", body)
 };
