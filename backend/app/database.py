@@ -258,6 +258,13 @@ class GrievanceTicket(Base):
     longitude = Column(Float, nullable=True)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 
+    # Automatic Complaint Translation to English
+    original_complaint_text = Column(Text, nullable=True)
+    original_language = Column(String(32), nullable=True)
+    translated_complaint_text = Column(Text, nullable=True)
+    translation_status = Column(String(32), nullable=False, default="NOT_NEEDED")
+    translation_provider = Column(String(64), nullable=False, default="none")
+
 
 class RagCase(Base):
     """Persistent resolved precedents for TF-IDF RAG."""
@@ -988,6 +995,11 @@ def _ensure_grievance_columns() -> None:
         ("escalation_owner_role", "VARCHAR(32) NOT NULL DEFAULT 'DUTY_OFFICER'"),
         ("prior_sla_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
         ("assigned_to_user_id", "INTEGER"),
+        ("original_complaint_text", "TEXT"),
+        ("original_language", "VARCHAR(32)"),
+        ("translated_complaint_text", "TEXT"),
+        ("translation_status", "VARCHAR(32) NOT NULL DEFAULT 'NOT_NEEDED'"),
+        ("translation_provider", "VARCHAR(64) NOT NULL DEFAULT 'none'"),
         ("assigned_role", "VARCHAR(32)"),
         ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
         ("has_conflict", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),

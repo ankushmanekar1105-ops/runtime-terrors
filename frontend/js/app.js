@@ -400,6 +400,7 @@ function fileView() {
       <label>Area type<select name="area" required><option value="">Choose one</option><option>Urban</option><option>Rural</option></select></label>
       <label>Area or ward<input name="locality" placeholder="For example, Ward 4, near the bus stand"></label>
       <label>Your complaint<textarea name="raw_text" required></textarea></label>
+      <p class="muted" style="font-size:.84rem;margin:-.4rem 0 .85rem">Your complaint will be automatically translated into English for official processing.</p>
       <label>Optional photo attachment (uploaded to storage on submit)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
       <div class="draft-bar">
         <span id="draftStatus">Auto-save ready</span>
@@ -752,6 +753,14 @@ function fileView() {
       ? `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <strong>${esc(pendingPhoto.name || "issue.jpg")}</strong> (${Math.round((pendingPhoto.size || 0) / 1024)} KB)</p>`
       : `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <em>None attached</em></p>`;
 
+    const showTxPreview = d.original_language && d.original_language !== "English";
+    const origComplaintDisplay = d.original_complaint_text || data.raw_text;
+    const txPreviewHtml = showTxPreview
+      ? (d.translation_status === "COMPLETED" && d.translated_complaint_text
+        ? `<h3>English translation <span class="tag LOW">Translation status: Completed</span></h3><div class="box">${esc(d.translated_complaint_text)}</div>`
+        : `<div class="conn-banner" style="margin:.6rem 0"><strong>Translation status: Unavailable (${esc(d.translation_status || "FAILED_FALLBACK")})</strong> — Automatic English translation could not be completed right now. Your original ${esc(d.original_language)} complaint is preserved and will be translated when the service is available.</div>`)
+      : "";
+
     $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to${plannedTasks.length >= 2 ? ` (${plannedTasks.length} departments)` : ""}<b>${esc(routedDisplay)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
       ${d.duplicate_count ? `<p class="same">${esc(d.duplicate_count)} earlier report(s) of this type in your taluka.</p>` : ""}
       <dl><dt>Category</dt><dd>${esc(categoryDisplay)}</dd>
@@ -760,7 +769,9 @@ function fileView() {
       <dt>Target time</dt><dd>${esc(d.estimated_sla_hours)} hours</dd></dl>
       ${photoPreviewHtml}
       ${plannedTasksHtml}
-      <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
+      ${showTxPreview ? `<h3>Your original complaint (${esc(d.original_language)})</h3><div class="box">${esc(origComplaintDisplay)}</div>` : ""}
+      ${txPreviewHtml}
+      ${!showTxPreview ? `<h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
       const { duplicate_count, similar_cases, planned_tasks, policy_version, ...fields } = d;
@@ -933,7 +944,8 @@ function queueView() {
 async function showDetail(t) {
   const officer = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
   dialog.innerHTML = `<div class="row" style="justify-content:space-between"><h2>${esc(t.grievance_id)}</h2><button class="ghost" id="close">Close</button></div>
-    <p>${esc(t.summary)}</p><div class="box">${esc(t.masked_text)}</div>
+    <p>${esc(t.summary)}</p><div class="box">${esc(t.translated_complaint_text || t.masked_text)}</div>
+    ${t.original_complaint_text && t.original_language && t.original_language !== "English" ? `<details style="margin-bottom:.85rem"><summary class="muted" style="cursor:pointer;font-size:.86rem">View original complaint (${esc(t.original_language)} · ${esc(t.translation_status || "COMPLETED")})</summary><div class="box" style="margin-top:.4rem">${esc(t.original_complaint_text)}</div></details>` : ""}
     <dl><dt>Status</dt><dd>${label(t.status)}</dd><dt>Department</dt><dd>${esc(t.department)}</dd>
     <dt>Filed</dt><dd>${date(t.created_at)}</dd><dt>Deadline</dt><dd>${date(t.sla_deadline)}</dd>
     <dt>Policy Version</dt><dd><span id="detPolicyVer">${esc(t.policy_version || "V1")}</span></dd>

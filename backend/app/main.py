@@ -153,6 +153,7 @@ from app.media_service import (
     validate_upload_extension,
 )
 from app.storage import StorageError, log_storage_backend_status, presign_get_url
+from app.translation_service import translate_complaint_to_english
 from app.security_guard import (
     detect_adversarial_intent,
     record_security_event,
@@ -670,6 +671,11 @@ def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
         escalation_level=int(t.escalation_level or 0),
         escalation_owner_role=t.escalation_owner_role or "DUTY_OFFICER",
         prior_sla_deadline=format_iso(t.prior_sla_deadline),
+        original_complaint_text=mask_pii(t.original_complaint_text) if t.original_complaint_text else None,
+        original_language=t.original_language or t.language,
+        translated_complaint_text=t.translated_complaint_text,
+        translation_status=t.translation_status or "NOT_NEEDED",
+        translation_provider=t.translation_provider or "none",
     )
 
 
@@ -713,6 +719,11 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         escalation_level=int(t.escalation_level or 0),
         escalation_owner_role=t.escalation_owner_role or "DUTY_OFFICER",
         prior_sla_deadline=format_iso(t.prior_sla_deadline),
+        original_complaint_text=mask_pii(t.original_complaint_text) if t.original_complaint_text else None,
+        original_language=t.original_language or t.language,
+        translated_complaint_text=t.translated_complaint_text,
+        translation_status=t.translation_status or "NOT_NEEDED",
+        translation_provider=t.translation_provider or "none",
     )
 
 
@@ -2053,6 +2064,11 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
         secondary_category_id=intake.get("secondary_category_id"),
         policy_version=policy_ver_used,
         planned_tasks=planned_tasks,
+        original_complaint_text=intake.get("original_complaint_text"),
+        original_language=intake.get("original_language") or intake.get("detected_language", "English"),
+        translated_complaint_text=intake.get("translated_complaint_text"),
+        translation_status=intake.get("translation_status", "NOT_NEEDED"),
+        translation_provider=intake.get("translation_provider", "none"),
     )
 
 
@@ -2173,7 +2189,9 @@ def submit_grievance(
             if existing.citizen_user_id != user.id:
                 raise HTTPException(status_code=409, detail="Idempotency key conflict.")
             # Reject key reuse when core complaint payload differs.
-            same_text = (existing.raw_text or "").strip() == (req.raw_text or "").strip()
+            incoming_orig = (req.original_complaint_text or req.raw_text or "").strip()
+            stored_orig = (existing.original_complaint_text or existing.raw_text or "").strip()
+            same_text = stored_orig == incoming_orig or (existing.raw_text or "").strip() == (req.raw_text or "").strip()
             same_cat = (existing.category_id or "").strip() == (req.category_id or "").strip()
             same_taluka = (existing.taluka or "").strip().lower() == (req.taluka or "").strip().lower()
             if not (same_text and same_cat and same_taluka):
@@ -2223,7 +2241,21 @@ def submit_grievance(
                     last_synced_at=format_iso(existing_t.last_synced_at or existing_t.created_at),
                 )
 
-    masked = req.masked_text or mask_pii(req.raw_text)
+    original_raw = (req.original_complaint_text or req.raw_text).strip()
+    if req.translated_complaint_text and req.translation_status in ("COMPLETED", "NOT_NEEDED"):
+        tx = {
+            "original_text": original_raw,
+            "original_language": req.original_language or req.language or "English",
+            "translated_text": req.translated_complaint_text.strip(),
+            "translation_status": req.translation_status,
+            "translation_provider": req.translation_provider or "none",
+        }
+    else:
+        tx = translate_complaint_to_english(original_raw, language_hint=req.language)
+
+    canonical_english = tx["translated_text"] or original_raw
+    masked = mask_pii(canonical_english)
+    original_masked = mask_pii(original_raw)
     now = utcnow()
     active_vid, active_vnum, active_tables = _get_active_policy_tables(db)
     submitted_answers: Dict[str, Any] = dict(req.answers or {})
@@ -2266,7 +2298,8 @@ def submit_grievance(
         elif ev["review"]:
             initial_status = "HUMAN_REVIEW"
 
-    raw_stored = masked if is_protected else req.raw_text
+    raw_stored = masked if is_protected else canonical_english
+    original_stored = original_masked if is_protected else original_raw
     contact_stored = f"HIDDEN:{user.mobile_number or user.email or user.id}" if is_protected else (user.mobile_number or user.email)
 
     cluster_id, dup_count = find_duplicate_cluster(db, category.category_id, req.taluka, masked)
@@ -2283,9 +2316,14 @@ def submit_grievance(
         citizen_user_id=user.id,
         citizen_name=user.name,
         citizen_contact=contact_stored,
-        language=req.language or "English",
+        language=tx["original_language"] or req.language or "English",
         raw_text=raw_stored,
         masked_text=masked,
+        original_complaint_text=original_stored,
+        original_language=tx["original_language"],
+        translated_complaint_text=tx["translated_text"] or None,
+        translation_status=tx["translation_status"],
+        translation_provider=tx["translation_provider"],
         ai_summary=mask_pii(req.summary),
         category_id=category.category_id,
         department_id=eff_dept_id,
@@ -2376,7 +2414,7 @@ def submit_grievance(
         actor="CITIZEN_PORTAL",
     )
 
-    adv_sub = detect_adversarial_intent(req.raw_text)
+    adv_sub = detect_adversarial_intent(f"{original_raw}\n{canonical_english}")
     if adv_sub["detected"]:
         record_security_event(
             db=db,
@@ -2789,6 +2827,11 @@ def get_grievance_detail(
         "citizen_contact": _redact_contact_for_response(ticket.citizen_contact),
         "summary": ticket.ai_summary or "",
         "masked_text": ticket.masked_text or "",
+        "original_complaint_text": mask_pii(ticket.original_complaint_text) if ticket.original_complaint_text else None,
+        "original_language": ticket.original_language or ticket.language or "English",
+        "translated_complaint_text": ticket.translated_complaint_text,
+        "translation_status": ticket.translation_status or "NOT_NEEDED",
+        "translation_provider": ticket.translation_provider or "none",
         "category_id": ticket.category_id,
         "department_id": ticket.department_id or "",
         "department": ticket.department,

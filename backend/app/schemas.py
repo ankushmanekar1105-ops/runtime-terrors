@@ -191,6 +191,11 @@ class GrievanceDraftResponse(BaseModel):
     secondary_category_id: Optional[str] = None
     policy_version: str = "V1"
     planned_tasks: List[Dict[str, Any]] = Field(default_factory=list)
+    original_complaint_text: Optional[str] = None
+    original_language: str = "English"
+    translated_complaint_text: Optional[str] = None
+    translation_status: str = "NOT_NEEDED"
+    translation_provider: str = "none"
 
 
 class AudioDraftResponse(GrievanceDraftResponse):
@@ -217,6 +222,11 @@ class GrievanceSubmitRequest(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     draft_source: Optional[str] = Field(default=None, max_length=64)
     secondary_category_id: Optional[str] = Field(default=None, max_length=64)
+    original_complaint_text: Optional[str] = None
+    original_language: Optional[str] = None
+    translated_complaint_text: Optional[str] = None
+    translation_status: Optional[str] = None
+    translation_provider: Optional[str] = None
 
 
 class CitizenAnswersRequest(BaseModel):
@@ -261,6 +271,11 @@ class CitizenTicketItem(BaseModel):
     escalation_level: int = 0
     escalation_owner_role: str = "DUTY_OFFICER"
     prior_sla_deadline: Optional[str] = None
+    original_complaint_text: Optional[str] = None
+    original_language: Optional[str] = None
+    translated_complaint_text: Optional[str] = None
+    translation_status: str = "NOT_NEEDED"
+    translation_provider: str = "none"
 
 
 class CitizenTicketListResponse(BaseModel):
@@ -309,6 +324,11 @@ class OfficerTicketItem(BaseModel):
     escalation_level: int = 0
     escalation_owner_role: str = "DUTY_OFFICER"
     prior_sla_deadline: Optional[str] = None
+    original_complaint_text: Optional[str] = None
+    original_language: Optional[str] = None
+    translated_complaint_text: Optional[str] = None
+    translation_status: str = "NOT_NEEDED"
+    translation_provider: str = "none"
 
 
 class OfficerTicketListResponse(BaseModel):

@@ -265,7 +265,11 @@ _CATEGORY_KEYWORDS: Dict[str, List[str]] = {
     "C016": ["park", "garden", "playground", "public space", "bench broken", "उद्यान", "बगीचा"],
     "C019": ["welfare scheme", "pension", "scholarship", "subsidy", "benefit delay", "yojana", "पेन्शन", "योजना"],
     "C020": ["school", "classroom", "teacher absent", "school roof", "school toilet", "mid-day meal", "शाळा", "स्कूल"],
-    "C021": ["bus stop", "bus shelter", "bus service", "st bus", "public transport", "बस स्थानक", "बस स्टॉप"],
+    "C021": [
+        "bus stop", "bus shelter", "bus service", "st bus", "public transport",
+        "traffic congestion", "traffic jam", "traffic", "congestion", "roadblock", "transport",
+        "बस स्थानक", "बस स्टॉप", "वाहतूक कोंडी", "वाहतूक", "कोंडी", "ट्रॅफिक", "यातायात", "जाम",
+    ],
     "C022": ["agriculture", "crop", "seed", "fertilizer", "krishi", "farmer support", "शेती", "खेती", "किसान"],
     "C023": ["irrigation", "canal", "water canal", "dam water", "कालवा", "सिंचाई", "नहर"],
     "C024": ["veterinary", "livestock", "cattle", "animal clinic", "stray animal", "dog bite", "पशुवैद्यकीय", "पशु"],
@@ -277,13 +281,20 @@ _CATEGORY_KEYWORDS: Dict[str, List[str]] = {
 _SENSITIVE_OVERRIDE_ORDER = ["C030", "C017", "C018", "C026", "C010"]
 
 
+def _phrase_in_text(phrase_low: str, text_low: str) -> bool:
+    """Match short ASCII acronyms/words on word boundaries so e.g. 'sti' does not match 'congestion'."""
+    if phrase_low.isascii() and phrase_low.isalnum() and len(phrase_low) <= 4:
+        return bool(re.search(rf"\b{re.escape(phrase_low)}\b", text_low))
+    return phrase_low in text_low
+
+
 def is_c030_sensitive(text: str) -> bool:
     """Deterministic synchronous C030 confidential medical sensitivity override."""
     if not text:
         return False
     low = str(text).lower()
     for phrase in _CATEGORY_KEYWORDS.get("C030", []):
-        if phrase.lower() in low:
+        if _phrase_in_text(phrase.lower(), low):
             return True
     return False
 
@@ -313,7 +324,7 @@ def local_advisor(instruction: str, payload: str) -> Dict[str, Any]:
             if " " in p_low:
                 if p_low in low:
                     score += 3.0
-            elif p_low in low:
+            elif _phrase_in_text(p_low, low):
                 score += 3.0 if len(p_low) >= 6 else 1.8
             elif len(p_low) >= 5 and tokens:
                 if difflib.get_close_matches(p_low, tokens, n=1, cutoff=0.82):
@@ -358,7 +369,7 @@ def _classify_offline(
                 if p_low in low:
                     score += 3.0
             else:
-                if p_low in low:
+                if _phrase_in_text(p_low, low):
                     score += 3.0 if len(p_low) >= 6 else 1.8
                 elif len(p_low) >= 5 and tokens:
                     matches = difflib.get_close_matches(p_low, tokens, n=1, cutoff=0.82)
@@ -404,7 +415,7 @@ def _estimate_urgency(text: str, category) -> str:
 
 def _gemini_models() -> List[str]:
     primary = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-    chain = [primary, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
+    chain = [primary, "gemini-3.5-flash-lite", "gemini-3.5-flash"]
     dedup: List[str] = []
     for m in chain:
         if m not in dedup:
@@ -564,13 +575,28 @@ def run_intake_agent(
     known_localities: Optional[List[str]] = None,
     taluka_hint: str = "Nanded",
 ) -> Dict[str, Any]:
-    """Run PII masking + Gemini multilingual intake with offline rule fallback."""
+    """Run PII masking + automatic English translation + Gemini intake with offline rule fallback."""
+    from app.translation_service import translate_complaint_to_english
+
     cat_by_id = {c.category_id: c for c in categories}
-    detected_language = normalize_language_label(language_hint, raw_text)
     masked_input = mask_pii(raw_text) if raw_text else ""
+    if masked_input:
+        tx = translate_complaint_to_english(masked_input, language_hint=language_hint)
+        detected_language = tx["original_language"]
+        canonical_input = tx["translated_text"] or masked_input
+    else:
+        tx = {
+            "original_text": "",
+            "original_language": normalize_language_label(language_hint, ""),
+            "translated_text": "",
+            "translation_status": "NOT_NEEDED",
+            "translation_provider": "none",
+        }
+        detected_language = tx["original_language"]
+        canonical_input = ""
 
     gemini_result, source_note = _try_gemini_intake(
-        masked_text=masked_input,
+        masked_text=canonical_input,
         language_label=detected_language,
         default_taluka=taluka_hint,
         categories=categories,
@@ -580,11 +606,21 @@ def run_intake_agent(
 
     if gemini_result is not None:
         transcript = mask_pii(str(gemini_result.get("transcript") or masked_input))
+        if audio_bytes and transcript:
+            tx = translate_complaint_to_english(transcript, language_hint=language_hint)
+            detected_language = tx["original_language"]
+            canonical_input = tx["translated_text"] or transcript
+        elif not canonical_input:
+            canonical_input = transcript
         cid = str(gemini_result.get("category_id") or "")
         if cid not in cat_by_id:
-            cid, fallback_conf, _ = _classify_offline(transcript or masked_input, categories, None)
+            cid, fallback_conf, _ = _classify_offline(canonical_input or transcript, categories, None)
             confidence = fallback_conf
         else:
+            if cid == "C028":
+                off_cid, off_conf, _ = _classify_offline(canonical_input or transcript, categories, None)
+                if off_cid != "C028" and off_conf >= 0.55:
+                    cid = off_cid
             try:
                 confidence = max(0.0, min(1.0, float(gemini_result.get("confidence", 0.85))))
             except (TypeError, ValueError):
@@ -597,8 +633,8 @@ def run_intake_agent(
         secondary = gemini_result.get("secondary_category_id")
         if secondary not in cat_by_id:
             secondary = None
-        summary = mask_pii(str(gemini_result.get("ai_summary") or _truncate_word_boundary(transcript or masked_input)))
-        english_summary = mask_pii(str(gemini_result.get("english_summary") or summary))
+        summary = mask_pii(str(gemini_result.get("ai_summary") or _truncate_word_boundary(canonical_input or transcript)))
+        english_summary = mask_pii(str(gemini_result.get("english_summary") or canonical_input or summary))
         missing = gemini_result.get("missing_details")
         if not isinstance(missing, list):
             missing = []
@@ -606,14 +642,19 @@ def run_intake_agent(
         if locality == "Unspecified" and not any("local" in m.lower() or "ward" in m.lower() for m in missing):
             missing.append("Please share the specific ward or locality name.")
         return {
-            "masked_text": transcript or masked_input,
-            "transcript": transcript or masked_input,
+            "masked_text": canonical_input or masked_input or transcript,
+            "original_complaint_text": masked_input or transcript,
+            "original_language": detected_language,
+            "translated_complaint_text": tx["translated_text"] or None,
+            "translation_status": tx["translation_status"],
+            "translation_provider": tx["translation_provider"],
+            "transcript": masked_input or transcript,
             "transcription_source": source_note if audio_bytes else "text",
             "category_id": category.category_id,
             "secondary_category_id": secondary,
             "taluka": taluka,
             "locality": locality,
-            "urgency": str(gemini_result.get("urgency") or _estimate_urgency(transcript, category)).title(),
+            "urgency": str(gemini_result.get("urgency") or _estimate_urgency(canonical_input or transcript, category)).title(),
             "affected_population": str(gemini_result.get("affected_population") or "Neighborhood"),
             "confidence": round(confidence, 2),
             "ai_summary": summary,
@@ -637,7 +678,9 @@ def run_intake_agent(
         )
         if whisper_text:
             masked_input = mask_pii(whisper_text)
-            detected_language = normalize_language_label(language_hint, whisper_text)
+            tx = translate_complaint_to_english(masked_input, language_hint=language_hint)
+            detected_language = tx["original_language"]
+            canonical_input = tx["translated_text"] or masked_input
             transcription_source = groq_note
             logger.info("Audio transcribed via Groq Whisper fallback (%s).", groq_note)
         else:
@@ -671,18 +714,31 @@ def run_intake_agent(
     # Strip injected directive clauses before topic scoring so adversarial keywords don't hijack routing
     from app.security_guard import strip_adversarial_clauses
 
-    topic_text = strip_adversarial_clauses(masked_input)
-    taluka = _detect_taluka(topic_text or masked_input, taluka_hint)
+    topic_text = strip_adversarial_clauses(canonical_input or masked_input)
+    taluka = _detect_taluka(topic_text or canonical_input or masked_input, taluka_hint)
     locality, loc_span = extract_locality_with_span(
-        raw_text=topic_text or masked_input,
-        txt_lower=(topic_text or masked_input).lower(),
+        raw_text=topic_text or canonical_input or masked_input,
+        txt_lower=(topic_text or canonical_input or masked_input).lower(),
         detected_taluka=taluka,
         known_localities=known_localities,
     )
-    cid, confidence, secondary = _classify_offline(topic_text or masked_input, categories, loc_span)
+    if locality == "Unspecified" and masked_input and canonical_input != masked_input:
+        orig_topic = strip_adversarial_clauses(masked_input)
+        locality, loc_span = extract_locality_with_span(
+            raw_text=orig_topic or masked_input,
+            txt_lower=(orig_topic or masked_input).lower(),
+            detected_taluka=taluka,
+            known_localities=known_localities,
+        )
+    cid, confidence, secondary = _classify_offline(topic_text or canonical_input or masked_input, categories, loc_span)
+    if cid == "C028" and masked_input and canonical_input != masked_input:
+        orig_topic = strip_adversarial_clauses(masked_input)
+        cid_orig, conf_orig, sec_orig = _classify_offline(orig_topic or masked_input, categories, loc_span)
+        if cid_orig != "C028":
+            cid, confidence, secondary = cid_orig, conf_orig, sec_orig
     category = cat_by_id.get(cid) or categories[0]
-    urgency = _estimate_urgency(topic_text or masked_input, category)
-    summary = _truncate_word_boundary(topic_text or masked_input, 160)
+    urgency = _estimate_urgency(topic_text or canonical_input or masked_input, category)
+    summary = _truncate_word_boundary(topic_text or canonical_input or masked_input, 160)
     missing: List[str] = []
     if locality == "Unspecified":
         missing.append("Please specify the ward or locality name so the field team can locate the issue.")
@@ -691,7 +747,12 @@ def run_intake_agent(
 
     return _scrub(
         {
-            "masked_text": masked_input,
+            "masked_text": canonical_input or masked_input,
+            "original_complaint_text": masked_input,
+            "original_language": detected_language,
+            "translated_complaint_text": tx["translated_text"] or None,
+            "translation_status": tx["translation_status"],
+            "translation_provider": tx["translation_provider"],
             "transcript": masked_input,
             "transcription_source": transcription_source,
             "category_id": category.category_id,
