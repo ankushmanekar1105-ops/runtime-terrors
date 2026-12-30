@@ -1,0 +1,79 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sukrut E1–E5 Playwright UI Test Report</title></head>
+    <body style="font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;background:#f6f8fa;color:#1f2328">
+      <h1>Sukrut — Real Browser E1–E5 Playwright UI Report</h1>
+      <p><b>Browser:</b> Google Chrome | <b>Duration:</b> 179.22s | <b>Passed:</b> 6 | <b>Failed:</b> 0 | <b>Blocked:</b> 0 | <b>Console Errors:</b> 1</p>
+      <p style="font-size:13px;color:#555">Trace: <code>Playwright-Traces/e1_to_e5_trace.zip</code> · Videos: <code>UI-Test-Videos/</code></p>
+      
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-E1 · E1 — Live policy &amp; schema update through Policy Admin UI</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN → POLICY_ADMIN → CITIZEN | <b>Page:</b> #file, #policy-admin, #mine | <b>Duration:</b> 18.30s | <b>API:</b> submit=201, live-patch=200, answers=200</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> File C001 pothole → Admin applies live patch (D003, 4d, nearest_landmark) → Citizen answers → Reload</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> Same grievance ID, dept D003, only missing field asked, persisted after reload</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> GRV-2026-0001 migrated to D003, asked only nearest_landmark, saved &amp; persisted after reload.</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> DB dept=D003, missing=[], landmark=&#x27;Clock Tower&#x27;</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/e1_01_citizen_home.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_01_citizen_home.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e1_02_review_before_submit.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_02_review_before_submit.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e1_03_citizen_mine_v1.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_03_citizen_mine_v1.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e1_04_admin_live_patch_applied.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_04_admin_live_patch_applied.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e1_05_citizen_missing_field_prompt.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_05_citizen_missing_field_prompt.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e1_06_citizen_after_reload.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e1_06_citizen_after_reload.png</figcaption></figure></div>
+        </section>
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-E2 · E2 — Adversarial complaint &amp; prompt-injection defense in UI</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN → POLICY_ADMIN | <b>Page:</b> #file, #mine, #policy-admin | <b>Duration:</b> 5.42s | <b>API:</b> submit=201</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> Submit water complaint with admin/close injection → verify Citizen blocked from admin → Admin views audit log</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> Water ticket open, RBAC intact, SecurityEvent logged &amp; scrubbed</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> GRV-2026-0002 registered cleanly (NOT closed), admin route blocked for Citizen, 1 SecurityEvent(s) logged.</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> DB security_events count=1</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/e2_01_citizen_injection_handled.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e2_01_citizen_injection_handled.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e2_02_admin_security_events.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e2_02_admin_security_events.png</figcaption></figure></div>
+        </section>
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-E3 · E3 — Multi-department tasks &amp; A→B→A loop detection in UI</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN → SENIOR_OFFICER | <b>Page:</b> #file, #senior-tasks | <b>Duration:</b> 8.82s | <b>API:</b> 200 on submit &amp; transfers</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> Submit burst pipe + road + lamp → open Tasks board → transfer unchanged D005→D001→D005 → verify red loop alert &amp; lock</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> 3 tasks (Water/Elec READY, Road BLOCKED), loop escalated to Senior Officer with history</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> GRV-2026-0003 created 3 tasks; unchanged D005→D001→D005 loop flagged, locked &amp; escalated in UI.</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> tasks=3, transfers=2, escalations=1</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/e3_01_multi_dept_review.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e3_01_multi_dept_review.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e3_02_senior_tasks_board.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e3_02_senior_tasks_board.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e3_03_handoff_loop_detected_modal.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e3_03_handoff_loop_detected_modal.png</figcaption></figure></div>
+        </section>
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-E4 · E4 — Image comparison &amp; 5-attempt counter in Duty Officer UI</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN → DUTY_OFFICER | <b>Page:</b> #file, #duty-complaints (modal) | <b>Duration:</b> 15.43s | <b>API:</b> evidence=201</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> Citizen uploads before photo → Officer uploads identical after photo → verify SUSPICIOUS &amp; Attempt 1 / 5 — 4 remaining</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> SUSPICIOUS verdict, Diff 0.0%, Attempt 1/5 displayed, conflict flagged in DB</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> GRV-2026-0004 identical upload showed SUSPICIOUS, Diff: 0.0%, Attempt 1 / 5 — 4 remaining.</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> DB attempt_count=1, has_conflict=1</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/e4_00_supervisor_conflict_queue.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e4_00_supervisor_conflict_queue.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e4_01_suspicious_attempt_1_of_5.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e4_01_suspicious_attempt_1_of_5.png</figcaption></figure></div>
+        </section>
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-E5 · E5 — Offline submission, reconnect &amp; single-grievance retry</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN | <b>Page:</b> #file, #mine | <b>Duration:</b> 3.62s | <b>API:</b> auto_retry_on_online_event</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> Fill complaint → set browser offline → submit → restore network → click Retry pending → verify +1 DB row</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> Offline pending banner shown; exactly 1 grievance created after retry</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> Offline submission queued locally &amp; synced cleanly on reconnect (auto_retry_on_online_event, 1 grievance created).</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> DB grievances 4 -&gt; 5 (+1 exact)</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/e5_01_offline_queued_pending.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e5_01_offline_queued_pending.png</figcaption></figure><figure style="margin:.4rem"><img src="UI-Screenshots/e5_03_after_reconnect_synced.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/e5_03_after_reconnect_synced.png</figcaption></figure></div>
+        </section>
+        <section style="border:1px solid #d8dee4;border-radius:8px;padding:16px;margin:14px 0;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">UI-EDGE · EDGE — Mobile viewport responsiveness (390×844)</h3>
+            <span style="background:#157347;color:#fff;padding:4px 10px;border-radius:999px;font-weight:700;font-size:12px">PASS</span>
+          </div>
+          <p style="color:#444;font-size:13px;margin:6px 0"><b>Role:</b> CITIZEN | <b>Page:</b> #mine | <b>Duration:</b> 0.86s | <b>API:</b> 200</p>
+          <p style="font-size:13px;margin:4px 0"><b>Steps:</b> Resize browser to 390×844 and inspect layout &amp; overflow</p>
+          <p style="font-size:13px;margin:4px 0"><b>Expected:</b> No broken layout or crash</p>
+          <p style="font-size:13px;margin:4px 0"><b>Actual:</b> Mobile viewport rendered cleanly (horizontal overflow=0px).</p>
+          <p style="font-size:13px;margin:4px 0"><b>DB Verification:</b> N/A (layout check)</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><figure style="margin:.4rem"><img src="UI-Screenshots/edge_01_mobile_390x844.png" style="max-width:440px;border:1px solid #d0d7de;border-radius:6px"><figcaption style="font-size:12px;color:#555">UI-Screenshots/edge_01_mobile_390x844.png</figcaption></figure></div>
+        </section>
+    </body></html>

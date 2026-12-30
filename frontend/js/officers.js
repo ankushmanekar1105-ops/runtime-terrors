@@ -38,7 +38,7 @@
     const dept = u?.department_id ? getDepartmentPostLabel(u.department_id) : "All departments";
     const tal = u?.taluka || dist;
     if (r === "SENIOR_OFFICER") return `District-wide (${dist}) · All departments & talukas`;
-    if (r === "SUPERVISOR") return `${dept} · ${tal} taluka (${dist} district)`;
+    if (r === "SUPERVISOR") return `Global Supervisor (${dist}) · All departments & talukas`;
     return `${dept} · ${tal} taluka (${dist} district)`;
   }
 
@@ -369,12 +369,12 @@
   function renderStaffInviteManager(targetRole) {
     const u = session.user || {};
     const isSupervisorTarget = targetRole === "SUPERVISOR";
-    const targetLabel = isSupervisorTarget ? "Supervisor" : "Duty Officer";
-    const targetLabelPlural = isSupervisorTarget ? "Supervisors" : "Duty Officers";
+    const targetLabel = isSupervisorTarget ? "Global Supervisor" : "Duty Officer";
+    const targetLabelPlural = isSupervisorTarget ? "Global Supervisor" : "Duty Officers";
     const dist = u.district || "Nanded";
-    const lockedDept = isSupervisorTarget ? "" : (u.department_id || "");
-    const lockedTaluka = isSupervisorTarget ? "" : (u.taluka || "");
-    const scopeWarning = !isSupervisorTarget && (!lockedDept || !lockedTaluka);
+    const lockedDept = "";
+    const lockedTaluka = "";
+    const scopeWarning = false;
     const inviterEmail = u.identifier || "";
 
     const savedOriginKey = "sukrut_invite_frontend_origin";
@@ -486,16 +486,13 @@
             </div>
             <div class="row">
               ${isSupervisorTarget
-                ? `<label>Assigned department<select name="department_id" required>${deptOptionsNoAll("")}</select></label>
-                   <label>Assigned taluka<select name="taluka" required>${talukaOptions("Nanded")}</select></label>`
-                : `<label>Assigned department (locked to your scope)
-                     <input value="${esc(lockedDept ? getDepartmentPostLabel(lockedDept) : "Not assigned")}" readonly>
-                     <input type="hidden" name="department_id" value="${esc(lockedDept)}">
-                   </label>
-                   <label>Assigned taluka (locked to your scope)
-                     <input value="${esc(lockedTaluka || "Not assigned")}" readonly>
-                     <input type="hidden" name="taluka" value="${esc(lockedTaluka)}">
-                   </label>`}
+                ? `<div class="conn-banner ok" style="width:100%;margin:.25rem 0">
+                     <strong>Global Supervisor Role (All Departments)</strong> — Department is <b>not required</b> and is cleared automatically. Only <b>one active Global Supervisor</b> is allowed across the portal.
+                     <input type="hidden" name="department_id" value="">
+                     <input type="hidden" name="taluka" value="${esc(dist)}">
+                   </div>`
+                : `<label>Assigned department (required)<select name="department_id" required>${deptOptionsNoAll("")}</select></label>
+                   <label>Assigned taluka<select name="taluka" required>${talukaOptions("Nanded")}</select></label>`}
             </div>
             <div class="row">
               <label>${isSupervisorTarget ? "Office / Wing" : "Assigned Ward / Beat"}<input name="office_beat" placeholder="e.g. ${isSupervisorTarget ? "Collectorate Annex, Room 204" : "Ward 4 & Bus Stand Zone"}"></label>
@@ -723,8 +720,8 @@
       const payload = {
         contact: String(data.contact || "").trim().toLowerCase(),
         district: dist,
-        department_id: String(data.department_id || "").trim(),
-        taluka: String(data.taluka || "").trim(),
+        department_id: isSupervisorTarget ? null : (String(data.department_id || "").trim() || null),
+        taluka: isSupervisorTarget ? dist : (String(data.taluka || "").trim() || dist),
         frontend_origin: shareOrigin
       };
       const res = await api.inviteStaff(payload, currentIdem);
@@ -755,12 +752,8 @@
       showShareCard(res, record);
 
       $("#staffInviteForm").reset();
-      if (!isSupervisorTarget) {
-        $("#staffInviteForm").querySelector("[name=department_id]").value = lockedDept;
-        $("#staffInviteForm").querySelector("[name=taluka]").value = lockedTaluka;
-      }
       $("#staffInviteForm").querySelector("[name=district]").value = dist;
-      $("#staffInviteForm").querySelector("[name=designation]").value = isSupervisorTarget ? "Department Supervisor" : "Field Duty Officer";
+      $("#staffInviteForm").querySelector("[name=designation]").value = isSupervisorTarget ? "Global Supervisor" : "Field Duty Officer";
       currentIdem = makeUuidV4();
       syncIdem();
       drawInvites();
@@ -953,6 +946,27 @@
   };
 
   function renderSupervisorConflictQueue(container, { title, subtitle }) {
+    const TABS = [
+      { key: "pending", label: "Pending Manual Assignment" },
+      { key: "unclassified", label: "Unclassified" },
+      { key: "conflicts", label: "Department Conflicts" },
+      { key: "incorrect", label: "Incorrect Assignments" },
+      { key: "loops", label: "Hand-off Loop Alerts" },
+      { key: "no_officer", label: "No Available Officer" },
+      { key: "escalated", label: "Escalated Complaints" },
+      { key: "all", label: "All Complaints" },
+      { key: "workload", label: "Department Workload" },
+      { key: "history", label: "Assignment History" }
+    ];
+    let activeTab = "pending";
+    let page = 0;
+    const PAGE_SIZE = 15;
+    let departments = [];
+    let allOfficers = [];
+    let overview = { counts: {}, department_workload: [] };
+    let tickets = [];
+    let totalMatching = 0;
+
     container.innerHTML = `
       <div class="row" style="justify-content:space-between;align-items:end;margin-bottom:.75rem">
         <div>
@@ -962,77 +976,184 @@
         <button type="button" class="ghost" id="supRefreshQueue" style="min-height:38px;padding:.35rem .9rem">Refresh</button>
       </div>
       <div id="sup-q-kpi"></div>
-      <section class="panel" style="margin:1rem 0">
+      <div id="sup-tabs" class="row" style="gap:.4rem;margin:1rem 0;flex-wrap:wrap"></div>
+      <section class="panel" id="sup-filter-bar" style="margin:0 0 1rem">
         <div class="row">
-          <label>Search<input id="supSearch" type="search" placeholder="ID, summary, conflict reason or locality"></label>
-          <label>Assignment<select id="supAssignFilter">
-            <option value="">All conflicted / escalated</option>
-            <option value="unassigned">Awaiting Duty Officer assignment</option>
-            <option value="assigned">Already assigned to Duty Officer</option>
-          </select></label>
+          <label style="flex:2;min-width:200px">Search<input id="supSearch" type="search" placeholder="ID, title, description, location or reason"></label>
+          <label>Department<select id="supDeptFilter"><option value="">All departments</option></select></label>
+          <label>Priority<select id="supPriFilter"><option value="">All</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="MEDIUM">Medium</option><option value="LOW">Low</option></select></label>
+          <label>Status<select id="supStatusFilter"><option value="">All</option><option value="OPEN">Open</option><option value="IN_PROGRESS">In Progress</option><option value="HUMAN_REVIEW">Human Review</option><option value="RESOLVED">Resolved</option><option value="CLOSED">Closed</option></select></label>
         </div>
-        <span class="muted" id="supMatchCount" style="font-size:.86rem"></span>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-top:.35rem">
+          <span class="muted" id="supMatchCount" style="font-size:.86rem"></span>
+          <div class="row" style="gap:.4rem">
+            <button type="button" class="ghost off-sm-btn" id="supPrevPage">← Prev</button>
+            <span class="muted" id="supPageInfo" style="font-size:.84rem"></span>
+            <button type="button" class="ghost off-sm-btn" id="supNextPage">Next →</button>
+          </div>
+        </div>
       </section>
       <div id="sup-q-list"></div>`;
 
     const listBox = $("#sup-q-list", container);
     const kpiBox = $("#sup-q-kpi", container);
+    const tabsBox = $("#sup-tabs", container);
+    const filterBar = $("#sup-filter-bar", container);
     const matchCount = $("#supMatchCount", container);
-    let tickets = [];
-    let dutyOfficers = [];
+    const pageInfo = $("#supPageInfo", container);
 
-    const drawCards = () => {
-      const q = ($("#supSearch", container)?.value || "").trim().toLowerCase();
-      const af = $("#supAssignFilter", container)?.value || "";
-      const filtered = tickets.filter(t => {
-        if (af === "unassigned" && t.assigned_role === "DUTY_OFFICER" && t.assigned_to_user_id) return false;
-        if (af === "assigned" && !(t.assigned_role === "DUTY_OFFICER" && t.assigned_to_user_id)) return false;
-        if (!q) return true;
-        return `${t.grievance_id} ${t.summary} ${t.conflict_reason || ""} ${t.locality || ""} ${t.assigned_officer || ""}`.toLowerCase().includes(q);
+    const drawTabs = () => {
+      const c = overview.counts || {};
+      tabsBox.innerHTML = TABS.map(tb => {
+        const cnt = c[tb.key];
+        const isAct = tb.key === activeTab;
+        return `<button type="button" class="${isAct ? "" : "ghost"} off-sm-btn" data-sup-tab="${esc(tb.key)}">${esc(tb.label)}${cnt !== undefined ? ` (${cnt})` : ""}</button>`;
+      }).join("");
+      tabsBox.querySelectorAll("[data-sup-tab]").forEach(btn => {
+        btn.onclick = () => {
+          activeTab = btn.dataset.supTab;
+          page = 0;
+          drawTabs();
+          loadActiveTab();
+        };
       });
-      if (matchCount) matchCount.textContent = `Showing ${filtered.length} of ${tickets.length} conflicted/escalated complaint(s) in your department`;
-      if (!filtered.length) {
-        listBox.innerHTML = `<p class="panel">No conflicted complaints need supervisor action right now. Clean complaints are auto-assigned directly to Duty Officers.</p>`;
+    };
+
+    const populateDeptFilter = () => {
+      const sel = $("#supDeptFilter", container);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML = `<option value="">All departments</option>` + departments.map(d =>
+        `<option value="${esc(d.department_id)}" ${d.department_id === prev ? "selected" : ""}>${esc(d.department_id)} — ${esc(d.department_name)}${d.is_active ? "" : " (INACTIVE)"}</option>`
+      ).join("");
+    };
+
+    const buildOfficerOptions = (deptId, blockedIds, selectedUid) => {
+      const dUp = String(deptId || "").trim().toUpperCase();
+      const aliasMap = { D001: ["D001", "D021"], D021: ["D001", "D021"], D002: ["D002", "D022"], D022: ["D002", "D022"], D003: ["D003", "D023"], D023: ["D003", "D023"], D004: ["D004", "D026"], D026: ["D004", "D026"] };
+      const allowed = aliasMap[dUp] || [dUp];
+      const matching = allOfficers.filter(o => allowed.includes(String(o.department_id || "").toUpperCase()));
+      if (!matching.length) return `<option value="">No eligible Duty Officers in ${esc(dUp || "dept")}</option>`;
+      return `<option value="">Select Duty Officer…</option>` + matching.map(o => {
+        const isBlocked = blockedIds.includes(Number(o.user_id));
+        const selAttr = (!isBlocked && Number(o.user_id) === Number(selectedUid)) ? "selected" : "";
+        return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.active_ticket_count)} active · ${o.is_available ? "Available" : "Unavailable"})${isBlocked ? " — Blocked (max E4 attempts)" : ""}</option>`;
+      }).join("");
+    };
+
+    const renderWorkload = () => {
+      filterBar.hidden = true;
+      const wl = overview.department_workload || [];
+      if (!wl.length) {
+        listBox.innerHTML = `<p class="panel">No department workload data available.</p>`;
         return;
       }
-      listBox.innerHTML = `<div class="hs-cards">${filtered.map(t => {
+      listBox.innerHTML = `<section class="panel"><h2 style="margin-top:0">Department Workload &amp; Officer Availability</h2>
+        <div class="pa-table-wrap"><table class="pa-table">
+          <thead><tr><th>Department</th><th>Status</th><th>Active Officers</th><th>Total</th><th>Open</th><th>Pending Manual</th><th>Overdue</th></tr></thead>
+          <tbody>${wl.map(d => `<tr>
+            <td><b>${esc(d.department_id)}</b> — ${esc(d.department_name)}</td>
+            <td><span class="pa-chip ${d.is_active ? "pa-chip-add" : "pa-chip-rem"}">${d.is_active ? "ACTIVE" : "INACTIVE"}</span></td>
+            <td class="pa-num ${d.active_officers === 0 ? "CRITICAL" : ""}">${esc(d.active_officers)}</td>
+            <td class="pa-num">${esc(d.total)}</td>
+            <td class="pa-num">${esc(d.open)}</td>
+            <td class="pa-num ${d.pending_assignment ? "MEDIUM" : ""}">${esc(d.pending_assignment)}</td>
+            <td class="pa-num ${d.overdue ? "CRITICAL" : ""}">${esc(d.overdue)}</td>
+          </tr>`).join("")}</tbody>
+        </table></div></section>`;
+    };
+
+    const renderHistory = async () => {
+      filterBar.hidden = true;
+      await load(listBox, async () => {
+        const res = await api.supervisorHistory("limit=100");
+        const items = res.items || [];
+        if (!items.length) {
+          listBox.innerHTML = `<p class="panel">No assignment history recorded yet.</p>`;
+          return;
+        }
+        listBox.innerHTML = `<section class="panel"><h2 style="margin-top:0">Global Assignment History (${esc(res.total)})</h2>
+          <div class="pa-table-wrap"><table class="pa-table">
+            <thead><tr><th>When</th><th>Complaint</th><th>Event</th><th>From → To</th><th>Actor</th><th>AI Suggestion</th><th>Reason</th></tr></thead>
+            <tbody>${items.map(h => `<tr>
+              <td class="pa-num" style="white-space:nowrap">${esc(date(h.created_at))}</td>
+              <td><code>${esc(h.grievance_id)}</code></td>
+              <td><span class="pa-chip">${esc(h.event_type)}</span></td>
+              <td>${esc(h.from_label || h.from_department_id || "—")} <span class="pa-arrow">→</span> <b>${esc(h.to_label || h.to_department_id || "—")}</b></td>
+              <td>${esc(h.actor_label || h.actor_role || "SYSTEM")}</td>
+              <td>${esc(h.ai_suggested_department_id || "—")}${h.ai_confidence !== null && h.ai_confidence !== undefined ? ` (${Math.round(Number(h.ai_confidence) * 100)}%)` : ""}</td>
+              <td style="max-width:260px;font-size:.82rem">${esc(h.reason || "")}</td>
+            </tr>`).join("")}</tbody>
+          </table></div></section>`;
+      });
+    };
+
+    const drawCards = () => {
+      filterBar.hidden = false;
+      const totalPages = Math.max(1, Math.ceil(totalMatching / PAGE_SIZE));
+      if (matchCount) matchCount.textContent = `Showing ${tickets.length} of ${totalMatching} complaint(s) in "${TABS.find(x => x.key === activeTab)?.label || activeTab}"`;
+      if (pageInfo) pageInfo.textContent = `Page ${page + 1} / ${totalPages}`;
+      $("#supPrevPage", container).disabled = page <= 0;
+      $("#supNextPage", container).disabled = (page + 1) >= totalPages;
+
+      if (!tickets.length) {
+        listBox.innerHTML = `<p class="panel">No complaints in this section right now.</p>`;
+        return;
+      }
+      listBox.innerHTML = `<div class="hs-cards">${tickets.map(t => {
         const blockedIds = Array.isArray(t.blocked_duty_officer_ids) ? t.blocked_duty_officer_ids.map(Number) : [];
         const hasMaxE4 = String(t.conflict_reason || "").includes("E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED");
-        const officerOpts = dutyOfficers.length
-          ? `<option value="">Select Duty Officer…</option>` + dutyOfficers.map(o => {
-              const isBlocked = blockedIds.includes(Number(o.user_id));
-              const selAttr = (!isBlocked && Number(o.user_id) === Number(t.assigned_to_user_id)) ? "selected" : "";
-              const labelTxt = `${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)${isBlocked ? " — Blocked (max E4 attempts)" : ""}`;
-              return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${labelTxt}</option>`;
-            }).join("")
-          : `<option value="">No active Duty Officers in department</option>`;
-        const assignedChip = t.assigned_role === "DUTY_OFFICER" && t.assigned_officer
+        const deptOpts = departments.map(d => {
+          const sel = (d.department_id === String(t.department_id || "").toUpperCase()) ? "selected" : "";
+          return `<option value="${esc(d.department_id)}" ${!d.is_active ? "disabled" : ""} ${sel}>${esc(d.department_id)} — ${esc(d.department_name)}${d.is_active ? ` (${d.active_duty_officers} officers)` : " (INACTIVE)"}</option>`;
+        }).join("");
+        const aiConfTxt = (t.ai_confidence !== null && t.ai_confidence !== undefined)
+          ? `${Math.round(Number(t.ai_confidence) * 100)}%`
+          : "N/A";
+        const remTxt = (t.remaining_hours !== null && t.remaining_hours !== undefined)
+          ? (t.remaining_hours < 0 ? `${Math.abs(t.remaining_hours)}h overdue` : `${t.remaining_hours}h left`)
+          : "—";
+        const assignedChip = t.assigned_role === "DUTY_OFFICER" && t.assigned_officer && !t.pending_assignment
           ? `<span class="pa-chip pa-chip-add">Assigned: ${esc(t.assigned_officer)}</span>`
-          : `<span class="pa-chip pa-chip-chg">Needs Assignment</span>`;
-        const maxE4Badge = hasMaxE4
-          ? `<span class="pa-chip pa-chip-rem" style="font-weight:700">E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED</span>`
+          : `<span class="pa-chip pa-chip-chg">Pending Manual Assignment</span>`;
+        const catChip = t.supervisor_queue_category
+          ? `<span class="pa-chip pa-chip-prot">${esc(t.supervisor_queue_category)}</span>`
           : "";
         return `<article class="panel" style="padding:1rem" data-sup-card="${esc(t.grievance_id)}">
           <div class="row" style="justify-content:space-between;align-items:baseline;gap:.5rem">
             <div>
-              <strong>${esc(t.grievance_id)}</strong> · <b>${esc(t.summary)}</b>
-              <div class="row" style="gap:.4rem;margin-top:.35rem">
+              <strong>${esc(t.grievance_id)}</strong> · <b>${esc(t.summary || "(No summary)")}</b>
+              <div class="row" style="gap:.35rem;margin-top:.3rem;flex-wrap:wrap">
                 <span class="tag ${esc(t.status)}">${label(t.status)}</span>
-                ${maxE4Badge}
-                <span class="pa-chip pa-chip-rem">${esc(t.conflict_reason || "Conflict review required")}</span>
+                <span class="pa-chip">${esc(label(t.priority))}</span>
+                ${catChip}
+                ${hasMaxE4 ? `<span class="pa-chip pa-chip-rem" style="font-weight:700">E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED</span>` : ""}
+                ${t.conflict_reason ? `<span class="pa-chip pa-chip-rem">${esc(t.conflict_reason)}</span>` : ""}
                 ${assignedChip}
               </div>
             </div>
-            <button type="button" class="ghost off-sm-btn" data-sup-detail="${esc(t.grievance_id)}">Open details</button>
+            <button type="button" class="ghost off-sm-btn" data-sup-detail="${esc(t.grievance_id)}">Open details &amp; history</button>
           </div>
-          <p class="muted" style="font-size:.86rem;margin:.45rem 0">
-            ${esc(t.department)} (${esc(t.department_id || "")}) · ${esc(t.taluka)} · <span class="${esc(t.priority)}">${label(t.priority)} priority</span> · Due ${esc(date(t.sla_deadline))}
+          <p style="margin:.45rem 0;font-size:.9rem">${esc(String(t.masked_text || "").slice(0, 220))}</p>
+          <p class="muted" style="font-size:.83rem;margin:.25rem 0">
+            <b>Location:</b> ${esc(t.locality || "Unspecified")}, ${esc(t.taluka)} ·
+            <b>Current Dept:</b> ${esc(t.department)} (${esc(t.department_id || "—")}) ·
+            <b>AI Suggested:</b> ${esc(t.ai_suggested_department || t.ai_suggested_department_id || "—")} (${esc(aiConfTxt)}) ·
+            <b>Evidence:</b> ${esc(t.evidence_count || 0)} ·
+            <b>Filed:</b> ${esc(date(t.created_at))} ·
+            <b>SLA Due:</b> ${esc(date(t.sla_deadline))} (<b>${esc(remTxt)}</b>)
           </p>
-          <div class="row" style="align-items:end;gap:.5rem;margin-top:.5rem">
-            <label style="flex:1;min-width:220px;margin:0">Assign to Duty Officer (${esc(t.department_id || "Department")})
-              <select data-sup-select="${esc(t.grievance_id)}" ${dutyOfficers.length ? "" : "disabled"}>${officerOpts}</select>
+          <div class="row" style="align-items:end;gap:.5rem;margin-top:.55rem;flex-wrap:wrap">
+            <label style="flex:1;min-width:190px;margin:0">Target Department
+              <select data-sup-dept="${esc(t.grievance_id)}">${deptOpts}</select>
             </label>
-            <button type="button" data-sup-assign="${esc(t.grievance_id)}" ${dutyOfficers.length ? "" : "disabled"}>Assign to Duty Officer</button>
+            <label style="flex:1;min-width:210px;margin:0">Duty Officer
+              <select data-sup-select="${esc(t.grievance_id)}">${buildOfficerOptions(t.department_id, blockedIds, t.assigned_to_user_id)}</select>
+            </label>
+            <label style="flex:1;min-width:180px;margin:0">Assignment Remarks
+              <input type="text" data-sup-note="${esc(t.grievance_id)}" placeholder="Reason / instructions">
+            </label>
+            <button type="button" data-sup-assign="${esc(t.grievance_id)}">${t.pending_assignment ? "Assign" : "Reassign"}</button>
           </div>
         </article>`;
       }).join("")}</div>`;
@@ -1040,61 +1161,113 @@
       listBox.querySelectorAll("[data-sup-detail]").forEach(btn => {
         btn.onclick = () => showDetail(tickets.find(x => x.grievance_id === btn.dataset.supDetail));
       });
+      listBox.querySelectorAll("[data-sup-dept]").forEach(deptSel => {
+        deptSel.onchange = () => {
+          const gid = deptSel.dataset.supDept;
+          const tk = tickets.find(x => x.grievance_id === gid);
+          const offSel = listBox.querySelector(`[data-sup-select="${gid}"]`);
+          const blockedIds = Array.isArray(tk?.blocked_duty_officer_ids) ? tk.blocked_duty_officer_ids.map(Number) : [];
+          if (offSel) offSel.innerHTML = buildOfficerOptions(deptSel.value, blockedIds, null);
+        };
+      });
       listBox.querySelectorAll("[data-sup-assign]").forEach(btn => {
         btn.onclick = () => busy(btn, async () => {
           const gid = btn.dataset.supAssign;
-          const sel = listBox.querySelector(`[data-sup-select="${gid}"]`);
-          const uid = Number(sel?.value || 0);
-          if (!uid) throw new Error("Please select a Duty Officer first.");
-          const res = await api.assignTicketToDutyOfficer(gid, uid);
-          toast(`Assigned ${gid} to ${res.assigned_officer}.`);
-          loadAll();
+          const tk = tickets.find(x => x.grievance_id === gid);
+          const deptVal = listBox.querySelector(`[data-sup-dept="${gid}"]`)?.value || "";
+          const uid = Number(listBox.querySelector(`[data-sup-select="${gid}"]`)?.value || 0);
+          const noteVal = listBox.querySelector(`[data-sup-note="${gid}"]`)?.value || "";
+          if (!deptVal) throw new Error("Please select a target department.");
+          if (!uid) throw new Error("Please select a Duty Officer.");
+          const res = await api.assignTicketToDutyOfficer(gid, uid, noteVal, deptVal, tk?.rev ?? null);
+          toast(`Assigned ${gid} to ${res.assigned_officer} (${res.department_id}).`);
+          await loadAll();
         });
       });
     };
 
-    const loadAll = () => load(listBox, async () => {
-      const [qRes, doRes] = await Promise.all([
-        api.queue(),
+    const loadActiveTab = async () => {
+      if (activeTab === "workload") { renderWorkload(); return; }
+      if (activeTab === "history") { await renderHistory(); return; }
+      const qs = new URLSearchParams({ queue: activeTab, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
+      const s = ($("#supSearch", container)?.value || "").trim();
+      const d = $("#supDeptFilter", container)?.value || "";
+      const p = $("#supPriFilter", container)?.value || "";
+      const st = $("#supStatusFilter", container)?.value || "";
+      if (s) qs.set("search", s);
+      if (d) qs.set("department_id", d);
+      if (p) qs.set("priority", p);
+      if (st) qs.set("status", st);
+      await load(listBox, async () => {
+        const qRes = await api.queue(qs.toString());
+        tickets = qRes.tickets || [];
+        totalMatching = qRes.total ?? tickets.length;
+        drawCards();
+      });
+    };
+
+    const loadAll = async () => {
+      const [ovRes, deptRes, doRes] = await Promise.all([
+        api.supervisorOverview().catch(() => ({ counts: {}, department_workload: [] })),
+        api.departments(true).catch(() => ({ departments: [] })),
         api.supervisorDutyOfficers().catch(() => ({ duty_officers: [] }))
       ]);
-      tickets = qRes.tickets || [];
-      dutyOfficers = doRes.duty_officers || [];
-      if (kpiBox.isConnected) kpiBox.innerHTML = renderKpiStrip(tickets);
-      drawCards();
-    });
+      overview = ovRes || { counts: {}, department_workload: [] };
+      departments = deptRes.departments || [];
+      allOfficers = doRes.duty_officers || [];
+      const c = overview.counts || {};
+      if (kpiBox.isConnected) {
+        kpiBox.innerHTML = `<div class="off-kpi-grid">
+          <div class="conn-stat"><b class="${c.pending ? "HIGH" : ""}">${esc(c.pending ?? 0)}</b><span>Pending Assignment</span></div>
+          <div class="conn-stat"><b class="${c.unclassified ? "MEDIUM" : ""}">${esc(c.unclassified ?? 0)}</b><span>Unclassified / Low AI</span></div>
+          <div class="conn-stat"><b class="${c.conflicts ? "MEDIUM" : ""}">${esc(c.conflicts ?? 0)}</b><span>Dept Conflicts</span></div>
+          <div class="conn-stat"><b class="${c.incorrect ? "HIGH" : ""}">${esc(c.incorrect ?? 0)}</b><span>Incorrect Assignments</span></div>
+          <div class="conn-stat"><b class="${c.loops ? "CRITICAL" : ""}">${esc(c.loops ?? 0)}</b><span>Hand-off Loops</span></div>
+          <div class="conn-stat"><b class="${c.no_officer ? "CRITICAL" : ""}">${esc(c.no_officer ?? 0)}</b><span>No Officer Available</span></div>
+          <div class="conn-stat"><b class="${c.escalated ? "HIGH" : ""}">${esc(c.escalated ?? 0)}</b><span>Escalated</span></div>
+          <div class="conn-stat"><b>${esc(c.all ?? 0)}</b><span>All Complaints</span></div>
+        </div>`;
+      }
+      populateDeptFilter();
+      drawTabs();
+      await loadActiveTab();
+    };
 
     $("#supRefreshQueue", container).onclick = loadAll;
-    $("#supSearch", container).addEventListener("input", drawCards);
-    $("#supAssignFilter", container).addEventListener("input", drawCards);
+    $("#supPrevPage", container).onclick = () => { if (page > 0) { page--; loadActiveTab(); } };
+    $("#supNextPage", container).onclick = () => { page++; loadActiveTab(); };
+    ["#supSearch", "#supDeptFilter", "#supPriFilter", "#supStatusFilter"].forEach(sel => {
+      const el = $(sel, container);
+      if (el) el.addEventListener("input", () => { page = 0; loadActiveTab(); });
+    });
     loadAll();
   }
 
-  /* 2) SUPERVISOR CONSOLE */
+  /* 2) GLOBAL SUPERVISOR CONSOLE */
   window.supervisorOverviewView = function supervisorOverviewView() {
     const u = session.user || {};
     app.innerHTML = `
       ${renderIdentityHero(
         u,
-        "Department conflict review queue, independent evidence review, escalations, and duty officer assignment. Clean complaints go directly to Duty Officers.",
+        "Global Supervisor command center across ALL departments — triage unclassified, conflicting, reassigned, escalated, and officer-unavailable complaints while confident cases route directly to Duty Officers.",
         `<a class="off-btn-link" href="#supervisor-officers">+ Invite Duty Officer</a>
-         <a class="off-btn-link off-btn-ghost" href="#supervisor-complaints">Conflict Queue</a>`
+         <a class="off-btn-link off-btn-ghost" href="#supervisor-complaints">Open Global Queue</a>`
       )}
       <div id="sup-esc-alert"></div>
       <div id="sup-kpi"></div>
       <div id="sup-ev-pending"></div>
       <div class="off-split" style="margin:1rem 0">
         <section class="panel">
-          <h2 style="font-size:1.15rem">Department Conflict Summary</h2>
+          <h2 style="font-size:1.15rem">All-Department Complaint Summary</h2>
           <div id="sup-chart"></div>
         </section>
-        <div id="sup-by-locality"></div>
+        <div id="sup-by-dept"></div>
       </div>
       <div id="sup-conn" class="panel" style="margin:1rem 0"></div>
       <section class="panel" style="margin:1rem 0">
         <div class="row" style="justify-content:space-between;align-items:baseline;margin-bottom:.4rem">
-          <h2 style="font-size:1.15rem;margin:0">Department Conflict Queue</h2>
-          <a href="#supervisor-complaints" class="muted" style="font-size:.88rem;font-weight:600">Assign officers →</a>
+          <h2 style="font-size:1.15rem;margin:0">Pending Manual Assignment &amp; Conflicts</h2>
+          <a href="#supervisor-complaints" class="muted" style="font-size:.88rem;font-weight:600">Open full queue →</a>
         </div>
         <div id="sup-urgent"></div>
       </section>`;
@@ -1104,18 +1277,24 @@
     if (window.renderPendingEvidenceBanner) window.renderPendingEvidenceBanner($("#sup-ev-pending"));
 
     load($("#sup-urgent"), async () => {
-      const tickets = (await api.queue()).tickets || [];
+      const [ticketsRes, ovRes] = await Promise.all([api.queue("queue=pending"), api.supervisorOverview().catch(() => ({ department_workload: [] }))]);
+      const tickets = ticketsRes.tickets || [];
       $("#sup-kpi").innerHTML = renderKpiStrip(tickets);
       $("#sup-chart").innerHTML = donut(tickets);
-      $("#sup-by-locality").innerHTML = renderBreakdownTable("Conflicts by Locality / Ward", tickets, t => t.locality || "Unspecified", "No conflicted complaints in your department right now.");
-      drawList($("#sup-urgent"), tickets.slice(0, 8), "No conflicted complaints in your department right now. Clean tickets route straight to Duty Officers.");
+      const wl = ovRes.department_workload || [];
+      $("#sup-by-dept").innerHTML = wl.length
+        ? `<section class="panel"><h2 style="font-size:1.15rem;margin-bottom:.4rem">Department Workload</h2>
+            <div class="pa-table-wrap"><table class="pa-table"><thead><tr><th>Department</th><th>Open</th><th>Pending</th><th>Officers</th></tr></thead>
+            <tbody>${wl.slice(0, 12).map(d => `<tr><td><b>${esc(d.department_id)}</b> — ${esc(d.department_name)}</td><td class="pa-num">${esc(d.open)}</td><td class="pa-num ${d.pending_assignment ? "HIGH" : ""}">${esc(d.pending_assignment)}</td><td class="pa-num">${esc(d.active_officers)}</td></tr>`).join("")}</tbody></table></div></section>`
+        : `<section class="panel"><p class="pa-empty">No departments loaded.</p></section>`;
+      drawList($("#sup-urgent"), tickets.slice(0, 8), "No pending complaints need manual assignment right now. Clean complaints route straight to Duty Officers.");
     });
   };
 
   window.supervisorComplaintsView = function supervisorComplaintsView() {
     renderSupervisorConflictQueue(app, {
-      title: "Department Conflict Queue",
-      subtitle: "Only conflicted, escalated, human-review, or unassigned complaints in your department appear here. Assign each case to a Duty Officer in your department."
+      title: "Global Supervisor Dashboard",
+      subtitle: "Cross-department queue covering pending manual assignment, unclassified complaints, department conflicts, incorrect assignments, hand-off loops, no-officer cases, workload, and assignment history."
     });
   };
 
@@ -1232,12 +1411,12 @@
         "Deactivate Supervisor or Duty Officer accounts with ticket reassignment"
       ],
       SUPERVISOR: [
-        "View and manage complaints within assigned department and taluka",
-        "Perform independent human review of Duty Officer field verification photos",
-        "Monitor silent citizens, run reminder sweeps, and escalate stuck cases",
-        "Manage cross-department task dependencies and hand-off escalations",
-        "Invite, resend, or revoke Duty Officer accounts strictly within own department & taluka",
-        "Deactivate Duty Officer accounts with ticket reassignment"
+        "Global access across ALL departments (no department restriction; only 1 active allowed)",
+        "Triage unclassified, low-confidence, AI-failed, invalid/inactive-dept, and no-officer complaints",
+        "Assign or reassign complaints to ANY valid active department's Duty Officer",
+        "Review incorrect-assignment reports, conflicts, E4 escalations, and hand-off loop alerts",
+        "View department workload, officer availability, and complete assignment history",
+        "Invite Duty Officers for any department (without bypassing Senior Officer loop escalation)"
       ],
       DUTY_OFFICER: [
         "View and update complaints within assigned department and taluka",

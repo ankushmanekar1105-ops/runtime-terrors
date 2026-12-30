@@ -49,6 +49,7 @@ MAX_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MB per image
 ALLOWED_FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png"), "WEBP": (".webp", "image/webp")}
 MIN_IMAGE_DIM = 240
 BLUR_WARN_THRESHOLD = 18.0
+DARK_BRIGHTNESS_THRESHOLD = 28.0
 PHASH_DUPLICATE_MAX_DIST = 4
 DHASH_DUPLICATE_MAX_DIST = 4
 CROSS_TICKET_PHASH_MAX_DIST = 6
@@ -58,6 +59,7 @@ GPS_PAIR_MISMATCH_KM = 5.0
 GPS_TALUKA_MISMATCH_KM = 45.0
 TIME_SLACK_MINUTES = 15
 MIN_VISUAL_CHANGE_MAE = 0.008
+MIN_STRUCTURAL_NMAE_DUP = 0.070
 NEAR_IDENTICAL_CORR_THRESHOLD = 0.995
 UNRELATED_SCENE_MAE = 0.25
 UNRELATED_SCENE_CORR = 0.15
@@ -216,15 +218,18 @@ def compute_perceptual_hashes(data: bytes) -> Dict[str, Any]:
         img = raw_img.convert("RGB")
         full_phash, full_dhash = _hash_pil_image(img)
         _, mirrored_dhash = _hash_pil_image(ImageOps.mirror(img))
+        rotated_dhashes = [_hash_pil_image(img.rotate(deg, expand=True))[1] for deg in (90, 180, 270)]
         w, h = img.size
 
-        # 5 deterministic regions (center 60% + 4 overlapping quadrants) to detect cropped copies
+        # 7 deterministic regions (3 centered zooms + 4 overlapping quadrants) to detect cropped copies
         crop_boxes = [
-            (int(w * 0.2), int(h * 0.2), int(w * 0.8), int(h * 0.8)),  # center
-            (0, 0, int(w * 0.65), int(h * 0.65)),                      # top-left
-            (int(w * 0.35), 0, w, int(h * 0.65)),                      # top-right
-            (0, int(h * 0.35), int(w * 0.65), h),                      # bottom-left
-            (int(w * 0.35), int(h * 0.35), w, h),                      # bottom-right
+            (int(w * 0.2), int(h * 0.2), int(w * 0.8), int(h * 0.8)),     # center 60%
+            (int(w * 0.17), int(h * 0.17), int(w * 0.83), int(h * 0.83)), # center 66%
+            (int(w * 0.125), int(h * 0.125), int(w * 0.875), int(h * 0.875)), # center 75%
+            (0, 0, int(w * 0.65), int(h * 0.65)),                         # top-left
+            (int(w * 0.35), 0, w, int(h * 0.65)),                         # top-right
+            (0, int(h * 0.35), int(w * 0.65), h),                         # bottom-left
+            (int(w * 0.35), int(h * 0.35), w, h),                         # bottom-right
         ]
         crop_hashes: List[str] = []
         for box in crop_boxes:
@@ -234,14 +239,29 @@ def compute_perceptual_hashes(data: bytes) -> Dict[str, Any]:
 
         # Estimate sharpness (blur score) via Laplacian-like finite differences on grayscale
         blur_score = compute_blur_score(img)
+        brightness_score = compute_brightness_score(img)
 
     return {
         "phash": full_phash,
         "dhash": full_dhash,
         "mirrored_dhash": mirrored_dhash,
+        "rotated_dhashes": rotated_dhashes,
         "crop_hashes": crop_hashes,
         "blur_score": blur_score,
+        "brightness_score": brightness_score,
     }
+
+
+def compute_brightness_score(pil_img) -> float:
+    """Mean grayscale brightness on 0..255 scale (< DARK_BRIGHTNESS_THRESHOLD = very dark)."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        gray = np.asarray(pil_img.convert("L").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32)
+        return round(float(np.mean(gray)), 2)
+    except Exception:
+        return 128.0
 
 
 def compute_blur_score(pil_img) -> float:
@@ -280,7 +300,7 @@ def compute_visual_difference(before_bytes: Optional[bytes], after_bytes: Option
       - `structural_corr` in [-1.0, 1.0]: ~1.0 = same scene geometry, ~0.0 = unrelated scene.
     """
     if not before_bytes or not after_bytes:
-        return {"difference_score": None, "structural_corr": None}
+        return {"difference_score": None, "structural_corr": None, "structural_nmae": None}
     try:
         import numpy as np
         from PIL import Image
@@ -289,20 +309,26 @@ def compute_visual_difference(before_bytes: Optional[bytes], after_bytes: Option
             b_arr = np.asarray(b_img.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
             a_arr = np.asarray(a_img.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
         mae = float(np.mean(np.abs(b_arr - a_arr)))
-        gb = b_arr.mean(axis=2).ravel()
-        ga = a_arr.mean(axis=2).ravel()
-        if float(np.std(gb)) > 1e-6 and float(np.std(ga)) > 1e-6:
-            corr = float(np.corrcoef(gb, ga)[0, 1])
+        gb = b_arr.mean(axis=2)
+        ga = a_arr.mean(axis=2)
+        gb_flat, ga_flat = gb.ravel(), ga.ravel()
+        if float(np.std(gb_flat)) > 1e-6 and float(np.std(ga_flat)) > 1e-6:
+            corr = float(np.corrcoef(gb_flat, ga_flat)[0, 1])
             if math.isnan(corr):
                 corr = 0.0
+            nb = (gb - float(np.mean(gb))) / (float(np.std(gb)) + 1e-6)
+            na = (ga - float(np.mean(ga))) / (float(np.std(ga)) + 1e-6)
+            nmae = float(np.mean(np.abs(nb - na)))
         else:
             corr = 1.0 if mae < MIN_VISUAL_CHANGE_MAE else 0.0
+            nmae = 0.0 if mae < MIN_VISUAL_CHANGE_MAE else 1.0
         return {
             "difference_score": round(max(0.0, min(1.0, mae)), 4),
             "structural_corr": round(max(-1.0, min(1.0, corr)), 4),
+            "structural_nmae": round(max(0.0, nmae), 4),
         }
     except Exception:
-        return {"difference_score": None, "structural_corr": None}
+        return {"difference_score": None, "structural_corr": None, "structural_nmae": None}
 
 
 def _rational_to_float(value: Any) -> Optional[float]:
@@ -529,6 +555,12 @@ def run_deterministic_checks(
                 f"{slot.upper()}_BLURRY",
                 f"The {slot} photo appears blurry or low-contrast (sharpness={blur:.1f}). Uncertainty is not proof of fraud; clearer evidence is requested.",
             ))
+        bright = getattr(evidence, f"{slot}_brightness_score", None)
+        if bright is not None and bright < DARK_BRIGHTNESS_THRESHOLD:
+            uncertain.append(_make_finding(
+                f"{slot.upper()}_VERY_DARK",
+                f"The {slot} photo appears very dark (brightness={bright:.1f}/255). Uncertainty is not proof of fraud; clearer daytime evidence is requested.",
+            ))
 
     # 2. Exact reuse (SHA-256) between before/after of the same ticket
     if has_before and has_after and evidence.before_sha256 and evidence.before_sha256 == evidence.after_sha256:
@@ -550,12 +582,25 @@ def run_deterministic_checks(
     if has_before and has_after:
         p_dist = hamming_distance_hex(evidence.before_phash, evidence.after_phash)
         d_dist = hamming_distance_hex(evidence.before_dhash, evidence.after_dhash)
-        is_near_dup = (
+        pair_nmae = getattr(evidence, "pair_structural_nmae", None)
+        pair_corr = getattr(evidence, "pair_structural_corr", None)
+        is_hash_dup = (
             p_dist is not None
             and d_dist is not None
             and p_dist <= PHASH_DUPLICATE_MAX_DIST
             and d_dist <= DHASH_DUPLICATE_MAX_DIST
+            and (pair_nmae is None or float(pair_nmae) < MIN_STRUCTURAL_NMAE_DUP)
         )
+        # Brightness/contrast-shifted duplicate: low pHash distance + near-1.0 luminance correlation
+        is_lighting_dup = (
+            p_dist is not None
+            and p_dist <= PHASH_DUPLICATE_MAX_DIST
+            and pair_corr is not None
+            and pair_nmae is not None
+            and float(pair_corr) >= 0.992
+            and float(pair_nmae) < MIN_STRUCTURAL_NMAE_DUP
+        )
+        is_near_dup = is_hash_dup or is_lighting_dup
         if is_near_dup:
             if evidence.before_sha256 != evidence.after_sha256:
                 suspicious.append(_make_finding(
@@ -598,6 +643,22 @@ def run_deterministic_checks(
                         "The after photo closely matches a horizontally mirrored copy of the before photo.",
                         ticket.grievance_id,
                     ))
+                else:
+                    b_rots = getattr(evidence, "before_rotated_dhashes", None) or []
+                    a_rots = getattr(evidence, "after_rotated_dhashes", None) or []
+                    rot_hit = any(
+                        (d := hamming_distance_hex(r, evidence.after_dhash)) is not None and d <= PHASH_DUPLICATE_MAX_DIST
+                        for r in b_rots
+                    ) or any(
+                        (d := hamming_distance_hex(r, evidence.before_dhash)) is not None and d <= PHASH_DUPLICATE_MAX_DIST
+                        for r in a_rots
+                    )
+                    if rot_hit:
+                        suspicious.append(_make_finding(
+                            "ROTATED_COPY_BEFORE_AFTER",
+                            "The after photo closely matches a rotated copy (90°/180°/270°) of the before photo.",
+                            ticket.grievance_id,
+                        ))
 
     # 4. Cross-ticket reuse & crop check against prior evidence submissions
     for prior in prior_submissions:
@@ -640,9 +701,9 @@ def run_deterministic_checks(
                     continue
 
                 crop_match = any(
-                    (hamming_distance_hex(cur_dh, pch) or 99) <= CROP_MATCH_MAX_DIST for pch in p_crops
+                    (d := hamming_distance_hex(cur_dh, pch)) is not None and d <= CROP_MATCH_MAX_DIST for pch in p_crops
                 ) or any(
-                    (hamming_distance_hex(p_dh, cch) or 99) <= CROP_MATCH_MAX_DIST for cch in cur_crops
+                    (d := hamming_distance_hex(p_dh, cch)) is not None and d <= CROP_MATCH_MAX_DIST for cch in cur_crops
                 )
                 if crop_match:
                     suspicious.append(_make_finding(
@@ -1044,27 +1105,36 @@ def verify_attachment_pair(
         except Exception:
             after_orig = after_bytes
 
-    base_hashes = compute_perceptual_hashes(base_bytes) if base_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "crop_hashes": [], "blur_score": None}
-    after_hashes = compute_perceptual_hashes(after_bytes) if after_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "crop_hashes": [], "blur_score": None}
+    base_hashes = compute_perceptual_hashes(base_bytes) if base_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "rotated_dhashes": [], "crop_hashes": [], "blur_score": None, "brightness_score": None}
+    after_hashes = compute_perceptual_hashes(after_bytes) if after_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "rotated_dhashes": [], "crop_hashes": [], "blur_score": None, "brightness_score": None}
 
     base_exif = _build_exif_summary_from_attachment(baseline_att, base_orig) if baseline_att else {}
     after_exif = _build_exif_summary_from_attachment(after_att, after_orig) if after_att else {}
+
+    diff_info = compute_visual_difference(base_bytes, after_bytes)
+    difference_score = diff_info.get("difference_score")
+    structural_corr = diff_info.get("structural_corr")
+    structural_nmae = diff_info.get("structural_nmae")
 
     # Build temporary evidence namespace expected by run_deterministic_checks / run_gemini_vision_check
     pseudo_ev = SimpleNamespace(
         id="__current__",
         grievance_id=ticket.grievance_id,
         after_note_text=work_note or "",
+        pair_structural_nmae=structural_nmae,
+        pair_structural_corr=structural_corr,
         before_photo_path="present" if base_bytes else None,
         before_mime_type=getattr(baseline_att, "validated_mime", "image/jpeg") if baseline_att else None,
         before_sha256=getattr(baseline_att, "sha256", None) if baseline_att else None,
         before_phash=base_hashes["phash"],
         before_dhash=base_hashes["dhash"],
         before_mirrored_dhash=base_hashes.get("mirrored_dhash"),
+        before_rotated_dhashes=base_hashes.get("rotated_dhashes", []),
         before_crop_hashes=base_hashes["crop_hashes"],
         before_width=getattr(baseline_att, "width", None) if baseline_att else None,
         before_height=getattr(baseline_att, "height", None) if baseline_att else None,
         before_blur_score=base_hashes["blur_score"],
+        before_brightness_score=base_hashes.get("brightness_score"),
         before_exif_json=base_exif,
         after_photo_path="present" if after_bytes else None,
         after_mime_type=getattr(after_att, "validated_mime", "image/jpeg") if after_att else None,
@@ -1072,10 +1142,12 @@ def verify_attachment_pair(
         after_phash=after_hashes["phash"],
         after_dhash=after_hashes["dhash"],
         after_mirrored_dhash=after_hashes.get("mirrored_dhash"),
+        after_rotated_dhashes=after_hashes.get("rotated_dhashes", []),
         after_crop_hashes=after_hashes["crop_hashes"],
         after_width=getattr(after_att, "width", None) if after_att else None,
         after_height=getattr(after_att, "height", None) if after_att else None,
         after_blur_score=after_hashes["blur_score"],
+        after_brightness_score=after_hashes.get("brightness_score"),
         after_exif_json=after_exif,
     )
 
@@ -1124,9 +1196,6 @@ def verify_attachment_pair(
     matched, suspicious, uncertain = run_deterministic_checks(pseudo_ev, ticket, prior_pseudos)
 
     # Normalized resized structural / pixel difference check (catches no-change & unrelated scenes)
-    diff_info = compute_visual_difference(base_bytes, after_bytes)
-    difference_score = diff_info.get("difference_score")
-    structural_corr = diff_info.get("structural_corr")
     if difference_score is not None and structural_corr is not None:
         existing_s_codes = {item.get("code") for item in suspicious}
         if (

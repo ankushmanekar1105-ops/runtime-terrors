@@ -222,6 +222,9 @@ class GrievanceSubmitRequest(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     draft_source: Optional[str] = Field(default=None, max_length=64)
     secondary_category_id: Optional[str] = Field(default=None, max_length=64)
+    ai_suggested_department_id: Optional[str] = Field(default=None, max_length=32)
+    ai_suggested_department: Optional[str] = Field(default=None, max_length=255)
+    ai_error: Optional[bool] = False
     original_complaint_text: Optional[str] = None
     original_language: Optional[str] = None
     translated_complaint_text: Optional[str] = None
@@ -300,6 +303,14 @@ class OfficerTicketItem(BaseModel):
     assigned_at: Optional[str] = None
     has_conflict: bool = False
     conflict_reason: Optional[str] = None
+    ai_suggested_department: Optional[str] = None
+    ai_suggested_department_id: Optional[str] = None
+    ai_confidence: Optional[float] = None
+    supervisor_queue_category: Optional[str] = None
+    routing_source: Optional[str] = None
+    pending_assignment: bool = False
+    remaining_hours: Optional[float] = None
+    evidence_count: int = 0
     evidence_attempt_count: int = 0
     max_evidence_attempts: int = 5
     evidence_locked_for_user_id: Optional[int] = None
@@ -361,9 +372,11 @@ class SupervisorDutyOfficerItem(BaseModel):
     name: str
     email: Optional[str] = None
     department_id: str
+    department_name: str = ""
     taluka: Optional[str] = None
     district: str = "Nanded"
     active_ticket_count: int = 0
+    is_available: bool = True
     disabled_for_ticket: bool = False
 
 
@@ -375,18 +388,83 @@ class SupervisorDutyOfficerListResponse(BaseModel):
 
 class SupervisorAssignRequest(BaseModel):
     duty_officer_user_id: int
+    department_id: Optional[str] = Field(default=None, max_length=32)
     note: str = Field(default="", max_length=500)
+    expected_rev: Optional[int] = Field(default=None, ge=1)
 
 
 class SupervisorAssignResponse(BaseModel):
     grievance_id: str
     department_id: str
+    department: str = ""
     assigned_to_user_id: int
     assigned_officer: str
     assigned_role: str
     assigned_at: str
     has_conflict: bool
     conflict_reason: Optional[str] = None
+    pending_assignment: bool = False
+    routing_source: str = "MANUAL_SUPERVISOR"
+    rev: int = 1
+
+
+class IncorrectAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(..., min_length=5, max_length=1000)
+
+
+class AdminCreateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["SUPERVISOR", "DUTY_OFFICER", "SENIOR_OFFICER", "POLICY_ADMIN"]
+    name: str = Field(..., min_length=1, max_length=255)
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=10, max_length=128)
+    department_id: Optional[str] = Field(default=None, max_length=32)
+    taluka: Optional[str] = Field(default="Nanded", max_length=100)
+    district: Optional[str] = Field(default="Nanded", max_length=100)
+    mfa_secret: Optional[str] = Field(default=None, min_length=16, max_length=64)
+
+
+class GlobalSupervisorReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=255)
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=10, max_length=128)
+    reason: str = Field(..., min_length=3, max_length=500)
+    district: Optional[str] = Field(default="Nanded", max_length=100)
+    mfa_secret: Optional[str] = Field(default=None, min_length=16, max_length=64)
+
+
+class GlobalSupervisorMigrateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    keep_user_id: int
+    reason: str = Field(default="Consolidated into single Global Supervisor", min_length=3, max_length=500)
+
+
+class DepartmentStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    is_active: bool
+    reason: str = Field(default="Admin status update", max_length=300)
+
+
+class AssignmentHistoryItem(BaseModel):
+    id: int
+    grievance_id: str
+    task_id: Optional[str] = None
+    event_type: str
+    from_department_id: Optional[str] = None
+    to_department_id: Optional[str] = None
+    from_user_id: Optional[int] = None
+    to_user_id: Optional[int] = None
+    from_label: Optional[str] = None
+    to_label: Optional[str] = None
+    actor_user_id: Optional[int] = None
+    actor_role: Optional[str] = None
+    actor_label: Optional[str] = None
+    reason: Optional[str] = None
+    ai_suggested_department_id: Optional[str] = None
+    ai_confidence: Optional[float] = None
+    created_at: str
 
 
 # --- Aux ---
@@ -539,6 +617,25 @@ class EvidenceReviewRequest(BaseModel):
 class PolicyDemoResetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal["RESET_DEMO_POLICY"]
+
+
+class LivePolicyFieldDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    field_id: str = Field(..., pattern="^[a-z][a-z0-9_]{0,47}$")
+    prompt: str = Field(..., min_length=2, max_length=240)
+    kind: Literal["text", "integer", "boolean", "enum"]
+    rule: str = Field(default="", max_length=240)
+
+
+class LivePolicyPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category_id: str = Field(..., pattern="^C[0-9]{3}$")
+    taluka: Optional[str] = Field(default=None, min_length=2, max_length=64)
+    department_id: Optional[str] = Field(default=None, pattern="^D[0-9]{3}$")
+    sla_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    require_review: Optional[bool] = None
+    add_required_fields: List[LivePolicyFieldDef] = Field(default_factory=list)
+    reason: str = Field(default="Live runtime policy update", min_length=3, max_length=400)
 
 
 # --- AI Chatbot ---

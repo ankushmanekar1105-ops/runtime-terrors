@@ -127,7 +127,10 @@ const api = {
   resendStaffInvite: id => post("staffInviteResend", {}, id),
   disableStaff: (userId, body) => post("staffDisable", body, userId),
   mine: async () => request(route("mine")),
-  queue: async () => request(route("queue")),
+  queue: async (query = "") => request(route("queue") + (query ? (query.startsWith("?") ? query : `?${query}`) : "")),
+  departments: async (includeInactive = true) => request(route("departments") + `?include_inactive=${includeInactive ? "true" : "false"}`),
+  supervisorOverview: async () => request(route("supervisorOverview")),
+  supervisorHistory: async (query = "") => request(route("supervisorHistory") + (query ? (query.startsWith("?") ? query : `?${query}`) : "")),
   supervisorDutyOfficers: async (departmentId = "", grievanceId = "") => {
     const qs = new URLSearchParams();
     if (departmentId) qs.set("department_id", departmentId);
@@ -135,7 +138,18 @@ const api = {
     const s = qs.toString();
     return request(route("supervisorDutyOfficers") + (s ? `?${s}` : ""));
   },
-  assignTicketToDutyOfficer: (g, duty_officer_user_id, note = "") => post("supervisorAssign", { duty_officer_user_id: Number(duty_officer_user_id), note }, g),
+  assignTicketToDutyOfficer: (g, duty_officer_user_id, note = "", department_id = "", expected_rev = null) => {
+    const body = { duty_officer_user_id: Number(duty_officer_user_id), note: note || "" };
+    if (department_id) body.department_id = department_id;
+    if (expected_rev !== null && expected_rev !== undefined) body.expected_rev = Number(expected_rev);
+    return post("supervisorAssign", body, g);
+  },
+  reportIncorrectAssignment: (g, reason) => post("reportIncorrectAssignment", { reason }, g),
+  globalSupervisorStatus: async () => request(route("globalSupervisorStatus")),
+  adminCreateUser: body => post("adminCreateUser", body),
+  replaceGlobalSupervisor: body => post("replaceGlobalSupervisor", body),
+  migrateGlobalSupervisor: body => post("migrateGlobalSupervisor", body),
+  setDepartmentStatus: async (deptId, is_active, reason = "") => request(route("setDepartmentStatus", deptId), { method: "PATCH", body: { is_active: Boolean(is_active), reason } }),
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),
   dispute: (g, reason) => post("dispute", { reason }, g),
@@ -144,6 +158,7 @@ const api = {
   policyVersions: async () => request(route("policyVersions")),
   policyValidate: body => post("policyValidate", body),
   policyActivate: body => post("policyActivate", body),
+  policyLivePatch: body => post("policyLivePatch", body),
   policyPreview: async v => request(route("policyPreview", v)),
   policyCompare: async (fromV, toV) => request(`${route("policyCompare")}?from_v=${encodeURIComponent(fromV)}&to_v=${encodeURIComponent(toV)}`),
   policyImpact: async v => request(route("policyImpact", v)),

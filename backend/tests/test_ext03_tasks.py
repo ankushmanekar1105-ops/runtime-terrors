@@ -59,11 +59,9 @@ def ext03_env():
     specs = [
         ("CITIZEN", "9444444444", None, "Citizen T", None, None),
         ("DUTY_OFFICER", None, "water.ext03@nanded.gov.in", "Water Duty Officer", "D002", "Nanded"),
-        ("SUPERVISOR", None, "watersup.ext03@nanded.gov.in", "Water Supervisor", "D002", "Nanded"),
+        ("SUPERVISOR", None, "globalsup.ext03@nanded.gov.in", "Global Supervisor", None, "Nanded"),
         ("DUTY_OFFICER", None, "pwd.ext03@nanded.gov.in", "PWD Duty Officer", "D001", "Nanded"),
-        ("SUPERVISOR", None, "pwdsup.ext03@nanded.gov.in", "PWD Supervisor", "D001", "Nanded"),
         ("DUTY_OFFICER", None, "elec.ext03@nanded.gov.in", "Electricity Duty Officer", "D005", "Nanded"),
-        ("SUPERVISOR", None, "elecsup.ext03@nanded.gov.in", "Electricity Supervisor", "D005", "Nanded"),
         ("SENIOR_OFFICER", None, "senior.ext03@nanded.gov.in", "Senior Officer", None, "Nanded"),
     ]
     users = {}
@@ -88,6 +86,10 @@ def ext03_env():
     db.commit()
     for u in users.values():
         db.refresh(u)
+    gs = users["Global Supervisor"]
+    users["Water Supervisor"] = gs
+    users["PWD Supervisor"] = gs
+    users["Electricity Supervisor"] = gs
 
     cit = users["Citizen T"]
     db.add(
@@ -315,10 +317,10 @@ def test_canonical_grv_2026_0006_verification_rejection_concurrency_and_restart(
     assert r_pend.status_code == 200 and r_pend.json()["verification_status"] == "PENDING_VERIFICATION"
     assert client.get("/api/officer/tasks/TASK-2026-0006-C", headers=_h(tok["pwd"])).json()["status"] == "BLOCKED"
 
-    # Unauthorized verifications blocked (403 for Duty Officer, Citizen, and cross-dept Supervisor)
+    # Unauthorized verifications blocked (403 for Duty Officer, Citizen, and cross-dept Duty Officer)
     assert client.post("/api/officer/tasks/TASK-2026-0006-A/verify", headers=_h(tok["duty"]), json={"verified": True}).status_code == 403
     assert client.post("/api/officer/tasks/TASK-2026-0006-A/verify", headers=_h(tok["cit"]), json={"verified": True}).status_code == 403
-    assert client.post("/api/officer/tasks/TASK-2026-0006-A/verify", headers=_h(tok["sup_pwd"]), json={"verified": True}).status_code == 403
+    assert client.post("/api/officer/tasks/TASK-2026-0006-A/verify", headers=_h(tok["pwd"]), json={"verified": True}).status_code == 403
 
     # Rejection requires non-empty reason (422); valid rejection -> REJECTED & keeps Task C BLOCKED!
     assert client.post("/api/officer/tasks/TASK-2026-0006-A/verify", headers=_h(tok["sup_water"]), json={"verified": False, "verification_notes": "  "}).status_code == 422

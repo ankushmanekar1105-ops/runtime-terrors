@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -61,6 +62,7 @@ from app.connectivity_service import (
 )
 from app.database import (
     AccountAuditEvent,
+    AssignmentHistory,
     Attachment,
     AuditLog,
     CategoryMaster,
@@ -95,6 +97,7 @@ from app.database import (
     User,
     WebhookLog,
     engine,
+    ensure_global_supervisor_unique_index,
     format_iso,
     get_db,
     init_db_and_load_csvs,
@@ -138,7 +141,12 @@ from app.routing_service import (
     escalate_max_evidence_attempts,
     flag_ticket_conflict,
     get_blocked_duty_officer_ids,
+    get_department_info,
+    is_department_active,
     list_active_department_duty_officers,
+    pick_global_supervisor,
+    record_assignment_history,
+    report_incorrect_assignment,
     supervisor_assign_ticket,
 )
 from app.manage import sync_hf_principal_if_present
@@ -207,6 +215,13 @@ from app.schemas import (
     OfficerTicketListResponse,
     OfficerTicketUpdateRequest,
     OfficerTicketUpdateResponse,
+    LivePolicyPatchRequest,
+    AdminCreateUserRequest,
+    AssignmentHistoryItem,
+    DepartmentStatusRequest,
+    GlobalSupervisorMigrateRequest,
+    GlobalSupervisorReplaceRequest,
+    IncorrectAssignmentRequest,
     PolicyDemoResetRequest,
     RemindRequest,
     ResolveLoopRequest,
@@ -549,11 +564,12 @@ def _record_account_audit(
 
 def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket, db: Optional[Session] = None) -> bool:
     role = _effective_role(user.role)
-    if role == "SENIOR_OFFICER":
+    if role in ("SENIOR_OFFICER", "SUPERVISOR"):
+        # Global Supervisor & Senior Officer have visibility across all departments and talukas.
         return True
     if role == "DUTY_OFFICER" and ticket.assigned_to_user_id is not None and ticket.assigned_to_user_id == user.id:
         return True
-    if role in ("DUTY_OFFICER", "SUPERVISOR"):
+    if role == "DUTY_OFFICER":
         if user.taluka and ticket.taluka and user.taluka.lower() != ticket.taluka.lower():
             return False
         if user.department_id and ticket.department_id and not departments_match(user.department_id, ticket.department_id):
@@ -771,7 +787,15 @@ def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
     )
 
 
-def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
+def _remaining_hours(deadline: Optional[datetime]) -> Optional[float]:
+    if deadline is None:
+        return None
+    dl = deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=timezone.utc)
+    diff = (dl - datetime.now(timezone.utc)).total_seconds() / 3600.0
+    return round(diff, 1)
+
+
+def _to_officer_item(t: GrievanceTicket, ev_count: int = 0) -> OfficerTicketItem:
     return OfficerTicketItem(
         grievance_id=t.grievance_id,
         citizen_name="Protected Citizen" if str(t.citizen_contact or "").startswith("HIDDEN:") else (t.citizen_name or "Anonymous Citizen"),
@@ -787,6 +811,14 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         assigned_at=format_iso(t.assigned_at),
         has_conflict=bool(t.has_conflict),
         conflict_reason=t.conflict_reason,
+        ai_suggested_department=t.ai_suggested_department,
+        ai_suggested_department_id=t.ai_suggested_department_id,
+        ai_confidence=t.ai_confidence,
+        supervisor_queue_category=t.supervisor_queue_category,
+        routing_source=t.routing_source,
+        pending_assignment=bool(t.pending_assignment),
+        remaining_hours=_remaining_hours(t.sla_deadline),
+        evidence_count=int(ev_count or 0),
         evidence_attempt_count=int(t.evidence_attempt_count or 0),
         max_evidence_attempts=int(t.max_evidence_attempts or 5),
         evidence_locked_for_user_id=t.evidence_locked_for_user_id,
@@ -1155,15 +1187,27 @@ def create_staff_invitation(
         dept_id = None
         taluka = inv_district
     elif target_role == "SUPERVISOR":
-        if not dept_id or not taluka:
-            raise HTTPException(status_code=422, detail="SUPERVISOR invitation requires department_id and taluka.")
+        # Global Supervisor: department NOT required and explicitly cleared; only 1 active allowed.
+        dept_id = None
+        taluka = inv_district
+        existing_sup = pick_global_supervisor(db)
+        if existing_sup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An active Global Supervisor already exists ({existing_sup.email or existing_sup.name}). "
+                    "Use Admin → Replace Global Supervisor to transfer responsibility safely."
+                ),
+            )
     elif target_role == "DUTY_OFFICER":
-        if not manager.department_id or not manager.taluka:
-            raise HTTPException(status_code=403, detail="Inviting supervisor lacks assigned department/taluka.")
-        if (dept_id and dept_id != manager.department_id) or (taluka and taluka.lower() != manager.taluka.lower()):
-            raise HTTPException(status_code=403, detail="Cross-scope invitation denied.")
-        dept_id = manager.department_id
-        taluka = manager.taluka
+        if not dept_id:
+            raise HTTPException(status_code=422, detail="DUTY_OFFICER invitation requires a valid department_id.")
+        d_exists, d_active, _ = get_department_info(db, dept_id)
+        if not d_exists:
+            raise HTTPException(status_code=422, detail=f"Invalid department_id: {dept_id}")
+        if not d_active:
+            raise HTTPException(status_code=422, detail=f"Department {dept_id} is currently inactive.")
+        taluka = taluka or inv_district
 
     # Reject pre-existing account silently being promoted/overwritten.
     existing_user = db.query(User).filter(func.lower(User.email) == contact_norm).first()
@@ -1313,6 +1357,12 @@ def accept_staff_invitation(
     if not verify_totp(req.mfa_secret, req.totp_code):
         raise HTTPException(status_code=422, detail="Invalid MFA enrollment verification code.")
 
+    if inv.target_role == "SUPERVISOR" and pick_global_supervisor(db) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="An active Global Supervisor already exists. Use the Admin replacement workflow.",
+        )
+
     salt = generate_salt()
     new_user = User(
         role=inv.target_role,
@@ -1320,7 +1370,7 @@ def accept_staff_invitation(
         mobile_number=None,
         name=req.name.strip(),
         district=inv.district,
-        department_id=inv.department_id,
+        department_id=None if inv.target_role == "SUPERVISOR" else inv.department_id,
         taluka=inv.taluka or inv.district,
         salt=salt,
         password_hash=hash_secret(req.password, salt),
@@ -1332,7 +1382,14 @@ def accept_staff_invitation(
         invited_by_user_id=inviter.id,
     )
     db.add(new_user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="A Global Supervisor already exists or this account email is already registered.",
+        )
 
     inv.status = "ACCEPTED"
     inv.accepted_at = now
@@ -1406,8 +1463,6 @@ def list_staff_invitations(
         off_q = db.query(User).filter(User.role.in_(["DUTY_OFFICER", "OFFICER"]))
         if manager.department_id:
             off_q = off_q.filter(User.department_id == manager.department_id)
-        if manager.taluka:
-            off_q = off_q.filter(func.lower(User.taluka) == manager.taluka.lower())
     else:
         off_q = db.query(User).filter(User.role == target_role, User.district == inv_district)
     officers = off_q.order_by(User.id.desc()).all()
@@ -2442,7 +2497,8 @@ def submit_grievance(
         )
         missing_fields = list(ev["missing"])
         policy_ver_used = active_vid or "V1"
-        if active_vnum >= 2:
+        has_local_override = (category.category_id, req.taluka.strip()) in (active_tables[3] or {})
+        if active_vnum >= 2 or has_local_override or _has_active_live_patches(db):
             eff_dept_id = ev["dept"]
             if ev["dept"] in active_tables[0]:
                 eff_dept_name = active_tables[0][ev["dept"]]["name"]
@@ -2584,6 +2640,15 @@ def submit_grievance(
         )
 
     linked_tasks = auto_create_multi_dept_tasks(db, ticket)
+    ai_dept_id_val = (req.ai_suggested_department_id or "").strip().upper() or category.department_id
+    ai_dept_name_val = (req.ai_suggested_department or "").strip() or category.department_name or req.department
+    ai_dept_exists, _, _ = get_department_info(db, ai_dept_id_val)
+    policy_override_applied = bool(
+        eff_dept_id
+        and ai_dept_id_val
+        and ai_dept_exists
+        and not departments_match(eff_dept_id, ai_dept_id_val)
+    )
     assign_ticket_on_submit(
         db=db,
         ticket=ticket,
@@ -2593,6 +2658,10 @@ def submit_grievance(
         secondary_category_id=req.secondary_category_id,
         is_protected=is_protected,
         missing_owner=(not bool(ticket.department_id)),
+        ai_suggested_department_id=ai_dept_id_val,
+        ai_suggested_department=ai_dept_name_val,
+        ai_error=bool(req.ai_error),
+        policy_override=policy_override_applied,
         now=now,
     )
     db.commit()
@@ -2999,6 +3068,39 @@ def get_grievance_detail(
         "max_evidence_attempts": int(ticket.max_evidence_attempts or 5),
         "evidence_locked_for_user_id": ticket.evidence_locked_for_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
         "blocked_duty_officer_ids": get_blocked_duty_officer_ids(ticket) if _effective_role(user.role) in _STAFF_ROLES else [],
+        "ai_suggested_department": ticket.ai_suggested_department,
+        "ai_suggested_department_id": ticket.ai_suggested_department_id,
+        "ai_confidence": ticket.ai_confidence,
+        "supervisor_queue_category": ticket.supervisor_queue_category,
+        "routing_source": ticket.routing_source,
+        "pending_assignment": bool(ticket.pending_assignment),
+        "remaining_hours": _remaining_hours(ticket.sla_deadline),
+        "assignment_history": [
+            {
+                "id": ah.id,
+                "task_id": ah.task_id,
+                "event_type": ah.event_type,
+                "from_department_id": ah.from_department_id,
+                "to_department_id": ah.to_department_id,
+                "from_user_id": ah.from_user_id,
+                "to_user_id": ah.to_user_id,
+                "from_label": ah.from_label,
+                "to_label": ah.to_label,
+                "actor_role": ah.actor_role,
+                "actor_label": ah.actor_label,
+                "reason": ah.reason,
+                "ai_suggested_department_id": ah.ai_suggested_department_id,
+                "ai_confidence": ah.ai_confidence,
+                "created_at": format_iso(ah.created_at) or "",
+            }
+            for ah in (
+                db.query(AssignmentHistory)
+                .filter(AssignmentHistory.grievance_id == ticket.grievance_id)
+                .order_by(AssignmentHistory.created_at.desc(), AssignmentHistory.id.desc())
+                .limit(100)
+                .all()
+            )
+        ],
         "taluka": ticket.taluka,
         "locality": ticket.locality or "Unspecified",
         "priority": ticket.priority,
@@ -3988,7 +4090,12 @@ def list_officer_tickets(
     taluka: Optional[str] = Query(default=None),
     priority: Optional[str] = Query(default=None),
     department: Optional[str] = Query(default=None),
+    department_id: Optional[str] = Query(default=None),
+    queue: Optional[str] = Query(default=None),
     conflict_only: Optional[bool] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(require_officer),
     db: Session = Depends(get_db),
 ):
@@ -4001,31 +4108,75 @@ def list_officer_tickets(
         query = query.filter(GrievanceTicket.priority == priority.upper())
     if department:
         query = query.filter(func.lower(GrievanceTicket.department) == department.strip().lower())
+    if department_id:
+        query = query.filter(func.upper(GrievanceTicket.department_id) == department_id.strip().upper())
     if conflict_only is True:
         query = query.filter(GrievanceTicket.has_conflict == True)  # noqa: E712
     elif conflict_only is False:
         query = query.filter(GrievanceTicket.has_conflict == False)  # noqa: E712
 
     tickets = query.order_by(GrievanceTicket.created_at.desc()).all()
+    if search and search.strip():
+        s_low = search.strip().lower()
+        tickets = [
+            t for t in tickets
+            if s_low in f"{t.grievance_id} {t.ai_summary or ''} {t.masked_text or ''} {t.department or ''} {t.taluka or ''} {t.locality or ''} {t.conflict_reason or ''} {t.supervisor_queue_category or ''}".lower()
+        ]
+
     role = _effective_role(user.role)
+    q_mode = (queue or "").strip().lower()
     if role == "SENIOR_OFFICER":
         scoped = tickets
     elif role == "SUPERVISOR":
-        # Strictly same department (alias-aware) OR linked task in scope, AND only conflicted/escalated/unassigned tickets.
-        scoped = [
-            t for t in tickets
-            if _ticket_in_staff_scope(user, t, db=db)
-            and (
-                bool(t.has_conflict)
-                or t.status == "HUMAN_REVIEW"
-                or int(t.escalation_level or 0) >= 1
+        # Global Supervisor has access across ALL departments.
+        if q_mode == "all":
+            scoped = tickets
+        elif q_mode == "pending":
+            scoped = [t for t in tickets if bool(t.pending_assignment) or t.assigned_to_user_id is None]
+        elif q_mode == "unclassified":
+            scoped = [
+                t for t in tickets
+                if (t.supervisor_queue_category or "") in ("UNCLASSIFIED", "LOW_CONFIDENCE", "AI_FAILURE", "INVALID_DEPARTMENT", "INACTIVE_DEPARTMENT")
+            ]
+        elif q_mode == "conflicts":
+            scoped = [
+                t for t in tickets
+                if (t.supervisor_queue_category or "") in ("DEPT_CONFLICT", "POLICY_CONFLICT", "CITIZEN_DISPUTE")
+                or (bool(t.has_conflict) and (t.supervisor_queue_category or "") not in ("INCORRECT_ASSIGNMENT", "HANDOFF_LOOP", "NO_AVAILABLE_OFFICER", "E4_ESCALATION"))
+            ]
+        elif q_mode == "incorrect":
+            scoped = [t for t in tickets if (t.supervisor_queue_category or "") == "INCORRECT_ASSIGNMENT"]
+        elif q_mode == "loops":
+            scoped = [
+                t for t in tickets
+                if (t.supervisor_queue_category or "") == "HANDOFF_LOOP"
+                or "loop" in (t.conflict_reason or "").lower()
+            ]
+        elif q_mode == "no_officer":
+            scoped = [t for t in tickets if (t.supervisor_queue_category or "") == "NO_AVAILABLE_OFFICER"]
+        elif q_mode == "escalated":
+            scoped = [
+                t for t in tickets
+                if int(t.escalation_level or 0) >= 1
+                or (t.supervisor_queue_category or "") in ("E4_ESCALATION", "SLA_ESCALATION", "HANDOFF_LOOP")
                 or bool(t.needs_human_attention)
-                or t.assigned_to_user_id is None
-            )
-        ]
+            ]
+        else:
+            # Default Global Supervisor queue: pending, conflicted, human-review, escalated, or unassigned.
+            # Clean auto-assigned complaints do NOT clutter the supervisor queue!
+            scoped = [
+                t for t in tickets
+                if (
+                    bool(t.has_conflict)
+                    or bool(t.pending_assignment)
+                    or t.status == "HUMAN_REVIEW"
+                    or int(t.escalation_level or 0) >= 1
+                    or bool(t.needs_human_attention)
+                    or t.assigned_to_user_id is None
+                )
+            ]
     else:
         # DUTY_OFFICER: tickets assigned directly to this officer, or unassigned non-conflict in their department.
-        # Legacy OFFICER accounts without department_id retain taluka-wide visibility for backward compatibility.
         if user.role == "OFFICER" and not user.department_id:
             scoped = [t for t in tickets if _ticket_in_staff_scope(user, t, db=db)]
         else:
@@ -4036,15 +4187,87 @@ def list_officer_tickets(
                     or (
                         t.assigned_to_user_id is None
                         and not bool(t.has_conflict)
+                        and not bool(t.pending_assignment)
                         and t.status != "HUMAN_REVIEW"
                         and _ticket_in_staff_scope(user, t, db=db)
                     )
                 )
             ]
+
+    total_scoped = len(scoped)
+    if limit is not None:
+        scoped = scoped[offset : offset + limit]
+    elif offset:
+        scoped = scoped[offset:]
+
+    ev_counts: Dict[str, int] = {}
+    if scoped:
+        gids = [t.grievance_id for t in scoped]
+        ev_rows = (
+            db.query(EvidenceSubmission.grievance_id, func.count(EvidenceSubmission.evidence_id))
+            .filter(EvidenceSubmission.grievance_id.in_(gids))
+            .group_by(EvidenceSubmission.grievance_id)
+            .all()
+        )
+        att_rows = (
+            db.query(Attachment.grievance_id, func.count(Attachment.attachment_id))
+            .filter(Attachment.grievance_id.in_(gids))
+            .group_by(Attachment.grievance_id)
+            .all()
+        )
+        for g, c in ev_rows:
+            ev_counts[g] = ev_counts.get(g, 0) + int(c or 0)
+        for g, c in att_rows:
+            ev_counts[g] = ev_counts.get(g, 0) + int(c or 0)
+
     return OfficerTicketListResponse(
-        total=len(scoped),
-        tickets=[_to_officer_item(t) for t in scoped],
+        total=total_scoped,
+        tickets=[_to_officer_item(t, ev_count=ev_counts.get(t.grievance_id, 0)) for t in scoped],
     )
+
+
+@app.get("/api/departments", tags=["Supervisor"])
+def list_departments(
+    include_inactive: bool = Query(default=True),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """List valid departments with active status and eligible Duty Officer counts."""
+    del user
+    rows = db.query(DepartmentDirectory).order_by(DepartmentDirectory.department_id.asc()).all()
+    seen: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        did = (r.department_id or "").strip().upper()
+        if not did:
+            continue
+        if did not in seen:
+            seen[did] = {
+                "department_id": did,
+                "department_name": r.department_name or did,
+                "is_active": bool(getattr(r, "is_active", True)),
+                "active_duty_officers": 0,
+            }
+        else:
+            if bool(getattr(r, "is_active", True)):
+                seen[did]["is_active"] = True
+    officers = (
+        db.query(User)
+        .filter(
+            User.role.in_(("DUTY_OFFICER", "OFFICER")),
+            User.is_active == True,  # noqa: E712
+            User.is_verified == True,  # noqa: E712
+            User.department_id.isnot(None),
+        )
+        .all()
+    )
+    for o in officers:
+        od = (o.department_id or "").strip().upper()
+        if od in seen:
+            seen[od]["active_duty_officers"] += 1
+    depts = list(seen.values())
+    if not include_inactive:
+        depts = [d for d in depts if d["is_active"]]
+    return {"total": len(depts), "departments": depts}
 
 
 @app.get("/api/supervisor/duty-officers", response_model=SupervisorDutyOfficerListResponse, tags=["Supervisor"])
@@ -4054,40 +4277,34 @@ def list_supervisor_duty_officers(
     user: User = Depends(require_reviewer),
     db: Session = Depends(get_db),
 ):
-    """Return active DUTY_OFFICER accounts strictly scoped to the supervisor's department."""
+    """Return active DUTY_OFFICER accounts across all departments (or filtered by department_id)."""
+    del user
     blocked_for_ticket: set[int] = set()
     if grievance_id:
         tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
         if tk:
             blocked_for_ticket = set(get_blocked_duty_officer_ids(tk))
-    role = _effective_role(user.role)
-    if role == "SUPERVISOR":
-        if not user.department_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Supervisor account has no department assigned.",
-            )
-        target_dept = user.department_id
-        officers = list_active_department_duty_officers(
-            db, target_dept, taluka=user.taluka, strict_taluka=False
-        )
-    else:
-        target_dept = (department_id or "").strip().upper() or None
-        if target_dept:
-            officers = list_active_department_duty_officers(db, target_dept, strict_taluka=False)
-        else:
-            officers = (
-                db.query(User)
-                .filter(
-                    User.role.in_(("DUTY_OFFICER", "OFFICER")),
-                    User.is_active == True,  # noqa: E712
-                    User.is_verified == True,  # noqa: E712
-                    User.department_id.isnot(None),
-                )
-                .order_by(User.department_id.asc(), User.id.asc())
-                .all()
-            )
 
+    target_dept = (department_id or "").strip().upper() or None
+    if target_dept:
+        officers = list_active_department_duty_officers(db, target_dept, strict_taluka=False)
+    else:
+        officers = (
+            db.query(User)
+            .filter(
+                User.role.in_(("DUTY_OFFICER", "OFFICER")),
+                User.is_active == True,  # noqa: E712
+                User.is_verified == True,  # noqa: E712
+                User.department_id.isnot(None),
+            )
+            .order_by(User.department_id.asc(), User.id.asc())
+            .all()
+        )
+
+    dept_names = {
+        (r.department_id or "").strip().upper(): (r.department_name or r.department_id)
+        for r in db.query(DepartmentDirectory).all()
+    }
     ids = [o.id for o in officers]
     load_map: Dict[int, int] = {}
     if ids:
@@ -4108,9 +4325,11 @@ def list_supervisor_duty_officers(
             name=o.name,
             email=o.email,
             department_id=o.department_id or "",
+            department_name=dept_names.get((o.department_id or "").strip().upper(), o.department_id or ""),
             taluka=o.taluka,
             district=o.district or "Nanded",
             active_ticket_count=load_map.get(o.id, 0),
+            is_available=bool(o.is_active and o.is_verified),
             disabled_for_ticket=(o.id in blocked_for_ticket),
         )
         for o in officers
@@ -4129,18 +4348,13 @@ def assign_ticket_as_supervisor(
     user: User = Depends(require_reviewer),
     db: Session = Depends(get_db),
 ):
-    """Assign a conflicted (or department) complaint to an active DUTY_OFFICER in the same department."""
-    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    """Global Supervisor (or Senior Officer) assigns/reassigns a complaint to any valid active department's DUTY_OFFICER."""
+    q = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id)
+    if not IS_SQLITE:
+        q = q.with_for_update()
+    ticket = q.first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Grievance not found.")
-
-    role = _effective_role(user.role)
-    if role == "SUPERVISOR":
-        if not user.department_id or not departments_match(user.department_id, ticket.department_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot assign a complaint outside your department.",
-            )
 
     target = db.query(User).filter(User.id == req.duty_officer_user_id).first()
     if not target:
@@ -4149,25 +4363,565 @@ def assign_ticket_as_supervisor(
         raise HTTPException(status_code=400, detail="Target duty officer account is inactive or unverified.")
     if _effective_role(target.role) != "DUTY_OFFICER":
         raise HTTPException(status_code=400, detail="Target account must have the DUTY_OFFICER role.")
-    if not target.department_id or not departments_match(target.department_id, ticket.department_id):
+
+    chosen_dept = (req.department_id or ticket.department_id or target.department_id or "").strip().upper()
+    if not target.department_id or not departments_match(target.department_id, chosen_dept):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Cross-department assignment blocked: officer belongs to {target.department_id or 'none'}, complaint belongs to {ticket.department_id}.",
-        )
-    if role == "SUPERVISOR" and not departments_match(user.department_id, target.department_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cross-department assignment blocked: officer is outside your department.",
+            detail=f"Department mismatch: officer belongs to {target.department_id or 'none'}, selected department is {chosen_dept}.",
         )
 
     try:
-        result = supervisor_assign_ticket(db, ticket, target, user, note=req.note)
+        result = supervisor_assign_ticket(
+            db,
+            ticket,
+            target,
+            user,
+            target_department_id=chosen_dept,
+            note=req.note,
+            expected_rev=req.expected_rev,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     db.commit()
     db.refresh(ticket)
     result["assigned_at"] = format_iso(ticket.assigned_at) or ""
     return SupervisorAssignResponse(**result)
+
+
+@app.post("/api/officer/tickets/{grievance_id}/report-incorrect-assignment", tags=["Officer"])
+def duty_officer_report_incorrect_assignment(
+    grievance_id: str,
+    req: IncorrectAssignmentRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Allow a Duty Officer to report an incorrect assignment; routes ownership review to Global Supervisor."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if not _ticket_in_staff_scope(user, ticket, db=db):
+        raise HTTPException(status_code=403, detail="You are not authorized to act on this grievance.")
+
+    # Prevent duplicate loops of the same pending incorrect-assignment report.
+    if (
+        ticket.pending_assignment
+        and ticket.supervisor_queue_category == "INCORRECT_ASSIGNMENT"
+        and ticket.assigned_role == "SUPERVISOR"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="This complaint is already pending Global Supervisor ownership review.",
+        )
+
+    sup = report_incorrect_assignment(db, ticket, user, req.reason)
+    db.commit()
+    db.refresh(ticket)
+    return {
+        "grievance_id": ticket.grievance_id,
+        "has_conflict": bool(ticket.has_conflict),
+        "pending_assignment": bool(ticket.pending_assignment),
+        "supervisor_queue_category": ticket.supervisor_queue_category,
+        "conflict_reason": ticket.conflict_reason,
+        "assigned_role": ticket.assigned_role,
+        "assigned_officer": ticket.assigned_officer,
+        "routed_to_global_supervisor": sup is not None,
+    }
+
+
+@app.get("/api/supervisor/overview", tags=["Supervisor"])
+def get_global_supervisor_overview(
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Summary counts for all Global Supervisor dashboard sections + department workload + officer availability."""
+    del user
+    all_tickets = db.query(GrievanceTicket).all()
+    counts = {
+        "pending": 0,
+        "unclassified": 0,
+        "conflicts": 0,
+        "incorrect": 0,
+        "loops": 0,
+        "no_officer": 0,
+        "escalated": 0,
+        "all": len(all_tickets),
+    }
+    dept_stats: Dict[str, Dict[str, Any]] = {}
+    for r in db.query(DepartmentDirectory).all():
+        did = (r.department_id or "").strip().upper()
+        if did and did not in dept_stats:
+            dept_stats[did] = {
+                "department_id": did,
+                "department_name": r.department_name or did,
+                "is_active": bool(getattr(r, "is_active", True)),
+                "total": 0,
+                "open": 0,
+                "pending_assignment": 0,
+                "overdue": 0,
+                "active_officers": 0,
+            }
+
+    now_utc = datetime.now(timezone.utc)
+    for t in all_tickets:
+        cat = t.supervisor_queue_category or ""
+        if bool(t.pending_assignment) or t.assigned_to_user_id is None:
+            counts["pending"] += 1
+        if cat in ("UNCLASSIFIED", "LOW_CONFIDENCE", "AI_FAILURE", "INVALID_DEPARTMENT", "INACTIVE_DEPARTMENT"):
+            counts["unclassified"] += 1
+        if cat in ("DEPT_CONFLICT", "POLICY_CONFLICT", "CITIZEN_DISPUTE") or (
+            bool(t.has_conflict) and cat not in ("INCORRECT_ASSIGNMENT", "HANDOFF_LOOP", "NO_AVAILABLE_OFFICER", "E4_ESCALATION")
+        ):
+            counts["conflicts"] += 1
+        if cat == "INCORRECT_ASSIGNMENT":
+            counts["incorrect"] += 1
+        if cat == "HANDOFF_LOOP" or "loop" in (t.conflict_reason or "").lower():
+            counts["loops"] += 1
+        if cat == "NO_AVAILABLE_OFFICER":
+            counts["no_officer"] += 1
+        if int(t.escalation_level or 0) >= 1 or cat in ("E4_ESCALATION", "SLA_ESCALATION", "HANDOFF_LOOP") or bool(t.needs_human_attention):
+            counts["escalated"] += 1
+
+        did = (t.department_id or "").strip().upper() or "UNASSIGNED"
+        ds = dept_stats.setdefault(
+            did,
+            {
+                "department_id": did,
+                "department_name": t.department or did,
+                "is_active": True,
+                "total": 0,
+                "open": 0,
+                "pending_assignment": 0,
+                "overdue": 0,
+                "active_officers": 0,
+            },
+        )
+        ds["total"] += 1
+        if t.status in ("OPEN", "IN_PROGRESS", "HUMAN_REVIEW"):
+            ds["open"] += 1
+        if t.pending_assignment:
+            ds["pending_assignment"] += 1
+        if t.sla_deadline and t.status not in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+            dl = t.sla_deadline if t.sla_deadline.tzinfo is not None else t.sla_deadline.replace(tzinfo=timezone.utc)
+            if dl < now_utc:
+                ds["overdue"] += 1
+
+    officers = (
+        db.query(User)
+        .filter(User.role.in_(("DUTY_OFFICER", "OFFICER")), User.is_active == True, User.is_verified == True)  # noqa: E712
+        .all()
+    )
+    for o in officers:
+        od = (o.department_id or "").strip().upper()
+        if od in dept_stats:
+            dept_stats[od]["active_officers"] += 1
+
+    return {
+        "counts": counts,
+        "department_workload": sorted(dept_stats.values(), key=lambda x: (-x["pending_assignment"], -x["open"], x["department_id"])),
+        "global_supervisor_active": pick_global_supervisor(db) is not None,
+    }
+
+
+@app.get("/api/supervisor/assignment-history", tags=["Supervisor"])
+def list_assignment_history(
+    grievance_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    del user
+    q = db.query(AssignmentHistory)
+    if grievance_id:
+        q = q.filter(AssignmentHistory.grievance_id == grievance_id.strip())
+    total = q.count()
+    rows = (
+        q.order_by(AssignmentHistory.created_at.desc(), AssignmentHistory.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "total": total,
+        "items": [
+            AssignmentHistoryItem(
+                id=r.id,
+                grievance_id=r.grievance_id,
+                task_id=r.task_id,
+                event_type=r.event_type,
+                from_department_id=r.from_department_id,
+                to_department_id=r.to_department_id,
+                from_user_id=r.from_user_id,
+                to_user_id=r.to_user_id,
+                from_label=r.from_label,
+                to_label=r.to_label,
+                actor_user_id=r.actor_user_id,
+                actor_role=r.actor_role,
+                actor_label=r.actor_label,
+                reason=r.reason,
+                ai_suggested_department_id=r.ai_suggested_department_id,
+                ai_confidence=r.ai_confidence,
+                created_at=format_iso(r.created_at) or "",
+            ).model_dump()
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/admin/global-supervisor", tags=["Policy Admin"])
+def get_global_supervisor_status(
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Return active Global Supervisor, any legacy supervisors, pending unassigned count, and DB uniqueness status."""
+    del admin
+    sups = db.query(User).filter(User.role == "SUPERVISOR").order_by(User.is_active.desc(), User.id.asc()).all()
+    active_sups = [u for u in sups if bool(u.is_active)]
+    pending_count = (
+        db.query(func.count(GrievanceTicket.grievance_id))
+        .filter(
+            (GrievanceTicket.pending_assignment == True)  # noqa: E712
+            | ((GrievanceTicket.assigned_role == "SUPERVISOR") & (GrievanceTicket.assigned_to_user_id.is_(None)))
+        )
+        .scalar()
+        or 0
+    )
+    return {
+        "active_count": len(active_sups),
+        "needs_migration": len(active_sups) > 1 or any(bool(u.department_id) for u in active_sups),
+        "pending_complaints": int(pending_count),
+        "active_supervisor": (
+            {
+                "user_id": active_sups[0].id,
+                "name": active_sups[0].name,
+                "email": active_sups[0].email,
+                "department_id": active_sups[0].department_id,
+                "district": active_sups[0].district,
+                "is_active": bool(active_sups[0].is_active),
+                "mfa_enabled": bool(active_sups[0].mfa_enabled),
+            }
+            if len(active_sups) >= 1
+            else None
+        ),
+        "all_supervisors": [
+            {
+                "user_id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "department_id": u.department_id,
+                "taluka": u.taluka,
+                "district": u.district,
+                "is_active": bool(u.is_active),
+                "is_verified": bool(u.is_verified),
+            }
+            for u in sups
+        ],
+    }
+
+
+@app.post("/api/admin/users", status_code=status.HTTP_201_CREATED, tags=["Policy Admin"])
+def admin_create_user(
+    req: AdminCreateUserRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-controlled user creation enforcing Global Supervisor & mandatory Duty Officer department rules."""
+    email_norm = req.email.strip().lower()
+    if "@" not in email_norm:
+        raise HTTPException(status_code=422, detail="A valid email address is required.")
+    if db.query(User).filter(func.lower(User.email) == email_norm).first():
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    dept_id = None
+    taluka = (req.taluka or req.district or "Nanded").strip()
+    district = (req.district or admin.district or "Nanded").strip()
+
+    if req.role == "SUPERVISOR":
+        # Global Supervisor: department NOT required and always stored as NULL; only 1 active allowed.
+        dept_id = None
+        taluka = district
+        if db.query(User).filter(User.role == "SUPERVISOR", User.is_active == True).first():  # noqa: E712
+            raise HTTPException(
+                status_code=409,
+                detail="An active Global Supervisor already exists. Use Replace Global Supervisor instead.",
+            )
+    elif req.role == "DUTY_OFFICER":
+        dept_id = (req.department_id or "").strip().upper() or None
+        if not dept_id:
+            raise HTTPException(status_code=422, detail="Duty Officer requires a valid department_id.")
+        d_exists, d_active, _ = get_department_info(db, dept_id)
+        if not d_exists:
+            raise HTTPException(status_code=422, detail=f"Invalid department_id: {dept_id}")
+        if not d_active:
+            raise HTTPException(status_code=422, detail=f"Department {dept_id} is currently inactive.")
+    else:
+        dept_id = None
+        taluka = district
+
+    salt = generate_salt()
+    mfa_enc = encrypt_mfa_secret(req.mfa_secret) if req.mfa_secret else None
+    new_user = User(
+        role=req.role,
+        email=email_norm,
+        mobile_number=None,
+        name=req.name.strip(),
+        district=district,
+        department_id=dept_id,
+        taluka=taluka,
+        salt=salt,
+        password_hash=hash_secret(req.password, salt),
+        is_active=True,
+        is_verified=True,
+        mfa_enabled=bool(mfa_enc),
+        mfa_secret=mfa_enc,
+        session_version=1,
+        invited_by_user_id=admin.id,
+    )
+    db.add(new_user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Duplicate active Global Supervisor or email conflict prevented by database constraint.",
+        )
+    db.refresh(new_user)
+
+    _record_account_audit(
+        db,
+        "ADMIN_CREATED_USER",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        target_user_id=new_user.id,
+        detail=f"Created {new_user.role} (dept={new_user.department_id or 'GLOBAL'}).",
+    )
+    db.commit()
+    return {
+        "user_id": new_user.id,
+        "role": new_user.role,
+        "name": new_user.name,
+        "email": new_user.email,
+        "department_id": new_user.department_id,
+        "taluka": new_user.taluka,
+        "district": new_user.district,
+        "is_active": bool(new_user.is_active),
+    }
+
+
+@app.post("/api/admin/global-supervisor/replace", status_code=status.HTTP_200_OK, tags=["Policy Admin"])
+def replace_global_supervisor(
+    req: GlobalSupervisorReplaceRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Safely replace the active Global Supervisor without losing any pending complaints or history."""
+    email_norm = req.email.strip().lower()
+    if "@" not in email_norm:
+        raise HTTPException(status_code=422, detail="A valid email address is required.")
+    if db.query(User).filter(func.lower(User.email) == email_norm).first():
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    now = utcnow()
+    old_sups = db.query(User).filter(User.role == "SUPERVISOR", User.is_active == True).all()  # noqa: E712
+    old_ids = [s.id for s in old_sups]
+    old_labels = [s.email or s.name for s in old_sups]
+    for s in old_sups:
+        s.is_active = False
+        s.session_version = int(s.session_version or 1) + 1
+    # Flush deactivation FIRST so DB partial unique index permits inserting the new active supervisor atomically.
+    db.flush()
+
+    salt = generate_salt()
+    district = (req.district or admin.district or "Nanded").strip()
+    mfa_enc = encrypt_mfa_secret(req.mfa_secret) if req.mfa_secret else None
+    new_sup = User(
+        role="SUPERVISOR",
+        email=email_norm,
+        mobile_number=None,
+        name=req.name.strip(),
+        district=district,
+        department_id=None,
+        taluka=district,
+        salt=salt,
+        password_hash=hash_secret(req.password, salt),
+        is_active=True,
+        is_verified=True,
+        mfa_enabled=bool(mfa_enc),
+        mfa_secret=mfa_enc,
+        session_version=1,
+        invited_by_user_id=admin.id,
+    )
+    db.add(new_sup)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Concurrent Global Supervisor replacement detected; please retry.")
+
+    # Transfer ALL open/pending supervisor-owned complaints to the new Global Supervisor without losing history.
+    pending_tickets = (
+        db.query(GrievanceTicket)
+        .filter(
+            GrievanceTicket.status.notin_(["RESOLVED", "CLOSED", "AUTO_RESOLVED"]),
+            (
+                (GrievanceTicket.assigned_to_user_id.in_(old_ids) if old_ids else False)
+                | ((GrievanceTicket.assigned_role == "SUPERVISOR") & (GrievanceTicket.assigned_to_user_id.is_(None)))
+                | (GrievanceTicket.pending_assignment == True)  # noqa: E712
+            ),
+        )
+        .all()
+    )
+    transferred = 0
+    for tk in pending_tickets:
+        if tk.assigned_role == "SUPERVISOR" or tk.pending_assignment or (tk.assigned_to_user_id in old_ids):
+            prev_uid = tk.assigned_to_user_id
+            prev_lbl = tk.assigned_officer
+            tk.assigned_to_user_id = new_sup.id
+            tk.assigned_officer = new_sup.email or new_sup.name
+            tk.assigned_role = "SUPERVISOR"
+            tk.updated_at = now
+            record_assignment_history(
+                db,
+                grievance_id=tk.grievance_id,
+                event_type="SUPERVISOR_REPLACED",
+                from_department_id=tk.department_id,
+                to_department_id=tk.department_id,
+                from_user_id=prev_uid,
+                to_user_id=new_sup.id,
+                from_label=prev_lbl,
+                to_label=tk.assigned_officer,
+                actor_user_id=admin.id,
+                actor_role="POLICY_ADMIN",
+                actor_label=admin.email or admin.name,
+                reason=req.reason.strip(),
+                now=now,
+            )
+            transferred += 1
+
+    _record_account_audit(
+        db,
+        "GLOBAL_SUPERVISOR_REPLACED",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        target_user_id=new_sup.id,
+        detail=f"Replaced {old_labels or ['none']} with {new_sup.email}; transferred {transferred} open complaint(s). Reason: {req.reason.strip()}",
+    )
+    db.commit()
+    ensure_global_supervisor_unique_index()
+    return {
+        "new_supervisor_user_id": new_sup.id,
+        "email": new_sup.email,
+        "name": new_sup.name,
+        "deactivated_supervisor_ids": old_ids,
+        "transferred_complaints": transferred,
+    }
+
+
+@app.post("/api/admin/global-supervisor/migrate", tags=["Policy Admin"])
+def migrate_legacy_supervisors(
+    req: GlobalSupervisorMigrateRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Safely consolidate legacy department-specific supervisors into 1 Global Supervisor without deleting users or history."""
+    keep = db.query(User).filter(User.id == req.keep_user_id, User.role == "SUPERVISOR").first()
+    if not keep:
+        raise HTTPException(status_code=404, detail="Selected supervisor account not found.")
+
+    now = utcnow()
+    others = db.query(User).filter(User.role == "SUPERVISOR", User.id != keep.id, User.is_active == True).all()  # noqa: E712
+    other_ids = [o.id for o in others]
+    for o in others:
+        o.is_active = False
+        o.session_version = int(o.session_version or 1) + 1
+    db.flush()
+
+    keep.is_active = True
+    keep.is_verified = True
+    keep.department_id = None  # Clear legacy department scope -> Global Supervisor
+
+    # Reassign any open supervisor-assigned complaints from deactivated legacy supervisors.
+    transferred = 0
+    if other_ids:
+        tks = (
+            db.query(GrievanceTicket)
+            .filter(
+                GrievanceTicket.status.notin_(["RESOLVED", "CLOSED", "AUTO_RESOLVED"]),
+                GrievanceTicket.assigned_to_user_id.in_(other_ids),
+            )
+            .all()
+        )
+        for tk in tks:
+            prev_uid = tk.assigned_to_user_id
+            prev_lbl = tk.assigned_officer
+            tk.assigned_to_user_id = keep.id
+            tk.assigned_officer = keep.email or keep.name
+            tk.assigned_role = "SUPERVISOR"
+            tk.updated_at = now
+            record_assignment_history(
+                db,
+                grievance_id=tk.grievance_id,
+                event_type="SUPERVISOR_REPLACED",
+                from_department_id=tk.department_id,
+                to_department_id=tk.department_id,
+                from_user_id=prev_uid,
+                to_user_id=keep.id,
+                from_label=prev_lbl,
+                to_label=tk.assigned_officer,
+                actor_user_id=admin.id,
+                actor_role="POLICY_ADMIN",
+                actor_label=admin.email or admin.name,
+                reason=req.reason.strip(),
+                now=now,
+            )
+            transferred += 1
+
+    _record_account_audit(
+        db,
+        "GLOBAL_SUPERVISOR_MIGRATED",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        target_user_id=keep.id,
+        detail=f"Kept user #{keep.id} as Global Supervisor; deactivated {other_ids}; transferred {transferred} ticket(s).",
+    )
+    db.commit()
+    idx_ready = ensure_global_supervisor_unique_index()
+    return {
+        "kept_supervisor_user_id": keep.id,
+        "deactivated_supervisor_ids": other_ids,
+        "transferred_complaints": transferred,
+        "unique_index_active": idx_ready,
+    }
+
+
+@app.patch("/api/admin/departments/{department_id}/status", tags=["Policy Admin"])
+def set_department_status(
+    department_id: str,
+    req: DepartmentStatusRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    did = department_id.strip().upper()
+    rows = db.query(DepartmentDirectory).filter(DepartmentDirectory.department_id == did).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Department '{did}' not found.")
+    for r in rows:
+        r.is_active = bool(req.is_active)
+    _record_account_audit(
+        db,
+        "DEPARTMENT_STATUS_UPDATED",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        detail=f"Set department {did} is_active={req.is_active}. Reason: {req.reason}",
+    )
+    db.commit()
+    return {"department_id": did, "is_active": bool(req.is_active), "rows_updated": len(rows)}
 
 
 @app.patch("/api/officer/tickets/{grievance_id}", response_model=OfficerTicketUpdateResponse, tags=["Officer"])
@@ -4355,6 +5109,11 @@ def _get_active_policy_tables(db: Session):
     return snap.version_id, int(snap.version_num or 1), _deserialize_policy_tables(snap.snapshot_json)
 
 
+def _has_active_live_patches(db: Session) -> bool:
+    snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    return bool(snap and isinstance(snap.snapshot_json, dict) and snap.snapshot_json.get("_applied_patch_digests"))
+
+
 def _read_csv_part(upload: UploadFile) -> bytes:
     raw = upload.file.read(262145)
     if len(raw) > 262144:
@@ -4514,6 +5273,9 @@ def activate_policy_snapshot(
         tk.department_id = ev["dept"]
         tk.department = new_dept_name
         tk.sla_deadline = new_due
+        if new_due is not None and _utc_aware(new_due) < _utc_aware(now):
+            tk.sla_breach_risk = True
+            tk.sla_risk_reason = f"Recalculated SLA deadline ({format_iso(new_due)}) is already in the past after policy {vid} update."
         tk.missing_fields_json = ev["missing"]
         if ev["review"] and tk.status == "OPEN":
             tk.status = "HUMAN_REVIEW"
@@ -4553,8 +5315,254 @@ def activate_policy_snapshot(
         actor_label="POLICY_ADMIN",
         detail=f"Activated {vid} (digest={digest[:12]}...); re-evaluated {affected} open grievances.",
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_after = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == vid).first()
+        if existing_after and existing_after.content_digest == digest:
+            return {"active_version": vid, "noop": True, "affected_count": 0, "content_digest": digest}
+        raise HTTPException(
+            status_code=409,
+            detail=f"Concurrent policy update conflict on {vid}; active policy unchanged.",
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Policy migration failed for %s", vid)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database failure during policy migration; rolled back cleanly ({type(exc).__name__}).",
+        )
     return {"active_version": vid, "noop": False, "affected_count": affected, "content_digest": digest}
+
+
+@app.post("/api/admin/policy-versions/live-patch", tags=["Policy Admin"])
+def apply_live_policy_patch(
+    req: LivePolicyPatchRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Apply a live runtime policy/schema override without server restart or code change.
+
+    Atomically updates the active PolicySnapshot and re-evaluates only matching OPEN/IN_PROGRESS/HUMAN_REVIEW
+    grievances (preserving ID, original submission timestamp, evidence, and complete history).
+    """
+    import copy
+    import hashlib
+    import json
+    from app.extensions import policy as policy_mod
+
+    _ensure_v1_snapshot(db)
+    active_snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    if not active_snap or not active_snap.snapshot_json:
+        raise HTTPException(status_code=409, detail="No active policy snapshot available.")
+
+    # Require at least one actual mutation
+    if (
+        req.department_id is None
+        and req.sla_days is None
+        and req.require_review is None
+        and not req.add_required_fields
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Live patch must specify at least one of: department_id, sla_days, require_review, add_required_fields.",
+        )
+
+    snap_copy = copy.deepcopy(active_snap.snapshot_json)
+    depts = snap_copy.setdefault("departments", {})
+    fields = snap_copy.setdefault("fields", {})
+    cats = snap_copy.setdefault("categories", {})
+    local_rules = snap_copy.setdefault("local_rules", {})
+
+    if req.category_id not in cats:
+        raise HTTPException(status_code=422, detail=f"Unknown category_id: {req.category_id}")
+    if req.department_id is not None and req.department_id not in depts:
+        raise HTTPException(status_code=422, detail=f"Unknown department_id: {req.department_id}")
+
+    # Validate field constraints strictly before mutating anything
+    for fd in req.add_required_fields:
+        if fd.kind == "integer":
+            if not re.fullmatch(r"-?\d{1,9}\.\.-?\d{1,9}", fd.rule):
+                raise HTTPException(status_code=422, detail=f"Invalid integer range rule for '{fd.field_id}': {fd.rule}")
+            lo, hi = map(int, fd.rule.split(".."))
+            if lo > hi:
+                raise HTTPException(status_code=422, detail=f"Invalid integer range bounds for '{fd.field_id}': {fd.rule}")
+        elif fd.kind == "enum":
+            opts = [a.strip() for a in fd.rule.split("|") if a.strip()]
+            if len(opts) < 2 or len(opts) != len(set(opts)):
+                raise HTTPException(status_code=422, detail=f"Invalid enum rule for '{fd.field_id}': {fd.rule}")
+        elif fd.rule:
+            raise HTTPException(status_code=422, detail=f"Field '{fd.field_id}' ({fd.kind}) must not define a constraint rule.")
+
+    # Compute deterministic patch digest for idempotent duplicate-patch prevention
+    patch_payload = req.model_dump(mode="json")
+    patch_digest = hashlib.sha256(
+        json.dumps(patch_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    applied_digests = list(snap_copy.get("_applied_patch_digests") or [])
+    if patch_digest in applied_digests:
+        return {
+            "active_version": active_snap.version_id,
+            "noop": True,
+            "affected_count": 0,
+            "patch_digest": patch_digest,
+            "message": "Duplicate live policy patch ignored (already applied).",
+        }
+
+    # Apply new field definitions + category required fields
+    cat_entry = cats[req.category_id]
+    existing_req = list(cat_entry.get("required") or [])
+    for fd in req.add_required_fields:
+        fields[fd.field_id] = {"prompt": fd.prompt.strip(), "kind": fd.kind, "rule": fd.rule.strip()}
+        if fd.field_id not in existing_req:
+            existing_req.append(fd.field_id)
+    cat_entry["required"] = existing_req
+
+    # Apply location-specific local rule vs global category rule
+    taluka_clean = req.taluka.strip() if req.taluka else None
+    if taluka_clean:
+        lr_key = f"{req.category_id}|{taluka_clean}"
+        cur_lr = dict(local_rules.get(lr_key) or {
+            "dept": cat_entry.get("dept"),
+            "days": int(cat_entry.get("days") or 5),
+            "review": bool(cat_entry.get("sensitive") or cat_entry.get("hidden") or not cat_entry.get("auto_ok", True)),
+        })
+        if req.department_id is not None:
+            cur_lr["dept"] = req.department_id
+        if req.sla_days is not None:
+            cur_lr["days"] = int(req.sla_days)
+        if req.require_review is not None:
+            cur_lr["review"] = bool(req.require_review)
+        local_rules[lr_key] = cur_lr
+    else:
+        if req.department_id is not None:
+            cat_entry["dept"] = req.department_id
+        if req.sla_days is not None:
+            cat_entry["days"] = int(req.sla_days)
+        if req.require_review is not None:
+            if cat_entry.get("sensitive") or cat_entry.get("hidden"):
+                if not req.require_review:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Cannot disable mandatory review for a sensitive/protected category.",
+                    )
+            cat_entry["auto_ok"] = not bool(req.require_review)
+
+    applied_digests.append(patch_digest)
+    snap_copy["_applied_patch_digests"] = applied_digests
+    new_digest = hashlib.sha256(
+        json.dumps(snap_copy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    tables = _deserialize_policy_tables(snap_copy)
+    now = utcnow()
+    affected_cases: List[Dict[str, Any]] = []
+
+    try:
+        active_snap.snapshot_json = snap_copy
+        active_snap.content_digest = new_digest
+        active_snap.activated_by_user_id = admin.id
+        active_snap.activated_at = now
+
+        q = db.query(GrievanceTicket).filter(
+            GrievanceTicket.category_id == req.category_id,
+            GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
+        )
+        if taluka_clean:
+            q = q.filter(func.lower(GrievanceTicket.taluka) == taluka_clean.lower())
+        open_tickets = q.order_by(GrievanceTicket.grievance_id.asc()).all()
+
+        for tk in open_tickets:
+            old_dept = tk.department
+            old_due = tk.sla_deadline
+            submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)
+            ev = policy_mod.evaluate(
+                tables,
+                tk.category_id,
+                tk.taluka or "Nanded",
+                submitted_at,
+                dict(tk.answers_json or {}),
+            )
+            new_dept_name = tables[0][ev["dept"]]["name"] if ev["dept"] in tables[0] else old_dept
+            new_due = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
+            tk.policy_version = active_snap.version_id
+            tk.department_id = ev["dept"]
+            tk.department = new_dept_name
+            tk.sla_deadline = new_due
+            tk.missing_fields_json = ev["missing"]
+            past_due = bool(new_due is not None and _utc_aware(new_due) < _utc_aware(now))
+            if past_due:
+                tk.sla_breach_risk = True
+                tk.sla_risk_reason = f"Recalculated SLA deadline ({format_iso(new_due)}) is already in the past after live policy patch."
+            if ev["review"] and tk.status == "OPEN":
+                tk.status = "HUMAN_REVIEW"
+            tk.rev = int(tk.rev or 1) + 1
+            tk.updated_at = now
+
+            db.add(
+                PolicyImpactLog(
+                    grievance_id=tk.grievance_id,
+                    from_version=active_snap.version_id,
+                    to_version=active_snap.version_id,
+                    old_department=old_dept,
+                    new_department=new_dept_name,
+                    old_sla_deadline=old_due,
+                    new_sla_deadline=new_due,
+                    missing_fields_json=ev["missing"],
+                    review_required=bool(ev["review"]),
+                    created_at=now,
+                )
+            )
+            db.add(
+                AuditLog(
+                    grievance_id=tk.grievance_id,
+                    action_type="POLICY_REEVALUATED",
+                    actor="POLICY_ADMIN",
+                    model="policy-engine",
+                    confidence=1.0,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    reasoning=(
+                        f"Live policy patch applied ({req.reason}): dept={old_dept}->{new_dept_name}, "
+                        f"due={format_iso(new_due)}, missing={ev['missing']}, past_due={past_due}."
+                    ),
+                )
+            )
+            affected_cases.append({
+                "grievance_id": tk.grievance_id,
+                "department_id": tk.department_id,
+                "department": tk.department,
+                "sla_deadline": format_iso(tk.sla_deadline),
+                "missing_fields": list(tk.missing_fields_json or []),
+                "past_due": past_due,
+            })
+
+        _record_account_audit(
+            db,
+            "POLICY_LIVE_PATCH_APPLIED",
+            actor_user_id=admin.id,
+            actor_label="POLICY_ADMIN",
+            detail=f"Live patch on {req.category_id} (taluka={taluka_clean or 'ALL'}, digest={patch_digest[:12]}); migrated {len(affected_cases)} open cases.",
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Concurrent live policy patch conflict; active policy unchanged.")
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Live policy patch failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database failure during live policy patch; rolled back cleanly ({type(exc).__name__}).",
+        )
+
+    return {
+        "active_version": active_snap.version_id,
+        "noop": False,
+        "patch_digest": patch_digest,
+        "affected_count": len(affected_cases),
+        "affected_cases": affected_cases,
+    }
 
 
 @app.get("/api/admin/policy-versions/compare", tags=["Policy Admin"])
@@ -5149,13 +6157,12 @@ def officer_connectivity_overview(
         t for t in active
         if t.needs_human_attention or t.status == "HUMAN_REVIEW" or (t.priority or "").upper() in ("CRITICAL", "HIGH")
     ]
+    now_aware = _utc_aware(now) or datetime.now(timezone.utc)
     overdue = []
     for t in active:
-        dl = t.sla_deadline
-        if dl is not None:
-            dl_cmp = dl.replace(tzinfo=None) if (now.tzinfo is None and dl.tzinfo is not None) else dl
-            if dl_cmp < now:
-                overdue.append(t)
+        dl_aware = _utc_aware(t.sla_deadline)
+        if dl_aware is not None and dl_aware < now_aware:
+            overdue.append(t)
 
     recent_reminders = db.query(ReminderLog).order_by(ReminderLog.id.desc()).limit(25).all()
     recent_escalations = db.query(EscalationEvent).order_by(EscalationEvent.id.desc()).limit(25).all()

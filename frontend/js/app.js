@@ -956,11 +956,14 @@ async function showDetail(t) {
     <dt>Escalation</dt><dd id="detEscLevel">Level ${esc(t.escalation_level ?? 0)} (${esc(label(t.escalation_owner_role || "DUTY_OFFICER"))})</dd>
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
     ${officer ? `<dt>Assigned To</dt><dd id="detAssigned">${esc(t.assigned_officer || "Unassigned")} ${t.assigned_role ? `<span class="pa-chip">${esc(t.assigned_role)}</span>` : ""}</dd>` : ""}
-    ${officer && t.has_conflict ? `<dt>Conflict</dt><dd><span class="pa-chip pa-chip-rem">Conflict</span> ${esc(t.conflict_reason || "Supervisor review required")}</dd>` : ""}
+    ${officer && (t.ai_suggested_department || t.ai_suggested_department_id) ? `<dt>AI Suggestion</dt><dd id="detAiSug">${esc(t.ai_suggested_department || t.ai_suggested_department_id)} (${t.ai_confidence !== null && t.ai_confidence !== undefined ? `${Math.round(Number(t.ai_confidence) * 100)}%` : "N/A"})</dd>` : ""}
+    ${officer && t.has_conflict ? `<dt>Review Reason</dt><dd><span class="pa-chip pa-chip-rem">${esc(t.supervisor_queue_category || "Conflict")}</span> ${esc(t.conflict_reason || "Supervisor review required")}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
     <div id="supervisorAssignBox"></div>
+    <div id="dutyIncorrectBox"></div>
     <div id="missingFieldsBox"></div>
     <div id="linkedTasksBox"></div>
+    <div id="assignmentHistoryBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
@@ -989,35 +992,77 @@ async function showDetail(t) {
     const d = await api.detail(t.grievance_id);
     const supAssignBox = $("#supervisorAssignBox");
     const isReviewer = ["SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
+    const isDutyRole = ["DUTY_OFFICER", "OFFICER"].includes(session.user?.role);
+    const dutyIncBox = $("#dutyIncorrectBox");
+    if (dutyIncBox && isDutyRole && !done(d)) {
+      dutyIncBox.innerHTML = `<form id="reportIncorrectForm" class="ev-card" style="margin:.75rem 0">
+        <strong>Report Incorrect Assignment / Request Reassignment</strong>
+        <p class="muted" style="font-size:.82rem;margin:.2rem 0 .4rem">Send this complaint to the Global Supervisor for ownership review.</p>
+        <label>Reason (min 5 chars)<input type="text" name="reason" required minlength="5" placeholder="e.g. This is a drainage issue, not electrical."></label>
+        <button type="submit" class="ghost" style="color:var(--bad);border-color:#e3b3ae">Report Incorrect Assignment</button>
+      </form>`;
+      const rif = $("#reportIncorrectForm", dutyIncBox);
+      if (rif) onSubmit(rif, async fd => {
+        await api.reportIncorrectAssignment(t.grievance_id, fd.reason);
+        saved("Sent to Global Supervisor for reassignment review.");
+      });
+    }
+    const ahBox = $("#assignmentHistoryBox");
+    if (ahBox && officer && Array.isArray(d.assignment_history) && d.assignment_history.length) {
+      ahBox.innerHTML = `<h3 style="margin-top:1.25rem">Assignment History (${d.assignment_history.length})</h3>
+        <div class="pa-table-wrap"><table class="pa-table">
+          <thead><tr><th>When</th><th>Event</th><th>From → To</th><th>Actor</th><th>Reason</th></tr></thead>
+          <tbody>${d.assignment_history.map(h => `<tr>
+            <td class="pa-num">${date(h.created_at)}</td>
+            <td><span class="pa-chip">${esc(h.event_type)}</span></td>
+            <td>${esc(h.from_label || h.from_department_id || "—")} → <b>${esc(h.to_label || h.to_department_id || "—")}</b></td>
+            <td>${esc(h.actor_label || h.actor_role || "SYSTEM")}</td>
+            <td style="font-size:.82rem">${esc(h.reason || "")}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>`;
+    }
     if (supAssignBox && isReviewer) {
       try {
-        const doRes = await api.supervisorDutyOfficers(session.user?.role === "SENIOR_OFFICER" ? (d.department_id || t.department_id || "") : "", t.grievance_id);
-        const officers = doRes.duty_officers || [];
+        const [deptRes, doRes] = await Promise.all([
+          api.departments(true).catch(() => ({ departments: [] })),
+          api.supervisorDutyOfficers("", t.grievance_id)
+        ]);
+        const depts = deptRes.departments || [];
+        const allOfficers = doRes.duty_officers || [];
         const blockedIds = Array.isArray(d.blocked_duty_officer_ids) ? d.blocked_duty_officer_ids.map(Number) : [];
-        if (officers.length) {
-          supAssignBox.innerHTML = `<form id="supAssignForm" class="ev-card" style="margin:.75rem 0">
-            <strong>Assign to Duty Officer (${esc(d.department || t.department)})</strong>
-            ${blockedIds.length ? `<div class="muted" style="font-size:.82rem;margin-top:.2rem">Officers blocked after 5 failed E4 attempts cannot be reassigned to this ticket.</div>` : ""}
-            <div class="row" style="align-items:end;margin-top:.35rem">
-              <label style="flex:1;margin:0">Duty Officer<select name="duty_officer_user_id" required>
-                <option value="">Select duty officer…</option>
-                ${officers.map(o => {
-                  const isBlocked = Boolean(o.disabled_for_ticket) || blockedIds.includes(Number(o.user_id));
-                  const selAttr = (!isBlocked && Number(o.user_id) === Number(d.assigned_to_user_id)) ? "selected" : "";
-                  return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)${isBlocked ? " — Blocked (max E4 attempts)" : ""}</option>`;
-                }).join("")}
-              </select></label>
-              <button type="submit">Assign to Duty Officer</button>
-            </div>
-          </form>`;
-          const saf = $("#supAssignForm", supAssignBox);
-          if (saf) onSubmit(saf, async fd => {
-            await api.assignTicketToDutyOfficer(t.grievance_id, fd.duty_officer_user_id);
-            saved("Complaint assigned to Duty Officer.");
-          });
-        } else {
-          supAssignBox.innerHTML = `<p class="muted" style="font-size:.86rem">No active Duty Officers found in this department yet.</p>`;
-        }
+        const aliasMap = { D001: ["D001", "D021"], D021: ["D001", "D021"], D002: ["D002", "D022"], D022: ["D002", "D022"], D003: ["D003", "D023"], D023: ["D003", "D023"], D004: ["D004", "D026"], D026: ["D004", "D026"] };
+        const buildOpts = (deptId) => {
+          const dup = String(deptId || "").trim().toUpperCase();
+          const allow = aliasMap[dup] || [dup];
+          const matches = allOfficers.filter(o => allow.includes(String(o.department_id || "").toUpperCase()));
+          if (!matches.length) return `<option value="">No active Duty Officers in ${esc(dup || "department")}</option>`;
+          return `<option value="">Select duty officer…</option>` + matches.map(o => {
+            const isBlocked = Boolean(o.disabled_for_ticket) || blockedIds.includes(Number(o.user_id));
+            const selAttr = (!isBlocked && Number(o.user_id) === Number(d.assigned_to_user_id)) ? "selected" : "";
+            return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)${isBlocked ? " — Blocked (max E4 attempts)" : ""}</option>`;
+          }).join("");
+        };
+        const curDept = String(d.department_id || t.department_id || "").toUpperCase();
+        supAssignBox.innerHTML = `<form id="supAssignForm" class="ev-card" style="margin:.75rem 0">
+          <strong>Manual Assignment / Reassignment (Global Supervisor)</strong>
+          ${blockedIds.length ? `<div class="muted" style="font-size:.82rem;margin-top:.2rem">Officers blocked after 5 failed E4 attempts cannot be reassigned to this ticket.</div>` : ""}
+          <div class="row" style="align-items:end;margin-top:.35rem;flex-wrap:wrap">
+            <label style="flex:1;min-width:180px;margin:0">Department<select name="department_id" id="detSupDept" required>
+              ${depts.length ? depts.map(dp => `<option value="${esc(dp.department_id)}" ${!dp.is_active ? "disabled" : ""} ${dp.department_id === curDept ? "selected" : ""}>${esc(dp.department_id)} — ${esc(dp.department_name)}${dp.is_active ? "" : " (INACTIVE)"}</option>`).join("") : `<option value="${esc(curDept)}">${esc(curDept)}</option>`}
+            </select></label>
+            <label style="flex:1;min-width:200px;margin:0">Duty Officer<select name="duty_officer_user_id" id="detSupOfficer" required>${buildOpts(curDept)}</select></label>
+          </div>
+          <label style="margin-top:.4rem">Remarks / Reason<input type="text" name="note" placeholder="Assignment or conflict resolution reason"></label>
+          <button type="submit" style="margin-top:.4rem">Assign / Reassign</button>
+        </form>`;
+        const detDept = $("#detSupDept", supAssignBox);
+        const detOff = $("#detSupOfficer", supAssignBox);
+        if (detDept && detOff) detDept.onchange = () => { detOff.innerHTML = buildOpts(detDept.value); };
+        const saf = $("#supAssignForm", supAssignBox);
+        if (saf) onSubmit(saf, async fd => {
+          await api.assignTicketToDutyOfficer(t.grievance_id, fd.duty_officer_user_id, fd.note || "", fd.department_id || curDept, d.rev ?? null);
+          saved("Complaint assigned to Duty Officer.");
+        });
       } catch {
         supAssignBox.innerHTML = "";
       }
@@ -1141,6 +1186,27 @@ function policyAdminView() {
       <div id="pa-so-list" style="margin-top:1.25rem"><p class="muted">Loading senior officers…</p></div>
     </section>
     <section class="panel" style="margin-top:1.25rem">
+      <h2>Live Policy &amp; Schema Update (Instant — No Restart)</h2>
+      <p class="muted">Reassign a category's department, adjust SLA days, isolate by taluka, or add a required dynamic field at runtime. Open grievances keep their original ID, timestamp, evidence, and history.</p>
+      <form id="pa-live-patch">
+        <div class="row">
+          <label>Category ID<input name="category_id" required pattern="C[0-9]{3}" placeholder="e.g. C001" value="C001"></label>
+          <label>Taluka (optional — blank for all)<input name="taluka" placeholder="e.g. Nanded"></label>
+          <label>New Department ID (optional)<input name="department_id" pattern="D[0-9]{3}" placeholder="e.g. D003 or D021"></label>
+          <label>New SLA Days (optional)<input name="sla_days" type="number" min="1" max="3650" placeholder="e.g. 4"></label>
+        </div>
+        <div class="row">
+          <label>Add Required Field ID (optional)<input name="field_id" pattern="[a-z][a-z0-9_]{0,47}" placeholder="e.g. nearest_landmark"></label>
+          <label>Field Prompt<input name="field_prompt" placeholder="e.g. Nearest public landmark"></label>
+          <label>Field Type<select name="field_kind"><option value="text">text</option><option value="integer">integer</option><option value="boolean">boolean</option><option value="enum">enum</option></select></label>
+          <label>Constraint (for int/enum)<input name="field_rule" placeholder="e.g. 1..100 or a|b"></label>
+        </div>
+        <label>Reason for update<input name="reason" required minlength="3" value="Live runtime policy update"></label>
+        <button type="submit">Apply Live Policy Update</button>
+      </form>
+      <div id="pa-live-patch-result" style="margin-top:1rem"></div>
+    </section>
+    <section class="panel" style="margin-top:1.25rem">
       <h2>Upload, Validate &amp; Activate Snapshot</h2>
       <form id="pa-upload">
         <label>Target Version<select name="version_id" required><option value="V2">V2</option><option value="V3">V3</option><option value="V4">V4</option></select></label>
@@ -1177,6 +1243,45 @@ function policyAdminView() {
     <section class="panel" style="margin-top:1.25rem">
       <h2>Invalid Policy Rejection Logs</h2>
       <div id="pa-rejections"></div>
+    </section>
+    <section class="panel" id="pa-global-sup-section" style="margin-top:1.25rem">
+      <h2 style="margin-top:0">Global Supervisor &amp; Staff User Management</h2>
+      <p class="muted" style="margin-top:0">Single active <b>Global Supervisor</b> oversees all departments (no department required). <b>Duty Officers</b> must belong to a valid active department.</p>
+      <div id="pa-gs-status" style="margin-bottom:1rem"><p class="muted">Loading Global Supervisor status…</p></div>
+      <div class="off-split">
+        <form id="adminCreateUserForm" class="box" style="margin:0">
+          <h3 style="margin-top:0">Create Staff User</h3>
+          <label>Role<select name="role" id="adminCreateRole" required>
+            <option value="SUPERVISOR">Global Supervisor (All Departments — only 1 active)</option>
+            <option value="DUTY_OFFICER">Duty Officer (Department mandatory)</option>
+            <option value="SENIOR_OFFICER">Senior Officer (Escalation Owner)</option>
+            <option value="POLICY_ADMIN">Policy Admin</option>
+          </select></label>
+          <div id="adminGlobalSupBadge" class="conn-banner ok" style="margin:.45rem 0;font-size:.86rem">
+            <strong>Global Supervisor Role:</strong> Accesses all departments. Department selection is hidden &amp; cleared automatically. Only <b>1 active Global Supervisor</b> is allowed.
+          </div>
+          <label id="adminDeptWrap" hidden>Department (mandatory for Duty Officer)<select name="department_id" id="adminCreateDept">
+            <option value="">Select department…</option>
+            ${DEPARTMENT_POSTS.filter(d => d.department_id !== "ALL" && d.department_id !== "OTHER").map(d => `<option value="${esc(d.department_id)}">${esc(d.department_id)} — ${esc(d.department_name)}</option>`).join("")}
+          </select></label>
+          <label>Full Name<input name="name" required placeholder="e.g. Global Supervisor"></label>
+          <label>Official Email<input name="email" type="email" required placeholder="e.g. globalsup@nanded.gov.in"></label>
+          <label>Password (min 10 chars)<input name="password" type="password" required minlength="10"></label>
+          <button type="submit" style="margin-top:.5rem">Create User</button>
+          <div id="adminCreateUserResult" style="margin-top:.65rem"></div>
+        </form>
+        <form id="replaceGlobalSupForm" class="box" style="margin:0">
+          <h3 style="margin-top:0">Replace Active Global Supervisor</h3>
+          <p class="muted" style="font-size:.84rem;margin-top:0">Safely deactivates the current Global Supervisor and transfers all pending complaints &amp; history to the replacement with zero data loss.</p>
+          <label>Replacement Name<input name="name" required placeholder="New supervisor name"></label>
+          <label>Replacement Email<input name="email" type="email" required placeholder="new.globalsup@nanded.gov.in"></label>
+          <label>Password (min 10 chars)<input name="password" type="password" required minlength="10"></label>
+          <label>Replacement Reason<input name="reason" required minlength="3" placeholder="e.g. Planned rotation"></label>
+          <button type="submit" class="ghost" style="margin-top:.5rem">Replace Global Supervisor</button>
+          <div id="replaceGlobalSupResult" style="margin-top:.65rem"></div>
+        </form>
+      </div>
+      <div id="pa-gs-migrate" style="margin-top:1rem"></div>
     </section>
     <section class="panel" style="margin-top:1.25rem">
       <div class="row" style="justify-content:space-between;align-items:center">
@@ -1551,7 +1656,135 @@ function policyAdminView() {
   });
 
   refreshSeniorOfficers();
+  const refreshGlobalSup = async () => {
+    const sBox = $("#pa-gs-status");
+    const mBox = $("#pa-gs-migrate");
+    if (!sBox) return;
+    try {
+      const gs = await api.globalSupervisorStatus();
+      const act = gs.active_supervisor;
+      sBox.innerHTML = act
+        ? `<div class="conn-banner ok"><strong>Active Global Supervisor:</strong> ${esc(act.name)} (<code>${esc(act.email)}</code>) · Scope: <b>Global (All Departments)</b> · Pending complaints: <b>${esc(gs.pending_complaints)}</b></div>`
+        : `<div class="conn-banner" style="border-color:var(--warn);background:#fff9ec"><strong>No Active Global Supervisor!</strong> ${esc(gs.pending_complaints)} pending complaint(s) are safely preserved in the durable pending queue. Create a Global Supervisor below.</div>`;
+      if (mBox) {
+        if (gs.needs_migration) {
+          const allSups = (gs.all_supervisors || []).filter(u => u.is_active);
+          mBox.innerHTML = `<form id="pa-gs-migrate-form" class="conn-banner" style="border-color:var(--warn);background:#fff9ec">
+            <strong>Legacy Supervisor Migration Needed (${allSups.length} active supervisor(s) found)</strong>
+            <p class="muted" style="font-size:.84rem;margin:.25rem 0">Select which account to keep as the single Global Supervisor. Others are deactivated safely (no users or complaint history deleted).</p>
+            <div class="row" style="align-items:end;gap:.5rem">
+              <label style="flex:1;margin:0">Keep as Global Supervisor<select name="keep_user_id">${allSups.map(s => `<option value="${esc(s.user_id)}">${esc(s.name)} (${esc(s.email)} · legacy dept: ${esc(s.department_id || "none")})</option>`).join("")}</select></label>
+              <button type="submit">Consolidate to 1 Global Supervisor</button>
+            </div>
+          </form>`;
+          const mf = $("#pa-gs-migrate-form", mBox);
+          if (mf) onSubmit(mf, async fd => {
+            const res = await api.migrateGlobalSupervisor({ keep_user_id: Number(fd.keep_user_id), reason: "Admin UI consolidation to Global Supervisor" });
+            toast(`Migrated! Kept #${res.kept_supervisor_user_id}, deactivated ${res.deactivated_supervisor_ids.length}, transferred ${res.transferred_complaints} ticket(s).`);
+            refreshGlobalSup();
+          });
+        } else {
+          mBox.innerHTML = "";
+        }
+      }
+    } catch (err) {
+      sBox.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+    }
+  };
+  const roleSel = $("#adminCreateRole");
+  const deptWrap = $("#adminDeptWrap");
+  const deptSel = $("#adminCreateDept");
+  const gsBadge = $("#adminGlobalSupBadge");
+  const syncRoleFields = () => {
+    const r = roleSel?.value || "SUPERVISOR";
+    const needDept = r === "DUTY_OFFICER";
+    if (deptWrap) deptWrap.hidden = !needDept;
+    if (gsBadge) gsBadge.hidden = r !== "SUPERVISOR";
+    if (deptSel) {
+      deptSel.required = needDept;
+      deptSel.disabled = !needDept;
+      if (!needDept) deptSel.value = "";
+    }
+  };
+  if (roleSel) { roleSel.addEventListener("change", syncRoleFields); syncRoleFields(); }
+  const cuForm = $("#adminCreateUserForm");
+  if (cuForm) onSubmit(cuForm, async fd => {
+    const out = $("#adminCreateUserResult");
+    const roleVal = fd.role;
+    const payload = {
+      role: roleVal,
+      name: String(fd.name || "").trim(),
+      email: String(fd.email || "").trim().toLowerCase(),
+      password: fd.password
+    };
+    if (roleVal === "DUTY_OFFICER") {
+      payload.department_id = String(deptSel?.value || "").trim().toUpperCase();
+    }
+    try {
+      const res = await api.adminCreateUser(payload);
+      if (out) out.innerHTML = `<div class="conn-banner ok">Created <b>${esc(res.role)}</b>: ${esc(res.name)} (<code>${esc(res.email)}</code>${res.department_id ? ` · ${esc(res.department_id)}` : " · GLOBAL"}).</div>`;
+      cuForm.reset();
+      syncRoleFields();
+      toast(`Created ${res.role} account.`);
+      refreshGlobalSup();
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14">${esc(err.message)}</div>`;
+      throw err;
+    }
+  });
+  const repForm = $("#replaceGlobalSupForm");
+  if (repForm) onSubmit(repForm, async fd => {
+    const out = $("#replaceGlobalSupResult");
+    try {
+      const res = await api.replaceGlobalSupervisor({
+        name: String(fd.name || "").trim(),
+        email: String(fd.email || "").trim().toLowerCase(),
+        password: fd.password,
+        reason: String(fd.reason || "").trim()
+      });
+      if (out) out.innerHTML = `<div class="conn-banner ok">Replaced Global Supervisor! New ID #${esc(res.new_supervisor_user_id)} · Transferred <b>${esc(res.transferred_complaints)}</b> pending complaint(s).</div>`;
+      repForm.reset();
+      toast("Global Supervisor replaced safely.");
+      refreshGlobalSup();
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14">${esc(err.message)}</div>`;
+      throw err;
+    }
+  });
+  refreshGlobalSup();
   refresh();
+  const lpForm = $("#pa-live-patch");
+  if (lpForm) onSubmit(lpForm, async fd => {
+    const out = $("#pa-live-patch-result");
+    const payload = {
+      category_id: String(fd.category_id || "").trim().toUpperCase(),
+      reason: String(fd.reason || "Live runtime policy update").trim()
+    };
+    if (String(fd.taluka || "").trim()) payload.taluka = String(fd.taluka).trim();
+    if (String(fd.department_id || "").trim()) payload.department_id = String(fd.department_id).trim().toUpperCase();
+    if (String(fd.sla_days || "").trim()) payload.sla_days = parseInt(fd.sla_days, 10);
+    if (String(fd.field_id || "").trim()) {
+      payload.add_required_fields = [{
+        field_id: String(fd.field_id).trim(),
+        prompt: String(fd.field_prompt || fd.field_id).trim(),
+        kind: fd.field_kind || "text",
+        rule: String(fd.field_rule || "").trim()
+      }];
+    }
+    try {
+      const res = await api.policyLivePatch(payload);
+      if (out) {
+        out.innerHTML = res.noop
+          ? `<div class="conn-banner ok"><strong>Idempotent no-op:</strong> This exact live patch was already applied (0 duplicate updates).</div>`
+          : `<div class="conn-banner ok"><strong>Live patch applied!</strong> Active version: <code>${esc(res.active_version)}</code> · Migrated open cases: <b>${esc(res.affected_count)}</b>${(res.affected_cases || []).length ? `<br><span class="muted" style="font-size:.84rem">${res.affected_cases.map(c => `${esc(c.grievance_id)} → ${esc(c.department)} (missing: ${esc((c.missing_fields || []).join(", ") || "none")}${c.past_due ? ", PAST DUE" : ""})`).join(" · ")}</span>` : ""}</div>`;
+      }
+      toast(res.noop ? "Duplicate patch ignored." : `Live policy applied (${res.affected_count} case(s) migrated).`);
+      refresh();
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Rejected:</strong> ${esc(err.message)}</div>`;
+      throw err;
+    }
+  });
   const secBtn = $("#pa-sec-demo");
   if (secBtn) secBtn.onclick = () => busy(secBtn, async () => {
     const res = await api.runSecurityDemo();
@@ -1889,6 +2122,8 @@ function render() {
     `<button class="ghost" id="out">Sign out</button>`;
   $("#out").onclick = () => {
     session.user = null;
+    const tEl = $("#toast");
+    if (tEl) tEl.classList.remove("show");
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     location.hash = "";
     render();

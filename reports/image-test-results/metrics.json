@@ -1,0 +1,312 @@
+{
+  "total_pairs": 19,
+  "exact_verdict_matches": 18,
+  "tp": 12,
+  "fp": 1,
+  "tn": 6,
+  "fn": 0,
+  "accuracy_suspicious_vs_non": 0.9474,
+  "precision": 0.9231,
+  "recall": 1.0,
+  "inconclusive_human_review_rate": 0.2105,
+  "records": [
+    {
+      "test_id": "E4-T01",
+      "category": "A_genuine_repair",
+      "before_file": "E4-T01_before.jpg",
+      "after_file": "E4-T01_after.jpg",
+      "ground_truth": "GENUINE",
+      "expected": "PLAUSIBLE",
+      "actual": "PLAUSIBLE",
+      "difference_score": 0.0101,
+      "flags": [],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T02",
+      "category": "B_exact_identical",
+      "before_file": "E4-T02_before.jpg",
+      "after_file": "E4-T02_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0,
+      "flags": [
+        "IDENTICAL_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T03",
+      "category": "B_same_diff_filename",
+      "before_file": "E4-T03_before.jpg",
+      "after_file": "E4-T03_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0,
+      "flags": [
+        "IDENTICAL_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T04",
+      "category": "C_cropped_copy",
+      "before_file": "E4-T04_before.jpg",
+      "after_file": "E4-T04_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.1135,
+      "flags": [
+        "CROPPED_COPY_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T05",
+      "category": "D_resized_copy",
+      "before_file": "E4-T05_before.jpg",
+      "after_file": "E4-T05_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0019,
+      "flags": [
+        "NEAR_DUPLICATE_BEFORE_AFTER",
+        "NEAR_IDENTICAL_NO_CHANGE",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T06",
+      "category": "E_compressed_copy",
+      "before_file": "E4-T06_before.jpg",
+      "after_file": "E4-T06_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0141,
+      "flags": [
+        "NEAR_DUPLICATE_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T07",
+      "category": "F_rotated_90_copy",
+      "before_file": "E4-T07_before.jpg",
+      "after_file": "E4-T07_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.1698,
+      "flags": [
+        "ROTATED_COPY_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T08",
+      "category": "G_brightness_adjusted",
+      "before_file": "E4-T08_before.jpg",
+      "after_file": "E4-T08_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.1722,
+      "flags": [
+        "NEAR_DUPLICATE_BEFORE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T09",
+      "category": "H_different_location_gps",
+      "before_file": "E4-T09_before.jpg",
+      "after_file": "E4-T09_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0118,
+      "flags": [
+        "GPS_PAIR_MISMATCH",
+        "GPS_TALUKA_MISMATCH",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T10",
+      "category": "I_same_loc_no_repair",
+      "before_file": "E4-T10_before.jpg",
+      "after_file": "E4-T10_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0,
+      "flags": [
+        "NEAR_DUPLICATE_BEFORE_AFTER",
+        "NEAR_IDENTICAL_NO_CHANGE",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T11",
+      "category": "J_partial_repair",
+      "before_file": "E4-T11_before.jpg",
+      "after_file": "E4-T11_after.jpg",
+      "ground_truth": "UNCERTAIN",
+      "expected": "NEEDS_MORE_EVIDENCE",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0044,
+      "flags": [
+        "NEAR_DUPLICATE_BEFORE_AFTER",
+        "MISSING_AFTER_TIMESTAMP",
+        "MISSING_AFTER_GPS",
+        "LANDMARK_UNCONFIRMED",
+        "MISSING_CAPTURE_TIME",
+        "MISSING_GPS_HUMAN_CHECK"
+      ],
+      "pass": false
+    },
+    {
+      "test_id": "E4-T12",
+      "category": "K_unrelated_scene",
+      "before_file": "E4-T12_before.jpg",
+      "after_file": "E4-T12_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.2973,
+      "flags": [
+        "UNRELATED_SCENE_MISMATCH",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T13",
+      "category": "L_blurry_image",
+      "before_file": "E4-T13_before.jpg",
+      "after_file": "E4-T13_after.jpg",
+      "ground_truth": "UNCERTAIN",
+      "expected": "NEEDS_MORE_EVIDENCE",
+      "actual": "NEEDS_MORE_EVIDENCE",
+      "difference_score": 0.0248,
+      "flags": [
+        "AFTER_BLURRY",
+        "MISSING_AFTER_TIMESTAMP",
+        "MISSING_AFTER_GPS",
+        "LANDMARK_UNCONFIRMED",
+        "MISSING_CAPTURE_TIME",
+        "MISSING_GPS_HUMAN_CHECK"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T14",
+      "category": "L_very_dark_image",
+      "before_file": "E4-T14_before.jpg",
+      "after_file": "E4-T14_after.jpg",
+      "ground_truth": "UNCERTAIN",
+      "expected": "NEEDS_MORE_EVIDENCE",
+      "actual": "NEEDS_MORE_EVIDENCE",
+      "difference_score": 0.4165,
+      "flags": [
+        "AFTER_BLURRY",
+        "AFTER_VERY_DARK",
+        "MISSING_AFTER_TIMESTAMP",
+        "MISSING_AFTER_GPS",
+        "LANDMARK_UNCONFIRMED",
+        "MISSING_CAPTURE_TIME",
+        "MISSING_GPS_HUMAN_CHECK"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T15",
+      "category": "M_missing_gps",
+      "before_file": "E4-T15_before.jpg",
+      "after_file": "E4-T15_after.jpg",
+      "ground_truth": "UNCERTAIN",
+      "expected": "NEEDS_MORE_EVIDENCE",
+      "actual": "NEEDS_MORE_EVIDENCE",
+      "difference_score": 0.0077,
+      "flags": [
+        "MISSING_AFTER_GPS",
+        "LANDMARK_UNCONFIRMED",
+        "MISSING_GPS_HUMAN_CHECK"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T16",
+      "category": "M_missing_timestamp",
+      "before_file": "E4-T16_before.jpg",
+      "after_file": "E4-T16_after.jpg",
+      "ground_truth": "UNCERTAIN",
+      "expected": "NEEDS_MORE_EVIDENCE",
+      "actual": "NEEDS_MORE_EVIDENCE",
+      "difference_score": 0.0114,
+      "flags": [
+        "MISSING_AFTER_TIMESTAMP",
+        "LANDMARK_UNCONFIRMED",
+        "MISSING_CAPTURE_TIME"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T18",
+      "category": "N_reversed_timestamp",
+      "before_file": "E4-T18_before.jpg",
+      "after_file": "E4-T18_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.0107,
+      "flags": [
+        "AFTER_BEFORE_TIME_REVERSED",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T26a",
+      "category": "O_cross_ticket_seed",
+      "before_file": "E4-T26a_before.jpg",
+      "after_file": "E4-T26a_after.jpg",
+      "ground_truth": "GENUINE",
+      "expected": "PLAUSIBLE",
+      "actual": "PLAUSIBLE",
+      "difference_score": 0.0111,
+      "flags": [],
+      "pass": true
+    },
+    {
+      "test_id": "E4-T26",
+      "category": "O_cross_ticket_reuse",
+      "before_file": "E4-T26_before.jpg",
+      "after_file": "E4-T26_after.jpg",
+      "ground_truth": "SUSPICIOUS",
+      "expected": "SUSPICIOUS",
+      "actual": "SUSPICIOUS",
+      "difference_score": 0.1396,
+      "flags": [
+        "PERCEPTUAL_REUSE_AFTER",
+        "EXACT_REUSE_AFTER",
+        "LANDMARK_UNCONFIRMED"
+      ],
+      "pass": true
+    }
+  ]
+}

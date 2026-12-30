@@ -98,7 +98,7 @@ IS_SQLITE = DATABASE_URL.startswith("sqlite:")
 
 _engine_kwargs: dict = {"future": True}
 if IS_SQLITE:
-    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+    _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
 else:
     _engine_kwargs.update(
         pool_pre_ping=True,
@@ -187,6 +187,7 @@ class DepartmentDirectory(Base):
     contact_email = Column(String, nullable=True)
     whatsapp_channel = Column(String, nullable=True)
     mock_webhook_url = Column(String, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
 
 
 class GrievanceTicket(Base):
@@ -268,6 +269,14 @@ class GrievanceTicket(Base):
     translated_complaint_text = Column(Text, nullable=True)
     translation_status = Column(String(32), nullable=False, default="NOT_NEEDED")
     translation_provider = Column(String(64), nullable=False, default="none")
+
+    # Global Supervisor & Intelligent Routing metadata
+    ai_suggested_department = Column(String(255), nullable=True)
+    ai_suggested_department_id = Column(String(32), nullable=True)
+    ai_confidence = Column(Float, nullable=True)
+    supervisor_queue_category = Column(String(48), nullable=True, index=True)
+    routing_source = Column(String(48), nullable=True)
+    pending_assignment = Column(Boolean, nullable=False, default=False, index=True)
 
 
 class RagCase(Base):
@@ -795,6 +804,29 @@ class SecurityEvent(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class AssignmentHistory(Base):
+    """Immutable audit trail of all auto, manual, conflict, replacement & escalation assignments."""
+
+    __tablename__ = "assignment_history"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    task_id = Column(String(64), nullable=True, index=True)
+    event_type = Column(String(48), nullable=False, index=True)
+    from_department_id = Column(String(32), nullable=True)
+    to_department_id = Column(String(32), nullable=True)
+    from_user_id = Column(Integer, nullable=True)
+    to_user_id = Column(Integer, nullable=True)
+    from_label = Column(String(255), nullable=True)
+    to_label = Column(String(255), nullable=True)
+    actor_user_id = Column(Integer, nullable=True)
+    actor_role = Column(String(32), nullable=True)
+    actor_label = Column(String(255), nullable=True)
+    reason = Column(Text, nullable=True)
+    ai_suggested_department_id = Column(String(32), nullable=True)
+    ai_confidence = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -1012,6 +1044,12 @@ def _ensure_grievance_columns() -> None:
         ("max_evidence_attempts", "INTEGER NOT NULL DEFAULT 5"),
         ("evidence_locked_for_user_id", "INTEGER"),
         ("blocked_duty_officer_ids", "JSON" if not IS_SQLITE else "TEXT"),
+        ("ai_suggested_department", "VARCHAR(255)"),
+        ("ai_suggested_department_id", "VARCHAR(32)"),
+        ("ai_confidence", "FLOAT" if not IS_SQLITE else "REAL"),
+        ("supervisor_queue_category", "VARCHAR(48)"),
+        ("routing_source", "VARCHAR(48)"),
+        ("pending_assignment", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:
@@ -1025,12 +1063,53 @@ def _ensure_grievance_columns() -> None:
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_sup_queue_cat ON grievances (supervisor_queue_category)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_pending_assignment ON grievances (pending_assignment)"))
         else:
             for col_name, col_type in col_defs:
                 conn.execute(text(f"ALTER TABLE grievances ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_sup_queue_cat ON grievances (supervisor_queue_category)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_pending_assignment ON grievances (pending_assignment)"))
+
+
+def _ensure_department_columns() -> None:
+    """Safely add `is_active` column to `department_directory`."""
+    col_type = "BOOLEAN NOT NULL DEFAULT FALSE" if False else ("BOOLEAN NOT NULL DEFAULT 1" if IS_SQLITE else "BOOLEAN NOT NULL DEFAULT TRUE")
+    with engine.begin() as conn:
+        if IS_SQLITE:
+            existing = {row[1] for row in conn.execute(text("PRAGMA table_info(department_directory)")).fetchall()}
+            if "is_active" not in existing:
+                conn.execute(text(f"ALTER TABLE department_directory ADD COLUMN is_active {col_type}"))
+        else:
+            conn.execute(text(f"ALTER TABLE department_directory ADD COLUMN IF NOT EXISTS is_active {col_type}"))
+
+
+def ensure_global_supervisor_unique_index() -> bool:
+    """Enforce DB-level single active global SUPERVISOR partial unique index.
+
+    Returns True if the unique index is in place, False if >1 active supervisors
+    already exist (requiring safe Admin-controlled migration first).
+    """
+    active_cond = "role = 'SUPERVISOR' AND is_active = 1" if IS_SQLITE else "role = 'SUPERVISOR' AND is_active = TRUE"
+    with engine.begin() as conn:
+        count = conn.execute(text(f"SELECT COUNT(*) FROM users WHERE {active_cond}")).scalar() or 0
+        if count > 1:
+            logger.warning(
+                "Found %d active SUPERVISOR accounts; skipping unique index creation until Admin runs "
+                "/api/admin/global-supervisor/migrate so no user or complaint history is lost.",
+                count,
+            )
+            return False
+        conn.execute(
+            text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS uq_single_active_global_supervisor "
+                f"ON users (role) WHERE {active_cond}"
+            )
+        )
+        return True
 
 
 def _ensure_draft_columns() -> None:
@@ -1274,12 +1353,18 @@ def _ensure_evidence_columns() -> None:
 
 
 def _run_schema_and_seed() -> None:
+    if IS_SQLITE:
+        with engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA busy_timeout=30000"))
     Base.metadata.create_all(bind=engine)
     _ensure_user_columns()
+    _ensure_department_columns()
     _ensure_grievance_columns()
     _ensure_draft_columns()
     _ensure_task_columns()
     _ensure_evidence_columns()
+    ensure_global_supervisor_unique_index()
     data_dir = resolve_data_dir()
     db = SessionLocal()
     try:

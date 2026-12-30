@@ -12,8 +12,8 @@ const ROLE_MATRIX = {
   },
   supervisor: {
     key: "supervisor",
-    label: "Supervisor",
-    requires_department: true
+    label: "Global Supervisor",
+    requires_department: false
   },
   senior_officer: {
     key: "senior_officer",

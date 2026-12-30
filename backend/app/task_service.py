@@ -455,12 +455,27 @@ def transfer_task(
             )
             if parent_ticket:
                 parent_ticket.has_conflict = True
+                parent_ticket.supervisor_queue_category = "HANDOFF_LOOP"
                 loop_msg = f"Hand-off loop detected on task {task.task_id} ({' -> '.join(depts_involved)})"
                 parts = [p.strip() for p in (parent_ticket.conflict_reason or "").split(";") if p.strip()]
                 if loop_msg.lower() not in {p.lower() for p in parts}:
                     parts.append(loop_msg)
                 parent_ticket.conflict_reason = "; ".join(parts)
                 parent_ticket.updated_at = now
+                try:
+                    from app.routing_service import pick_global_supervisor
+                    gs = pick_global_supervisor(db)
+                    if gs and gs.id != senior_id:
+                        create_notification(
+                            db=db,
+                            user_id=gs.id,
+                            grievance_id=task.grievance_id,
+                            notif_type="HANDOFF_LOOP",
+                            title=f"Hand-off Loop Alert: {task.task_id}",
+                            message=escalation_row.reason_detail,
+                        )
+                except Exception:
+                    pass
             log_ai_action(
                 db=db,
                 grievance_id=task.grievance_id,
@@ -1206,6 +1221,16 @@ def auto_create_multi_dept_tasks(db: Session, ticket: GrievanceTicket) -> List[D
     for idx, spec in enumerate(specs, start=1):
         did, dname = resolve_department(db, spec["department_id"])
         tid = f"{ticket.grievance_id}-T{idx}"
+        assigned_uid = None
+        assigned_label = f"{dname} Duty Queue"
+        try:
+            from app.routing_service import pick_least_loaded_duty_officer
+            matched_officer = pick_least_loaded_duty_officer(db, did, ticket.taluka)
+            if matched_officer is not None:
+                assigned_uid = matched_officer.id
+                assigned_label = matched_officer.name or matched_officer.email or f"user-{matched_officer.id}"
+        except Exception:
+            pass
         task = DepartmentTask(
             task_id=tid,
             grievance_id=ticket.grievance_id,
@@ -1214,7 +1239,8 @@ def auto_create_multi_dept_tasks(db: Session, ticket: GrievanceTicket) -> List[D
             description=spec["description"],
             department_id=did,
             department_name=dname,
-            assigned_officer_name=f"{dname} Duty Queue",
+            assigned_officer_id=assigned_uid,
+            assigned_officer_name=assigned_label,
             priority=spec["priority"],
             is_mandatory=True,
             status="READY",

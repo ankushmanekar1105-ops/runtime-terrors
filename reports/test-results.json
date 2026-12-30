@@ -1,0 +1,42 @@
+{
+  "generated_at": "2026-12-31T03:02:00+05:30",
+  "scope": "E1-E5 + Cross-Extension Integration (E6/E7 preserved untouched)",
+  "command": "pytest tests/test_policy_lifecycle.py tests/test_ext02_security.py tests/test_ext02_hackfusion_security.py tests/test_ext03_tasks.py tests/test_evidence_verification.py tests/test_ext05_connectivity.py tests/test_api_contract.py tests/test_e1_to_e5_comprehensive.py -v --tb=short",
+  "pytest_summary": {
+    "total": 48,
+    "passed": 48,
+    "failed": 0,
+    "warnings": 6,
+    "duration_seconds": 341.82,
+    "log_file": "reports/logs/full_suite_run2.log"
+  },
+  "js_syntax_check": "ALL_JS_OK",
+  "blocked_tooling": [
+    {
+      "area": "Automated Playwright browser UI screenshots",
+      "reason": "playwright not installed in workspace Python/Node environment; Chrome remote debugging unavailable"
+    }
+  ],
+  "by_extension": {
+    "E1": { "total": 4, "passed": 4, "failed": 0, "pass_pct": 100.0 },
+    "E2": { "total": 17, "passed": 17, "failed": 0, "pass_pct": 100.0 },
+    "E3": { "total": 5, "passed": 5, "failed": 0, "pass_pct": 100.0 },
+    "E4": { "total": 16, "passed": 16, "failed": 0, "pass_pct": 100.0 },
+    "E5": { "total": 5, "passed": 5, "failed": 0, "pass_pct": 100.0 },
+    "Integration": { "total": 1, "passed": 1, "failed": 0, "pass_pct": 100.0 }
+  },
+  "e4_image_benchmark_ref": "reports/image-test-results/metrics.json",
+  "e4_image_benchmark": {
+    "total_pairs": 19,
+    "exact_verdict_matches": 18,
+    "tp": 12,
+    "fp": 1,
+    "tn": 6,
+    "fn": 0,
+    "accuracy": 0.9474,
+    "precision": 0.9231,
+    "recall": 1.0,
+    "inconclusive_human_review_rate": 0.2105
+  },
+  "bugs_discovered_and_fixed": 10
+}

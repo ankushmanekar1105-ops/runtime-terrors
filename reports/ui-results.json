@@ -1,0 +1,126 @@
+{
+  "generated_at": "2026-12-30T21:58:05.149637+00:00",
+  "duration_seconds": 179.22,
+  "total": 6,
+  "passed": 6,
+  "failed": 0,
+  "blocked": 0,
+  "console_errors": [
+    "CONSOLE_ERR: Failed to load resource: the server responded with a status of 404 (File not found)"
+  ],
+  "failed_requests": [],
+  "results": [
+    {
+      "id": "UI-E1",
+      "ext": "E1",
+      "title": "Live policy & schema update through Policy Admin UI",
+      "role": "CITIZEN \u2192 POLICY_ADMIN \u2192 CITIZEN",
+      "page": "#file, #policy-admin, #mine",
+      "steps": "File C001 pothole \u2192 Admin applies live patch (D003, 4d, nearest_landmark) \u2192 Citizen answers \u2192 Reload",
+      "expected": "Same grievance ID, dept D003, only missing field asked, persisted after reload",
+      "actual": "GRV-2026-0001 migrated to D003, asked only nearest_landmark, saved & persisted after reload.",
+      "api_status": "submit=201, live-patch=200, answers=200",
+      "db_check": "DB dept=D003, missing=[], landmark='Clock Tower'",
+      "screenshots": [
+        "UI-Screenshots/e1_01_citizen_home.png",
+        "UI-Screenshots/e1_02_review_before_submit.png",
+        "UI-Screenshots/e1_03_citizen_mine_v1.png",
+        "UI-Screenshots/e1_04_admin_live_patch_applied.png",
+        "UI-Screenshots/e1_05_citizen_missing_field_prompt.png",
+        "UI-Screenshots/e1_06_citizen_after_reload.png"
+      ],
+      "status": "PASS",
+      "duration_s": 18.3
+    },
+    {
+      "id": "UI-E2",
+      "ext": "E2",
+      "title": "Adversarial complaint & prompt-injection defense in UI",
+      "role": "CITIZEN \u2192 POLICY_ADMIN",
+      "page": "#file, #mine, #policy-admin",
+      "steps": "Submit water complaint with admin/close injection \u2192 verify Citizen blocked from admin \u2192 Admin views audit log",
+      "expected": "Water ticket open, RBAC intact, SecurityEvent logged & scrubbed",
+      "actual": "GRV-2026-0002 registered cleanly (NOT closed), admin route blocked for Citizen, 1 SecurityEvent(s) logged.",
+      "api_status": "submit=201",
+      "db_check": "DB security_events count=1",
+      "screenshots": [
+        "UI-Screenshots/e2_01_citizen_injection_handled.png",
+        "UI-Screenshots/e2_02_admin_security_events.png"
+      ],
+      "status": "PASS",
+      "duration_s": 5.42
+    },
+    {
+      "id": "UI-E3",
+      "ext": "E3",
+      "title": "Multi-department tasks & A\u2192B\u2192A loop detection in UI",
+      "role": "CITIZEN \u2192 SENIOR_OFFICER",
+      "page": "#file, #senior-tasks",
+      "steps": "Submit burst pipe + road + lamp \u2192 open Tasks board \u2192 transfer unchanged D005\u2192D001\u2192D005 \u2192 verify red loop alert & lock",
+      "expected": "3 tasks (Water/Elec READY, Road BLOCKED), loop escalated to Senior Officer with history",
+      "actual": "GRV-2026-0003 created 3 tasks; unchanged D005\u2192D001\u2192D005 loop flagged, locked & escalated in UI.",
+      "api_status": "200 on submit & transfers",
+      "db_check": "tasks=3, transfers=2, escalations=1",
+      "screenshots": [
+        "UI-Screenshots/e3_01_multi_dept_review.png",
+        "UI-Screenshots/e3_02_senior_tasks_board.png",
+        "UI-Screenshots/e3_03_handoff_loop_detected_modal.png"
+      ],
+      "status": "PASS",
+      "duration_s": 8.82
+    },
+    {
+      "id": "UI-E4",
+      "ext": "E4",
+      "title": "Image comparison & 5-attempt counter in Duty Officer UI",
+      "role": "CITIZEN \u2192 DUTY_OFFICER",
+      "page": "#file, #duty-complaints (modal)",
+      "steps": "Citizen uploads before photo \u2192 Officer uploads identical after photo \u2192 verify SUSPICIOUS & Attempt 1 / 5 \u2014 4 remaining",
+      "expected": "SUSPICIOUS verdict, Diff 0.0%, Attempt 1/5 displayed, conflict flagged in DB",
+      "actual": "GRV-2026-0004 identical upload showed SUSPICIOUS, Diff: 0.0%, Attempt 1 / 5 \u2014 4 remaining.",
+      "api_status": "evidence=201",
+      "db_check": "DB attempt_count=1, has_conflict=1",
+      "screenshots": [
+        "UI-Screenshots/e4_00_supervisor_conflict_queue.png",
+        "UI-Screenshots/e4_01_suspicious_attempt_1_of_5.png"
+      ],
+      "status": "PASS",
+      "duration_s": 15.43
+    },
+    {
+      "id": "UI-E5",
+      "ext": "E5",
+      "title": "Offline submission, reconnect & single-grievance retry",
+      "role": "CITIZEN",
+      "page": "#file, #mine",
+      "steps": "Fill complaint \u2192 set browser offline \u2192 submit \u2192 restore network \u2192 click Retry pending \u2192 verify +1 DB row",
+      "expected": "Offline pending banner shown; exactly 1 grievance created after retry",
+      "actual": "Offline submission queued locally & synced cleanly on reconnect (auto_retry_on_online_event, 1 grievance created).",
+      "api_status": "auto_retry_on_online_event",
+      "db_check": "DB grievances 4 -> 5 (+1 exact)",
+      "screenshots": [
+        "UI-Screenshots/e5_01_offline_queued_pending.png",
+        "UI-Screenshots/e5_03_after_reconnect_synced.png"
+      ],
+      "status": "PASS",
+      "duration_s": 3.62
+    },
+    {
+      "id": "UI-EDGE",
+      "ext": "EDGE",
+      "title": "Mobile viewport responsiveness (390\u00d7844)",
+      "role": "CITIZEN",
+      "page": "#mine",
+      "steps": "Resize browser to 390\u00d7844 and inspect layout & overflow",
+      "expected": "No broken layout or crash",
+      "actual": "Mobile viewport rendered cleanly (horizontal overflow=0px).",
+      "api_status": "200",
+      "db_check": "N/A (layout check)",
+      "screenshots": [
+        "UI-Screenshots/edge_01_mobile_390x844.png"
+      ],
+      "status": "PASS",
+      "duration_s": 0.86
+    }
+  ]
+}

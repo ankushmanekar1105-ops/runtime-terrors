@@ -51,12 +51,13 @@ def _bundle(z: zipfile.ZipFile, v: int, bad_master: str | None = None) -> list[b
 
 @pytest.mark.skipif(Config is None, reason="alembic package not installed in this venv")
 def test_single_backend_frontend_engine_and_migration_chain():
-    # Single Alembic head descending linearly 0001 -> ... -> 0006
+    # Single Alembic head descending linearly 0001 -> ... -> 0008
     cfg = Config(str(ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "backend" / "alembic"))
     sd = ScriptDirectory.from_config(cfg)
-    assert sd.get_heads() == ["0007_complaint_translation"]
+    assert sd.get_heads() == ["0008_global_supervisor_routing"]
     assert [r.revision for r in sd.walk_revisions()] == [
+        "0008_global_supervisor_routing",
         "0007_complaint_translation",
         "0006_hf_unified_consolidation",
         "0005_widen_mfa_secret",

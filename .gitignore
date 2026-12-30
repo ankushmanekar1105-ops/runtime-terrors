@@ -65,3 +65,10 @@ coverage/
 *.tgz
 .cache/
 .parcel-cache/
+
+# Submission unrelated/temp local artifacts
+Runtime_Terrors/**/.env
+Runtime_Terrors/**/*.db
+Runtime_Terrors/**/venv/
+Runtime_Terrors/**/node_modules/
+Runtime_Terrors/**/__pycache__/

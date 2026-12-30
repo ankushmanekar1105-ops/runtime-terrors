@@ -279,9 +279,10 @@ def send_single_reminder(
     ticket: GrievanceTicket,
     interval_hours: int,
     custom_message: Optional[str] = None,
+    sent_at: Optional[datetime] = None,
 ) -> ReminderLog:
     """Send an in-app reminder notification and persist a ReminderLog row."""
-    now = utcnow()
+    now = sent_at or utcnow()
     next_num = int(ticket.reminder_count or 0) + 1
     msg = mask_pii(
         custom_message
@@ -415,7 +416,7 @@ def run_reminder_and_escalation_sweep(
             total_silent_h = (effective_now - req_dt).total_seconds() / 3600.0
 
             if since_last_h >= interval_h and int(ticket.reminder_count or 0) < max_reminders:
-                send_single_reminder(db, ticket, interval_h)
+                send_single_reminder(db, ticket, interval_h, sent_at=effective_now)
                 reminders_sent.append(ticket.grievance_id)
 
             # Escalate silent urgent cases quickly; escalate general silent cases only after max reminders/threshold
