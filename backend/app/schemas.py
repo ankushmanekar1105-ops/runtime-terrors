@@ -146,6 +146,7 @@ class GrievanceSubmitRequest(BaseModel):
     suggested_sop: Optional[str] = None
     language: Optional[str] = "English"
     locality: str = "Unspecified"
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
     draft_id: Optional[str] = Field(default=None, max_length=64)
 
 
@@ -158,6 +159,9 @@ class GrievanceSubmitResponse(BaseModel):
     sla_deadline: Optional[str] = None
     created_at: str
     message: str
+    idempotency_key: Optional[str] = None
+    duplicate_prevented: bool = False
+    last_synced_at: Optional[str] = None
 
 
 class CitizenTicketItem(BaseModel):
@@ -172,6 +176,12 @@ class CitizenTicketItem(BaseModel):
     sla_deadline: Optional[str] = None
     resolution_notes: str = ""
     created_at: str
+    last_synced_at: Optional[str] = None
+    awaiting_citizen_reply: bool = False
+    reminder_count: int = 0
+    needs_human_attention: bool = False
+    escalation_reason: Optional[str] = None
+    citizen_display_status: str = "Submitted successfully"
 
 
 class CitizenTicketListResponse(BaseModel):
@@ -200,6 +210,14 @@ class OfficerTicketItem(BaseModel):
     created_at: str
     rag_indexed: bool = False
     sla_breach_risk: bool = False
+    awaiting_citizen_reply: bool = False
+    citizen_reply_requested_at: Optional[str] = None
+    last_citizen_response_at: Optional[str] = None
+    last_reminder_at: Optional[str] = None
+    reminder_count: int = 0
+    needs_human_attention: bool = False
+    escalation_reason: Optional[str] = None
+    last_synced_at: Optional[str] = None
 
 
 class OfficerTicketListResponse(BaseModel):
@@ -381,3 +399,84 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+
+
+# --- Extension 05: Silent Citizens & Poor Connectivity ---
+
+class DraftSaveRequest(BaseModel):
+    draft_id: Optional[str] = Field(default=None, max_length=64)
+    client_token: Optional[str] = Field(default=None, max_length=128)
+    language: str = Field(default="en", max_length=32)
+    taluka: str = Field(default="Nanded", max_length=100)
+    category_id: str = Field(default="", max_length=64)
+    custom_category: str = Field(default="", max_length=255)
+    area_type: str = Field(default="", max_length=32)
+    locality: str = Field(default="", max_length=255)
+    raw_text: str = Field(default="", max_length=5000)
+    answers_json: Dict[str, Any] = Field(default_factory=dict)
+    attachment_meta: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DraftItemResponse(BaseModel):
+    draft_id: str
+    language: str
+    taluka: str
+    category_id: str
+    custom_category: str
+    area_type: str
+    locality: str
+    raw_text: str
+    attachment_meta: Dict[str, Any] = Field(default_factory=dict)
+    status: str
+    rev: int = 1
+    attachment_ids: List[str] = Field(default_factory=list)
+    last_saved_at: str
+    created_at: str
+
+
+class FollowUpRequest(BaseModel):
+    message_type: Literal["INFO_REQUEST", "RESOLUTION_UPDATE"] = "INFO_REQUEST"
+    message_text: str = Field(..., min_length=3, max_length=2000)
+    requires_response: bool = True
+
+
+class CitizenReplyRequest(BaseModel):
+    message_text: str = Field(..., min_length=1, max_length=2000)
+
+
+class RemindRequest(BaseModel):
+    message: Optional[str] = Field(default=None, max_length=1000)
+
+
+class EscalateRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=1000)
+    reason_code: str = Field(default="MANUAL", max_length=48)
+
+
+class SweepRequest(BaseModel):
+    simulate_hours_forward: int = Field(default=0, ge=0, le=720)
+    reminder_interval_hours: Optional[int] = Field(default=None, ge=1, le=720)
+
+
+# --- Extension 06: Recurring Hotspots & Possible Root Causes ---
+
+HotspotInspectionStatus = Literal[
+    "PENDING_REVIEW", "APPROVED", "REJECTED", "MODIFIED", "ASSIGNED", "COMPLETED"
+]
+
+
+class HotspotAnalyzeRequest(BaseModel):
+    use_ai: bool = True
+
+
+class HotspotDemoRequest(BaseModel):
+    scope: Literal["DEMO_A", "DEMO_B", "BOTH"] = "BOTH"
+    use_ai: bool = True
+
+
+class HotspotReviewRequest(BaseModel):
+    inspection_status: HotspotInspectionStatus
+    assigned_inspector: Optional[str] = Field(default=None, max_length=255)
+    recommendation_text: Optional[str] = Field(default=None, max_length=2000)
+    inspection_findings: Optional[str] = Field(default=None, max_length=4000)
+    officer_notes: Optional[str] = Field(default=None, max_length=2000)
