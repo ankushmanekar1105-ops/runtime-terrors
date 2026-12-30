@@ -128,7 +128,13 @@ const api = {
   disableStaff: (userId, body) => post("staffDisable", body, userId),
   mine: async () => request(route("mine")),
   queue: async () => request(route("queue")),
-  supervisorDutyOfficers: async (departmentId = "") => request(route("supervisorDutyOfficers") + (departmentId ? `?department_id=${encodeURIComponent(departmentId)}` : "")),
+  supervisorDutyOfficers: async (departmentId = "", grievanceId = "") => {
+    const qs = new URLSearchParams();
+    if (departmentId) qs.set("department_id", departmentId);
+    if (grievanceId) qs.set("grievance_id", grievanceId);
+    const s = qs.toString();
+    return request(route("supervisorDutyOfficers") + (s ? `?${s}` : ""));
+  },
   assignTicketToDutyOfficer: (g, duty_officer_user_id, note = "") => post("supervisorAssign", { duty_officer_user_id: Number(duty_officer_user_id), note }, g),
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),

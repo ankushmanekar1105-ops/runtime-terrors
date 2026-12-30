@@ -210,6 +210,10 @@ class GrievanceTicket(Base):
     assigned_at = Column(DateTime(timezone=True), nullable=True)
     has_conflict = Column(Boolean, nullable=False, default=False, index=True)
     conflict_reason = Column(Text, nullable=True)
+    evidence_attempt_count = Column(Integer, nullable=False, default=0)
+    max_evidence_attempts = Column(Integer, nullable=False, default=5)
+    evidence_locked_for_user_id = Column(Integer, nullable=True)
+    blocked_duty_officer_ids = Column(JSON, default=list)
     taluka = Column(String, index=True)
     locality = Column(String, nullable=True)             # Default "Unspecified"
     urgency = Column(String, default="Medium")
@@ -257,6 +261,13 @@ class GrievanceTicket(Base):
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Automatic Complaint Translation to English
+    original_complaint_text = Column(Text, nullable=True)
+    original_language = Column(String(32), nullable=True)
+    translated_complaint_text = Column(Text, nullable=True)
+    translation_status = Column(String(32), nullable=False, default="NOT_NEEDED")
+    translation_provider = Column(String(64), nullable=False, default="none")
 
 
 class RagCase(Base):
@@ -988,10 +999,19 @@ def _ensure_grievance_columns() -> None:
         ("escalation_owner_role", "VARCHAR(32) NOT NULL DEFAULT 'DUTY_OFFICER'"),
         ("prior_sla_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
         ("assigned_to_user_id", "INTEGER"),
+        ("original_complaint_text", "TEXT"),
+        ("original_language", "VARCHAR(32)"),
+        ("translated_complaint_text", "TEXT"),
+        ("translation_status", "VARCHAR(32) NOT NULL DEFAULT 'NOT_NEEDED'"),
+        ("translation_provider", "VARCHAR(64) NOT NULL DEFAULT 'none'"),
         ("assigned_role", "VARCHAR(32)"),
         ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
         ("has_conflict", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
         ("conflict_reason", "TEXT"),
+        ("evidence_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_evidence_attempts", "INTEGER NOT NULL DEFAULT 5"),
+        ("evidence_locked_for_user_id", "INTEGER"),
+        ("blocked_duty_officer_ids", "JSON" if not IS_SQLITE else "TEXT"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:

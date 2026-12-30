@@ -399,6 +399,91 @@ def flag_ticket_conflict(
     return supervisor
 
 
+def get_blocked_duty_officer_ids(ticket: GrievanceTicket) -> List[int]:
+    """Return deduplicated list of duty officer user IDs blocked from handling this ticket."""
+    out: List[int] = []
+    raw = getattr(ticket, "blocked_duty_officer_ids", None)
+    if isinstance(raw, list):
+        for x in raw:
+            try:
+                ix = int(x)
+                if ix not in out:
+                    out.append(ix)
+            except (TypeError, ValueError):
+                continue
+    locked_uid = getattr(ticket, "evidence_locked_for_user_id", None)
+    if locked_uid is not None:
+        try:
+            ix = int(locked_uid)
+            if ix not in out:
+                out.append(ix)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def escalate_max_evidence_attempts(
+    db: Session,
+    ticket: GrievanceTicket,
+    offending_user: User,
+    *,
+    now: Optional[datetime] = None,
+) -> Optional[User]:
+    """Lock offending duty officer out of ticket after 5 suspicious E4 attempts and escalate to department supervisor."""
+    ts = now or utcnow()
+    blocked = get_blocked_duty_officer_ids(ticket)
+    if offending_user.id not in blocked:
+        blocked.append(offending_user.id)
+    ticket.blocked_duty_officer_ids = blocked
+    ticket.evidence_locked_for_user_id = offending_user.id
+    ticket.has_conflict = True
+    ticket.conflict_reason = _append_reason(ticket.conflict_reason, "E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED")
+    ticket.needs_human_attention = True
+    if ticket.status in ("OPEN", "IN_PROGRESS"):
+        ticket.status = "HUMAN_REVIEW"
+    ticket.escalation_reason = (
+        f"E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED: Duty officer {_user_label(offending_user)} "
+        f"reached {int(ticket.evidence_attempt_count or 0)}/{int(ticket.max_evidence_attempts or 5)} "
+        "suspicious repair evidence attempts."
+    )
+    ticket.escalated_at = ts
+    ticket.updated_at = ts
+
+    supervisor = pick_department_supervisor(db, ticket.department_id, ticket.taluka)
+    ticket.assigned_role = "SUPERVISOR"
+    ticket.assigned_at = ts
+    if supervisor is not None:
+        ticket.assigned_to_user_id = supervisor.id
+        ticket.assigned_officer = _user_label(supervisor)
+        create_notification(
+            db=db,
+            user_id=supervisor.id,
+            grievance_id=ticket.grievance_id,
+            notif_type="E4_ESCALATION",
+            title=f"E4 Escalation (5/5 Failed Attempts): {ticket.grievance_id}",
+            message=(
+                f"Duty officer {_user_label(offending_user)} exceeded the maximum E4 evidence attempts "
+                f"and is blocked from this ticket. Please reassign to another duty officer in {ticket.department_id}."
+            ),
+        )
+    else:
+        ticket.assigned_to_user_id = None
+
+    log_ai_action(
+        db=db,
+        grievance_id=ticket.grievance_id,
+        action_type="E4_EVIDENCE_MAX_ATTEMPTS_ESCALATED",
+        confidence=1.0,
+        reasoning=(
+            f"E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED: officer {_user_label(offending_user)} (id={offending_user.id}) "
+            f"blocked after {int(ticket.evidence_attempt_count or 0)}/{int(ticket.max_evidence_attempts or 5)} suspicious uploads. "
+            + (f"Escalated to supervisor {_user_label(supervisor)}." if supervisor else "Pending supervisor review.")
+        ),
+        actor="EVIDENCE_VERIFIER",
+    )
+    return supervisor
+
+
 def supervisor_assign_ticket(
     db: Session,
     ticket: GrievanceTicket,
@@ -408,9 +493,21 @@ def supervisor_assign_ticket(
     now: Optional[datetime] = None,
 ) -> dict:
     """Assign a ticket (including conflicted cases) to a same-department DUTY_OFFICER."""
+    blocked_ids = get_blocked_duty_officer_ids(ticket)
+    if duty_officer.id in blocked_ids:
+        raise PermissionError(
+            "Cannot reassign ticket to this duty officer: officer is blocked after exceeding "
+            f"{int(ticket.max_evidence_attempts or 5)} failed E4 evidence attempts."
+        )
+
     ts = now or utcnow()
     prev_assignee = ticket.assigned_officer or "unassigned"
     prev_role = ticket.assigned_role or "UNASSIGNED"
+
+    # Reset active attempt counter when handing off to a new, non-blocked duty officer.
+    if ticket.evidence_locked_for_user_id is not None or int(ticket.evidence_attempt_count or 0) > 0:
+        ticket.evidence_attempt_count = 0
+        ticket.evidence_locked_for_user_id = None
 
     ticket.assigned_to_user_id = duty_officer.id
     ticket.assigned_role = "DUTY_OFFICER"

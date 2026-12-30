@@ -990,20 +990,29 @@
         return;
       }
       listBox.innerHTML = `<div class="hs-cards">${filtered.map(t => {
+        const blockedIds = Array.isArray(t.blocked_duty_officer_ids) ? t.blocked_duty_officer_ids.map(Number) : [];
+        const hasMaxE4 = String(t.conflict_reason || "").includes("E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED");
         const officerOpts = dutyOfficers.length
-          ? `<option value="">Select Duty Officer…</option>` + dutyOfficers.map(o =>
-              `<option value="${esc(o.user_id)}" ${Number(o.user_id) === Number(t.assigned_to_user_id) ? "selected" : ""}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)</option>`
-            ).join("")
+          ? `<option value="">Select Duty Officer…</option>` + dutyOfficers.map(o => {
+              const isBlocked = blockedIds.includes(Number(o.user_id));
+              const selAttr = (!isBlocked && Number(o.user_id) === Number(t.assigned_to_user_id)) ? "selected" : "";
+              const labelTxt = `${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)${isBlocked ? " — Blocked (max E4 attempts)" : ""}`;
+              return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${labelTxt}</option>`;
+            }).join("")
           : `<option value="">No active Duty Officers in department</option>`;
         const assignedChip = t.assigned_role === "DUTY_OFFICER" && t.assigned_officer
           ? `<span class="pa-chip pa-chip-add">Assigned: ${esc(t.assigned_officer)}</span>`
           : `<span class="pa-chip pa-chip-chg">Needs Assignment</span>`;
+        const maxE4Badge = hasMaxE4
+          ? `<span class="pa-chip pa-chip-rem" style="font-weight:700">E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED</span>`
+          : "";
         return `<article class="panel" style="padding:1rem" data-sup-card="${esc(t.grievance_id)}">
           <div class="row" style="justify-content:space-between;align-items:baseline;gap:.5rem">
             <div>
               <strong>${esc(t.grievance_id)}</strong> · <b>${esc(t.summary)}</b>
               <div class="row" style="gap:.4rem;margin-top:.35rem">
                 <span class="tag ${esc(t.status)}">${label(t.status)}</span>
+                ${maxE4Badge}
                 <span class="pa-chip pa-chip-rem">${esc(t.conflict_reason || "Conflict review required")}</span>
                 ${assignedChip}
               </div>

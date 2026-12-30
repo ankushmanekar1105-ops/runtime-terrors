@@ -330,15 +330,23 @@ def test_security_rejections_and_exact_duplicate(ext04_env):
         files={"file": ("big.jpg", b"\xff\xd8" + b"\x00" * (5 * 1024 * 1024 + 50), "image/jpeg")},
     ).status_code == 413
 
-    # Exact SHA-256 duplicate baseline/after rejected (422)
+    # Exact SHA-256 duplicate baseline/after recorded as SUSPICIOUS and increments E4 attempt count
     b_same = _make_road_jpeg(pothole=True)
     iss = _upload_and_scan(client, "GRV-T-0001", tok["cit1"], "ISSUE", b_same)
     aft = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_same)
-    assert client.post(
-        "/api/officer/tickets/GRV-T-0001/evidence",
-        headers=_h(tok["off"]),
-        json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss, "after_attachment_id": aft, "work_note": "Same"},
-    ).status_code == 422
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        dup_ev = client.post(
+            "/api/officer/tickets/GRV-T-0001/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss, "after_attachment_id": aft, "work_note": "Same"},
+        )
+    assert dup_ev.status_code == 201, dup_ev.text
+    dup_body = dup_ev.json()
+    assert dup_body["verdict"] == "SUSPICIOUS"
+    assert dup_body["difference_score"] == 0.0
+    assert dup_body["attempt_count"] == 1
+    assert dup_body["remaining_attempts"] == 4
+    assert any(f["code"] == "IDENTICAL_BEFORE_AFTER" for f in dup_body["ai_findings"] if f["bucket"] == "suspicious")
 
     # Unrelated citizen denied evidence list (404)
     assert client.get("/api/grievances/GRV-T-0001/evidence", headers=_h(tok["cit2"])).status_code == 404

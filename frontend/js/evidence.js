@@ -76,7 +76,20 @@
     const curRev = Number(data.rev || 1);
     const staff = isStaff();
     const reviewer = isReviewer();
+    const attemptCount = Number(data.evidence_attempt_count || 0);
+    const maxAttempts = Number(data.max_evidence_attempts || 5);
+    const remainingAttempts = Math.max(0, Number(data.remaining_attempts ?? (maxAttempts - attemptCount)));
+    const lockedForMe = Boolean(data.locked_for_current_user);
     const myId = session.user?.user_id || session.user?.id || null;
+
+    const attemptBanner = staff ? `<div class="conn-banner ${lockedForMe ? "" : attemptCount > 0 ? "" : "ok"}" style="margin:.45rem 0;${lockedForMe ? "border-color:var(--bad);background:#fef6f5;color:#7a1c14" : ""}">
+      <strong>E4 Verification Attempts: Attempt ${esc(attemptCount)} / ${esc(maxAttempts)} — ${esc(remainingAttempts)} remaining</strong>
+      ${lockedForMe
+        ? `<div style="font-size:.86rem;margin-top:.2rem">Your account is locked from submitting more proof on this ticket after exceeding ${esc(maxAttempts)} failed attempts. The case has been escalated to your department supervisor for reassignment.</div>`
+        : attemptCount > 0
+          ? `<div style="font-size:.84rem;margin-top:.2rem">Suspicious uploads count toward the ${esc(maxAttempts)}-attempt limit and escalate automatically at ${esc(maxAttempts)}/${esc(maxAttempts)}.</div>`
+          : `<div style="font-size:.82rem;margin-top:.2rem">Missing EXIF or blurry photos are marked Uncertain (not suspicious) and do not consume attempts.</div>`}
+    </div>` : "";
 
     const cleanBaselines = atts.filter(a => a.scan_status === "CLEAN" && (a.purpose === "ISSUE" || a.purpose === "BEFORE"));
     const cleanAfters = atts.filter(a => a.scan_status === "CLEAN" && a.purpose === "AFTER");
@@ -109,37 +122,39 @@
       <form id="evOfficerUpload" class="ev-card">
         <strong>Upload Officer Field Photograph</strong>
         <div class="row">
-          <label>Photo type<select name="purpose"><option value="BEFORE">BEFORE repair</option><option value="AFTER">AFTER repair</option></select></label>
-          <label>Photo (JPEG, PNG, or WebP, max 5 MB)<input type="file" name="file" accept="image/jpeg,image/png,image/webp" required></label>
+          <label>Photo type<select name="purpose" ${lockedForMe ? "disabled" : ""}><option value="BEFORE">BEFORE repair</option><option value="AFTER">AFTER repair</option></select></label>
+          <label>Photo (JPEG, PNG, or WebP, max 5 MB)<input type="file" name="file" accept="image/jpeg,image/png,image/webp" required ${lockedForMe ? "disabled" : ""}></label>
         </div>
-        <button type="submit" class="ghost">Upload &amp; scan photo</button>
+        <button type="submit" class="ghost" ${lockedForMe ? "disabled" : ""}>Upload &amp; scan photo</button>
       </form>
       <form id="evLinkForm" class="ev-card">
         <strong>Submit Evidence Pair for Verification &amp; Review</strong>
         <div class="row">
-          <label>Baseline (ISSUE / BEFORE)<select name="baseline_attachment_id" required>
+          <label>Baseline (ISSUE / BEFORE)<select name="baseline_attachment_id" required ${lockedForMe ? "disabled" : ""}>
             <option value="">Select baseline…</option>
             ${cleanBaselines.map(a => `<option value="${esc(a.attachment_id)}">${esc(a.purpose)} — ${esc(a.attachment_id)}</option>`).join("")}
           </select></label>
-          <label>After repair (AFTER)<select name="after_attachment_id" required>
+          <label>After repair (AFTER)<select name="after_attachment_id" required ${lockedForMe ? "disabled" : ""}>
             <option value="">Select after photo…</option>
             ${cleanAfters.map(a => `<option value="${esc(a.attachment_id)}">${esc(a.purpose)} — ${esc(a.attachment_id)}</option>`).join("")}
           </select></label>
         </div>
-        <label>Repair notes<textarea name="work_note" style="min-height:60px" placeholder="Describe work completed"></textarea></label>
-        <label style="display:flex;gap:.5rem;align-items:center;font-weight:500"><input type="checkbox" name="landmark_confirmed" style="width:auto;margin:0">I confirm the same landmark appears in both photos</label>
+        <label>Repair notes<textarea name="work_note" style="min-height:60px" placeholder="Describe work completed" ${lockedForMe ? "disabled" : ""}></textarea></label>
+        <label style="display:flex;gap:.5rem;align-items:center;font-weight:500"><input type="checkbox" name="landmark_confirmed" style="width:auto;margin:0" ${lockedForMe ? "disabled" : ""}>I confirm the same landmark appears in both photos</label>
         ${(!cleanBaselines.length || !cleanAfters.length) ? `<p class="muted" style="font-size:.82rem;margin:.35rem 0">${!cleanBaselines.length && !cleanAfters.length ? "Upload a baseline (ISSUE / BEFORE) photo and an AFTER repair photo to submit an evidence bundle." : !cleanAfters.length ? "Baseline photo ready — upload an AFTER repair photo above to verify the repair pair and submit for independent human review." : "AFTER photo ready — upload or select a baseline (ISSUE / BEFORE) photo to submit for review."}</p>` : ""}
-        <button type="submit" ${(!cleanBaselines.length || !cleanAfters.length) ? "disabled" : ""}>Verify &amp; submit for human review</button>
+        <button type="submit" ${(lockedForMe || !cleanBaselines.length || !cleanAfters.length) ? "disabled" : ""}>${lockedForMe ? "Locked — escalated to supervisor" : "Verify & submit for human review"}</button>
       </form>`;
 
     const evCards = evs.length ? evs.map(ev => {
       const fList = ev.ai_findings || [];
       const verdictItem = fList.find(x => x.code === "VERDICT");
+      const diffItem = fList.find(x => x.code === "DIFFERENCE_SCORE");
       const explItem = fList.find(x => x.code === "AI_EXPLANATION");
       const matched = fList.filter(x => x.bucket === "matched");
       const suspicious = fList.filter(x => x.bucket === "suspicious");
       const uncertain = fList.filter(x => x.bucket === "uncertain");
-      const verdict = verdictItem?.detail || "PENDING_REVIEW";
+      const verdict = ev.verdict || verdictItem?.detail || "PENDING_REVIEW";
+      const diffScore = ev.difference_score ?? (diffItem ? Number(diffItem.detail) : null);
       const badgeCls = verdict === "PLAUSIBLE" ? "badge-ok" : verdict === "SUSPICIOUS" ? "ev-SUSPICIOUS" : "ev-NEEDS_MORE_EVIDENCE";
 
       return `<div class="ev-card" style="margin-top:.65rem">
@@ -147,6 +162,7 @@
           <strong>${esc(ev.evidence_id)} (Cycle ${esc(ev.repair_cycle)})</strong>
           <div class="row">
             <span class="ev-badge ${badgeCls}">${esc(label(verdict))}</span>
+            ${diffScore !== null && !Number.isNaN(diffScore) ? `<span class="tag">Diff: ${esc((Number(diffScore) * 100).toFixed(1))}%</span>` : ""}
             <span class="tag">Review: ${esc(label(ev.review_decision))}</span>
             <span class="tag">AI: ${esc(ev.ai_assessment_status)}${ev.ai_model_version ? ` (${esc(ev.ai_model_version)})` : ""}</span>
           </div>
@@ -170,7 +186,7 @@
 
     const histHtml = revHist.length ? `<h4 style="margin:.85rem 0 .25rem">Evidence Review Audit History</h4><ol class="route" style="margin-top:.3rem">${revHist.map(h => `<li><b>${esc(h.evidence_id)} → ${esc(label(h.decision))}</b><span>${esc(date(h.created_at))}</span><span>${esc(h.reason)}</span></li>`).join("")}</ol>` : "";
 
-    container.innerHTML = `${attGrid}${uploadForm}${evCards}${histHtml}`;
+    container.innerHTML = `${attemptBanner}${attGrid}${uploadForm}${evCards}${histHtml}`;
     hydratePreviews(container);
 
     // Handlers
@@ -218,14 +234,20 @@
 
     const lForm = $("#evLinkForm", container);
     if (lForm) onSubmit(lForm, async fd => {
-      await api.linkEvidence(grievanceId, {
+      const evRes = await api.linkEvidence(grievanceId, {
         rev: curRev,
         baseline_attachment_id: fd.baseline_attachment_id,
         after_attachment_id: fd.after_attachment_id,
         work_note: fd.work_note || "",
         landmark_confirmed: Boolean(lForm.landmark_confirmed.checked)
       });
-      toast("Evidence verified & submitted for independent human review.");
+      if (evRes.escalated_to_supervisor) {
+        toast(`Attempt ${evRes.attempt_count}/${evRes.max_attempts} failed — locked and escalated to supervisor.`);
+      } else if (evRes.verdict === "SUSPICIOUS") {
+        toast(`Suspicious evidence recorded. Attempt ${evRes.attempt_count}/${evRes.max_attempts} — ${evRes.remaining_attempts} remaining.`);
+      } else {
+        toast("Evidence verified & submitted for independent human review.");
+      }
       renderEvidencePanel(container, grievanceId, onUpdated);
       if (onUpdated) onUpdated();
     });

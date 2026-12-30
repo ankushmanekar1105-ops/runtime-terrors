@@ -57,6 +57,10 @@ CROP_MATCH_MAX_DIST = 4
 GPS_PAIR_MISMATCH_KM = 5.0
 GPS_TALUKA_MISMATCH_KM = 45.0
 TIME_SLACK_MINUTES = 15
+MIN_VISUAL_CHANGE_MAE = 0.008
+NEAR_IDENTICAL_CORR_THRESHOLD = 0.995
+UNRELATED_SCENE_MAE = 0.25
+UNRELATED_SCENE_CORR = 0.15
 
 AI_DISCLAIMER = (
     "An AI assessment alone cannot prove that a repair happened. "
@@ -266,6 +270,39 @@ def hamming_distance_hex(h1: Optional[str], h2: Optional[str]) -> Optional[int]:
         return (int(h1, 16) ^ int(h2, 16)).bit_count()
     except ValueError:
         return None
+
+
+def compute_visual_difference(before_bytes: Optional[bytes], after_bytes: Optional[bytes]) -> Dict[str, Optional[float]]:
+    """Compute normalized resized (128x128) pixel MAE and structural luminance correlation.
+
+    Returns:
+      - `difference_score` in [0.0, 1.0]: 0.0 = identical, higher = more pixel change.
+      - `structural_corr` in [-1.0, 1.0]: ~1.0 = same scene geometry, ~0.0 = unrelated scene.
+    """
+    if not before_bytes or not after_bytes:
+        return {"difference_score": None, "structural_corr": None}
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(io.BytesIO(before_bytes)) as b_img, Image.open(io.BytesIO(after_bytes)) as a_img:
+            b_arr = np.asarray(b_img.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+            a_arr = np.asarray(a_img.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+        mae = float(np.mean(np.abs(b_arr - a_arr)))
+        gb = b_arr.mean(axis=2).ravel()
+        ga = a_arr.mean(axis=2).ravel()
+        if float(np.std(gb)) > 1e-6 and float(np.std(ga)) > 1e-6:
+            corr = float(np.corrcoef(gb, ga)[0, 1])
+            if math.isnan(corr):
+                corr = 0.0
+        else:
+            corr = 1.0 if mae < MIN_VISUAL_CHANGE_MAE else 0.0
+        return {
+            "difference_score": round(max(0.0, min(1.0, mae)), 4),
+            "structural_corr": round(max(-1.0, min(1.0, corr)), 4),
+        }
+    except Exception:
+        return {"difference_score": None, "structural_corr": None}
 
 
 def _rational_to_float(value: Any) -> Optional[float]:
@@ -1086,6 +1123,34 @@ def verify_attachment_pair(
 
     matched, suspicious, uncertain = run_deterministic_checks(pseudo_ev, ticket, prior_pseudos)
 
+    # Normalized resized structural / pixel difference check (catches no-change & unrelated scenes)
+    diff_info = compute_visual_difference(base_bytes, after_bytes)
+    difference_score = diff_info.get("difference_score")
+    structural_corr = diff_info.get("structural_corr")
+    if difference_score is not None and structural_corr is not None:
+        existing_s_codes = {item.get("code") for item in suspicious}
+        if (
+            difference_score < MIN_VISUAL_CHANGE_MAE
+            and structural_corr > NEAR_IDENTICAL_CORR_THRESHOLD
+            and "IDENTICAL_BEFORE_AFTER" not in existing_s_codes
+        ):
+            suspicious.append(_make_finding(
+                "NEAR_IDENTICAL_NO_CHANGE",
+                f"Before and after photos show minimal visual change (difference_score={difference_score:.4f}, correlation={structural_corr:.4f}) — repair is not visible.",
+                ticket.grievance_id,
+            ))
+        elif difference_score > UNRELATED_SCENE_MAE and structural_corr < UNRELATED_SCENE_CORR:
+            suspicious.append(_make_finding(
+                "UNRELATED_SCENE_MISMATCH",
+                f"Before and after photos appear to show unrelated scenes (difference_score={difference_score:.4f}, correlation={structural_corr:.4f}).",
+                ticket.grievance_id,
+            ))
+        else:
+            matched.append(_make_finding(
+                "VISUAL_CHANGE_PLAUSIBLE",
+                f"Normalized pixel/structural comparison detected plausible change (difference_score={difference_score:.4f}).",
+            ))
+
     if landmark_confirmed:
         matched.append(_make_finding(
             "LANDMARK_CONFIRMED_BY_OFFICER",
@@ -1162,6 +1227,8 @@ def verify_attachment_pair(
         {"bucket": "summary", "code": "AI_EXPLANATION", "detail": explanation},
         {"bucket": "disclaimer", "code": "AI_DISCLAIMER", "detail": AI_DISCLAIMER},
     ]
+    if difference_score is not None:
+        ai_findings.append({"bucket": "summary", "code": "DIFFERENCE_SCORE", "detail": f"{difference_score:.4f}"})
     for bucket_name, items in (("matched", matched), ("suspicious", suspicious), ("uncertain", uncertain)):
         for it in items:
             ai_findings.append({"bucket": bucket_name, **it})
@@ -1171,6 +1238,8 @@ def verify_attachment_pair(
     )
     return {
         "verdict": verdict,
+        "difference_score": difference_score,
+        "structural_corr": structural_corr,
         "ai_assessment_status": ai_status,
         "ai_model_version": ai_model,
         "ai_uncertainty": uncertainty_note,

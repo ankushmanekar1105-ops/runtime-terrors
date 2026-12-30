@@ -490,3 +490,185 @@ def test_department_scoped_assignment_and_conflict_routing():
         assert "AUTO_ROUTED_TO_SUPERVISOR" in audit_types
         assert "SUPERVISOR_ASSIGNED_TO_DUTY_OFFICER" in audit_types
         db.close()
+
+
+def _make_jpeg_bytes(color=(130, 180, 230), draw_pothole=True, unrelated=False) -> bytes:
+    from PIL import Image, ImageDraw
+
+    if unrelated:
+        im = Image.new("RGB", (400, 300), (40, 160, 60))
+        d = ImageDraw.Draw(im)
+        d.ellipse([80, 60, 260, 240], fill=(220, 40, 40))
+    else:
+        im = Image.new("RGB", (400, 300), color)
+        d = ImageDraw.Draw(im)
+        d.rectangle([0, 110, 400, 300], fill=(86, 90, 96))
+        d.line([(90, 110), (10, 300)], fill=(220, 220, 210), width=5)
+        d.line([(310, 110), (390, 300)], fill=(220, 220, 210), width=5)
+        if draw_pothole:
+            d.ellipse([130, 180, 270, 260], fill=(30, 28, 26))
+        else:
+            d.rounded_rectangle([125, 175, 275, 265], radius=10, fill=(65, 68, 72))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _upload_scan_case_img(client: TestClient, gid: str, hdr: dict, purpose: str, raw: bytes, rev: int) -> str:
+    r = client.post(
+        f"/api/grievances/{gid}/images",
+        headers={**hdr, "Idempotency-Key": str(uuid.uuid4())},
+        data={"purpose": purpose, "rev": str(rev)},
+        files={"file": ("photo.jpg", raw, "image/jpeg")},
+    )
+    assert r.status_code == 202, r.text
+    att_id = r.json()["attachment_id"]
+    rs = client.post(f"/api/attachments/{att_id}/scan", headers=hdr)
+    assert rs.status_code == 200, rs.text
+    return att_id
+
+
+def test_e4_verification_five_attempt_escalation_and_blocked_reassign():
+    from unittest.mock import patch
+    from app.database import AuditLog, GrievanceTicket, InAppNotification
+
+    _, _, cit_hdr = _create_citizen_and_draft()
+    sup_id, sup_hdr = _create_staff_user("SUPERVISOR", "sup.e4@test.gov", "Sup E4", "D001", "Nanded")
+    do1_id, do1_hdr = _create_staff_user("DUTY_OFFICER", "do1.e4@test.gov", "Duty One", "D001", "Nanded")
+    do2_id, do2_hdr = _create_staff_user("DUTY_OFFICER", "do2.e4@test.gov", "Duty Two", "D001", "Nanded")
+
+    b_pothole = _make_jpeg_bytes(draw_pothole=True)
+    b_unrelated = _make_jpeg_bytes(unrelated=True)
+
+    with TestClient(app) as client, patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        sub = client.post(
+            "/api/grievances/submit",
+            json={
+                "raw_text": "Pothole near E4 test street",
+                "masked_text": "Pothole near E4 test street",
+                "category_id": "C001",
+                "department": "Public Works Department",
+                "taluka": "Nanded",
+                "locality": "Urban: E4 Test",
+                "summary": "E4 pothole",
+                "priority": "HIGH",
+                "estimated_sla_hours": 96,
+                "confidence": 0.91,
+                "draft_source": "gemini",
+            },
+            headers={**cit_hdr, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert sub.status_code == 201, sub.text
+        gid = sub.json()["grievance_id"]
+
+        # Upload baseline ISSUE photo by citizen (no EXIF)
+        iss_att = _upload_scan_case_img(client, gid, cit_hdr, "ISSUE", b_pothole, rev=1)
+
+        # Unrelated scene + missing EXIF -> SUSPICIOUS cleanly (no 500), increments attempt 1/5
+        det = client.get(f"/api/grievances/{gid}", headers=do1_hdr).json()
+        unrel_att = _upload_scan_case_img(client, gid, do1_hdr, "AFTER", b_unrelated, rev=det["rev"])
+        ev1 = client.post(
+            f"/api/officer/tickets/{gid}/evidence",
+            headers=do1_hdr,
+            json={
+                "rev": client.get(f"/api/grievances/{gid}", headers=do1_hdr).json()["rev"],
+                "baseline_attachment_id": iss_att,
+                "after_attachment_id": unrel_att,
+                "work_note": "Attempt 1 unrelated photo",
+            },
+        )
+        assert ev1.status_code == 201, ev1.text
+        b1 = ev1.json()
+        assert b1["verdict"] == "SUSPICIOUS"
+        assert b1["difference_score"] is not None and b1["difference_score"] > 0.20
+        assert b1["attempt_count"] == 1
+        assert b1["remaining_attempts"] == 4
+        assert b1["escalated_to_supervisor"] is False
+        assert any(f["code"] == "UNRELATED_SCENE_MISMATCH" for f in b1["ai_findings"] if f["bucket"] == "suspicious")
+
+        # Attempts 2-5 with identical before/after photo -> SUSPICIOUS, attempt 5 locks & escalates
+        for expected_attempt in range(2, 6):
+            cur_rev = client.get(f"/api/grievances/{gid}", headers=do1_hdr).json()["rev"]
+            same_att = _upload_scan_case_img(client, gid, do1_hdr, "AFTER", b_pothole, rev=cur_rev)
+            ev_n = client.post(
+                f"/api/officer/tickets/{gid}/evidence",
+                headers=do1_hdr,
+                json={
+                    "rev": client.get(f"/api/grievances/{gid}", headers=do1_hdr).json()["rev"],
+                    "baseline_attachment_id": iss_att,
+                    "after_attachment_id": same_att,
+                    "work_note": f"Attempt {expected_attempt} reused photo",
+                },
+            )
+            assert ev_n.status_code == 201, ev_n.text
+            bn = ev_n.json()
+            assert bn["verdict"] == "SUSPICIOUS"
+            assert bn["attempt_count"] == expected_attempt
+            assert bn["remaining_attempts"] == 5 - expected_attempt
+            assert bn["difference_score"] == 0.0
+            assert bn["escalated_to_supervisor"] is (expected_attempt == 5)
+
+        # Verify closure is blocked and officer #1 is locked out (403)
+        assert client.patch(
+            f"/api/officer/tickets/{gid}",
+            headers=sup_hdr,
+            json={"status": "RESOLVED", "resolution_notes": "Premature close"},
+        ).status_code == 409
+
+        assert client.post(
+            f"/api/officer/tickets/{gid}/evidence",
+            headers=do1_hdr,
+            json={
+                "rev": client.get(f"/api/grievances/{gid}", headers=sup_hdr).json()["rev"],
+                "work_note": "Trying after lock",
+            },
+        ).status_code == 403
+
+        # Verify DB state, audit log, and supervisor notification
+        db = SessionLocal()
+        tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid).first()
+        assert tk.has_conflict is True
+        assert "E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED" in (tk.conflict_reason or "")
+        assert tk.assigned_role == "SUPERVISOR"
+        assert tk.assigned_to_user_id == sup_id
+        assert tk.evidence_locked_for_user_id == do1_id
+        assert do1_id in (tk.blocked_duty_officer_ids or [])
+        assert db.query(AuditLog).filter(
+            AuditLog.grievance_id == gid,
+            AuditLog.action_type == "E4_EVIDENCE_MAX_ATTEMPTS_ESCALATED",
+        ).count() == 1
+        assert db.query(InAppNotification).filter(
+            InAppNotification.user_id == sup_id,
+            InAppNotification.grievance_id == gid,
+            InAppNotification.notif_type == "E4_ESCALATION",
+        ).count() == 1
+        db.close()
+
+        # Supervisor duty-officers endpoint marks blocked officer as disabled_for_ticket
+        opts = client.get(f"/api/supervisor/duty-officers?grievance_id={gid}", headers=sup_hdr).json()["duty_officers"]
+        by_id = {o["user_id"]: o for o in opts}
+        assert by_id[do1_id]["disabled_for_ticket"] is True
+        assert by_id[do2_id]["disabled_for_ticket"] is False
+
+        # Reassigning back to blocked duty officer MUST be rejected (403)
+        bad_reassign = client.post(
+            f"/api/supervisor/tickets/{gid}/assign",
+            json={"duty_officer_user_id": do1_id},
+            headers=sup_hdr,
+        )
+        assert bad_reassign.status_code == 403
+
+        # Reassigning to a different same-department duty officer succeeds & resets active counter while keeping do1 blocked
+        ok_reassign = client.post(
+            f"/api/supervisor/tickets/{gid}/assign",
+            json={"duty_officer_user_id": do2_id, "note": "Fresh inspection required."},
+            headers=sup_hdr,
+        )
+        assert ok_reassign.status_code == 200, ok_reassign.text
+        assert ok_reassign.json()["assigned_to_user_id"] == do2_id
+
+        ev_list_do2 = client.get(f"/api/grievances/{gid}/evidence", headers=do2_hdr).json()
+        assert ev_list_do2["evidence_attempt_count"] == 0
+        assert ev_list_do2["remaining_attempts"] == 5
+        assert ev_list_do2["locked_for_current_user"] is False
+        assert do1_id in ev_list_do2["blocked_duty_officer_ids"]
