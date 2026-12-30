@@ -620,6 +620,26 @@ class HotspotCluster(Base):
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+# --- Extension 02: Security & Adversarial Input Audit Log ---
+
+class SecurityEvent(Base):
+    """Append-only security & prompt-injection event audit log (never stores secrets/PII)."""
+
+    __tablename__ = "security_events"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    data_scope = Column(String(24), nullable=False, default="PRODUCTION", index=True)
+    grievance_id = Column(String(64), nullable=True, index=True)
+    actor_user_id = Column(Integer, nullable=True, index=True)
+    actor_role = Column(String(32), nullable=False, default="ANONYMOUS")
+    blocked_action = Column(String(128), nullable=False)
+    detection_categories = Column(JSON, default=list)
+    severity = Column(String(20), nullable=False, default="MEDIUM")
+    outcome = Column(String(64), nullable=False, default="BLOCKED_AND_IGNORED")
+    reason = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:

@@ -50,5 +50,7 @@ const ROUTES = {
   hotspots: "/api/officer/hotspots",
   hotspotsAnalyze: "/api/officer/hotspots/analyze",
   hotspotsDemo: "/api/officer/hotspots/demo",
-  hotspotReview: "/api/officer/hotspots/{id}/review"
+  hotspotReview: "/api/officer/hotspots/{id}/review",
+  securityEvents: "/api/admin/security-events",
+  securityDemo: "/api/admin/security-events/demo"
 };
