@@ -339,20 +339,79 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS middleware (explicit methods & headers; origins controlled via CORS_ORIGINS)
 _raw_origins = os.getenv("CORS_ORIGINS", "*").strip()
 _cors_origins = ["*"] if _raw_origins == "*" else [o.strip() for o in _raw_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_credentials=(_cors_origins != ["*"]),
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
+
+_MAX_REQUEST_BYTES = max(1_048_576, int(os.getenv("MAX_REQUEST_BYTES", str(15 * 1024 * 1024))))
+
+# Phase 16: Bounded concurrency semaphores & lightweight in-process performance counters
+import threading as _threading
+
+_METRICS_LOCK = _threading.Lock()
+_PERF_METRICS: Dict[str, Any] = {
+    "active_requests": 0,
+    "total_requests": 0,
+    "status_4xx": 0,
+    "status_429": 0,
+    "status_5xx": 0,
+    "status_503": 0,
+    "total_latency_ms": 0.0,
+    "max_latency_ms": 0.0,
+}
+
+# Bound concurrent expensive bcrypt & Gemini calls so spikes degrade gracefully (503) instead of OOM/freeze
+_LOGIN_SEMAPHORE = _threading.BoundedSemaphore(max(2, int(os.getenv("MAX_CONCURRENT_LOGINS", "8"))))
+_TRANSLATE_SEMAPHORE = _threading.BoundedSemaphore(max(2, int(os.getenv("MAX_CONCURRENT_TRANSLATES", "6"))))
+
+# Thread-safe TTL cache for public /api/stats (zero private/user data cached)
+_STATS_CACHE_LOCK = _threading.Lock()
+_STATS_CACHE_TTL_SEC = max(0, int(os.getenv("STATS_CACHE_TTL_SECONDS", "15")))
+_STATS_CACHE: Dict[str, Any] = {"expires_at": 0.0, "payload": None}
+
+
+def _apply_security_headers(response: Response, request: Request, request_id: str) -> Response:
+    response.headers.setdefault("X-Request-ID", request_id)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    # Enable HSTS only on HTTPS requests (never breaks local HTTP development)
+    fwd_proto = request.headers.get("x-forwarded-proto", "").lower()
+    if request.url.scheme == "https" or fwd_proto == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
+    from fastapi.responses import JSONResponse
+
+    request_id = (request.headers.get("x-request-id") or "").strip()[:64] or uuid.uuid4().hex
+    request.state.request_id = request_id
+
+    # Guard against oversized payloads (allows up to 15 MB by default for images/audio)
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > _MAX_REQUEST_BYTES:
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={"detail": "Request payload is too large.", "request_id": request_id},
+                )
+                return _apply_security_headers(resp, request, request_id)
+        except ValueError:
+            pass
+
     # Attach lightweight request identity context for observability if Bearer JWT is valid
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
@@ -363,7 +422,38 @@ async def request_context_middleware(request: Request, call_next):
             request.state.user_claims = None
     else:
         request.state.user_claims = None
-    return await call_next(request)
+
+    started = time.perf_counter()
+    with _METRICS_LOCK:
+        _PERF_METRICS["active_requests"] += 1
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled exception [request_id=%s] %s %s", request_id, request.method, request.url.path)
+        response = JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "An internal server error occurred.", "request_id": request_id},
+        )
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        with _METRICS_LOCK:
+            _PERF_METRICS["active_requests"] = max(0, _PERF_METRICS["active_requests"] - 1)
+            _PERF_METRICS["total_requests"] += 1
+            _PERF_METRICS["total_latency_ms"] += elapsed_ms
+            if elapsed_ms > _PERF_METRICS["max_latency_ms"]:
+                _PERF_METRICS["max_latency_ms"] = elapsed_ms
+    sc = response.status_code
+    if 400 <= sc < 500:
+        with _METRICS_LOCK:
+            _PERF_METRICS["status_4xx"] += 1
+            if sc == 429:
+                _PERF_METRICS["status_429"] += 1
+    elif sc >= 500:
+        with _METRICS_LOCK:
+            _PERF_METRICS["status_5xx"] += 1
+            if sc == 503:
+                _PERF_METRICS["status_503"] += 1
+    return _apply_security_headers(response, request, request_id)
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -754,9 +844,50 @@ def health_check(db: Session = Depends(get_db)):
         raise HTTPException(status_code=503, detail="Database unavailable")
 
 
+@app.get("/api/health/metrics", tags=["Health"])
+def health_metrics(user: User = Depends(require_officer)):
+    """Protected runtime concurrency & DB pool metrics (no PII or tokens)."""
+    del user
+    with _METRICS_LOCK:
+        snap = dict(_PERF_METRICS)
+    total = snap["total_requests"] or 0
+    avg_ms = round(snap["total_latency_ms"] / total, 2) if total else 0.0
+    pool_info: Dict[str, Any] = {"type": "sqlite" if IS_SQLITE else "postgresql"}
+    try:
+        pool = engine.pool
+        if hasattr(pool, "size"):
+            pool_info["pool_size"] = pool.size()
+        if hasattr(pool, "checkedin"):
+            pool_info["checked_in"] = pool.checkedin()
+        if hasattr(pool, "checkedout"):
+            pool_info["checked_out"] = pool.checkedout()
+        if hasattr(pool, "overflow"):
+            pool_info["overflow"] = pool.overflow()
+    except Exception:
+        pass
+    return {
+        "active_requests": snap["active_requests"],
+        "total_requests": total,
+        "avg_latency_ms": avg_ms,
+        "max_latency_ms": round(snap["max_latency_ms"], 2),
+        "status_4xx": snap["status_4xx"],
+        "status_429": snap["status_429"],
+        "status_5xx": snap["status_5xx"],
+        "status_503": snap["status_503"],
+        "db_pool": pool_info,
+        "stats_cache_ttl_seconds": _STATS_CACHE_TTL_SEC,
+        "translation_cache_entries": len(_TRANSLATION_CACHE),
+    }
+
+
 @app.get("/api/stats", tags=["Health"])
 def public_stats(db: Session = Depends(get_db)):
-    """Public aggregate counts compatible with frontend/js/app.js."""
+    """Public aggregate counts compatible with frontend/js/app.js (short TTL cached)."""
+    now_mono = time.monotonic()
+    if _STATS_CACHE_TTL_SEC > 0:
+        with _STATS_CACHE_LOCK:
+            if _STATS_CACHE["payload"] is not None and now_mono < _STATS_CACHE["expires_at"]:
+                return _STATS_CACHE["payload"]
     solved = (
         db.query(func.count(GrievanceTicket.grievance_id))
         .filter(GrievanceTicket.status.in_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]))
@@ -777,7 +908,7 @@ def public_stats(db: Session = Depends(get_db)):
     )
     citizens = db.query(func.count(User.id)).filter(User.role == "CITIZEN").scalar() or 0
     sample = db.query(func.count(RagCase.grievance_id)).scalar() or 0
-    return {
+    payload = {
         "solved": solved,
         "in_progress": in_progress,
         "waiting": waiting,
@@ -787,6 +918,11 @@ def public_stats(db: Session = Depends(get_db)):
         "unknown": solved + in_progress + waiting,
         "sample": sample,
     }
+    if _STATS_CACHE_TTL_SEC > 0:
+        with _STATS_CACHE_LOCK:
+            _STATS_CACHE["payload"] = payload
+            _STATS_CACHE["expires_at"] = now_mono + _STATS_CACHE_TTL_SEC
+    return payload
 
 
 # --- Auth (4 Core Operations for 5 Roles + Staff Lifecycle Management) ---
@@ -917,7 +1053,19 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     generic_err = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials.")
     if not user or not user.is_active or not user.is_verified:
         raise generic_err
-    if not verify_secret(req.secret.strip(), user.salt, user.password_hash):
+    # Bound concurrent CPU-intensive bcrypt verifications so login spikes degrade gracefully
+    acquired = _LOGIN_SEMAPHORE.acquire(timeout=3.0)
+    if not acquired:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is temporarily busy. Please retry shortly.",
+            headers={"Retry-After": "2"},
+        )
+    try:
+        secret_ok = verify_secret(req.secret.strip(), user.salt, user.password_hash)
+    finally:
+        _LOGIN_SEMAPHORE.release()
+    if not secret_ok:
         raise generic_err
     if user.mfa_enabled:
         if not req.totp_code or not verify_totp(user.mfa_secret or "", req.totp_code):
@@ -4601,7 +4749,8 @@ def list_webhook_logs(user: User = Depends(require_officer), db: Session = Depen
 
 @app.post("/api/webhooks/mock-receiver", tags=["Webhooks"])
 @app.post("/api/mock-webhook-receiver", tags=["Webhooks"])
-async def mock_webhook_receiver(request: Request):
+async def mock_webhook_receiver(request: Request, db: Session = Depends(get_db)):
+    _check_rate_limit(db, f"mockwh:ip:{_client_ip(request)}", 60)
     try:
         body = await request.json()
     except Exception:
@@ -5970,8 +6119,13 @@ def _gemini_translate_batch(texts: List[str], target_lang: str) -> Optional[List
 
 
 @app.post("/api/translate", tags=["Localization"])
-async def translate_texts(request: Request):
-    """Batch-translate citizen UI strings and complaint summaries into Hindi or Marathi."""
+async def translate_texts(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Batch-translate citizen UI strings and complaint summaries into Hindi or Marathi (authenticated + rate-limited)."""
+    _check_rate_limit(db, f"translate:user:{user.id}", 30)
     try:
         body = await request.json()
     except Exception:
@@ -6004,11 +6158,26 @@ async def translate_texts(request: Request):
             missing_texts.append(key_txt)
 
     if missing_texts:
-        translated_batch = _gemini_translate_batch(missing_texts, target)
-        if translated_batch is None:
-            translated_batch = [
-                _google_translate_single(t, target) or t for t in missing_texts
-            ]
+        from starlette.concurrency import run_in_threadpool
+
+        # Run blocking Gemini/HTTP translation off the event loop with bounded concurrency
+        acquired = _TRANSLATE_SEMAPHORE.acquire(blocking=False)
+        if not acquired:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Translation service is temporarily busy. Please retry shortly.",
+                headers={"Retry-After": "2"},
+            )
+        try:
+            def _do_translate():
+                batch = _gemini_translate_batch(missing_texts, target)
+                if batch is None:
+                    batch = [_google_translate_single(t, target) or t for t in missing_texts]
+                return batch
+
+            translated_batch = await run_in_threadpool(_do_translate)
+        finally:
+            _TRANSLATE_SEMAPHORE.release()
         if len(_TRANSLATION_CACHE) > 2000:
             _TRANSLATION_CACHE.clear()
         for idx, orig_txt, tr_txt in zip(missing_idx, missing_texts, translated_batch):

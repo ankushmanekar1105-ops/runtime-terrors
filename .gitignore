@@ -17,6 +17,7 @@
 chroma_db/
 backend/uploads/
 backend/private_media/
+backend/storage_uploads/
 
 # Python
 venv/
