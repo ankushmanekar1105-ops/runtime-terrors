@@ -88,11 +88,7 @@ function home(role = "CITIZEN", signup = false) {
     <section class="band"><h2>What you can report</h2>${gallery()}</section>
     <section class="band"><h2>Waste less, keep your area clean</h2>
       <div class="rs">${rs.map(([f, h, p]) => `<article><img src="img/${f}.svg" alt=""><h3>${h}</h3><p>${p}</p></article>`).join("")}</div></section>
-    <section class="band"><h2>Complaints on Sukrut so far</h2><div id="public"></div></section>
-    <section class="band"><h2>Public grievances across India</h2>
-      <p class="muted">Government of India’s CPGRAMS portal, 2016 to 28 February 2026. These are not Sukrut’s figures.</p>
-      ${chart(20419829, 293915, 0, [["Registered, 2016 to Feb 2026", 20264118], ["Carried over from before 2016", 449626]], "2.07 Cr", "global")}
-      <p class="muted">“Closed” means disposed of by a department, which may not mean the citizen was satisfied. <a href="https://www.pib.gov.in/PressReleasePage.aspx?PRID=2247914" target="_blank" rel="noopener">Source: Press Information Bureau</a></p></section>`;
+    <section class="band"><h2>Complaints on Sukrut so far</h2><div id="public"></div></section>`;
   const box = $("#public");
   load(box, async () => {
     const n = await api.stats();
