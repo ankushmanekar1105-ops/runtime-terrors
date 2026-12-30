@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,7 +64,11 @@ def resolve_department(db: Session, department_id: str, fallback_name: Optional[
         "D001": "Road Maintenance / Public Works Department",
         "D002": "Water Supply Department",
         "D003": "Sanitation Department",
-        "D005": "Electricity Department",
+        "D005": "Electricity Distribution Department",
+        "D021": "Road Inspection Cell",
+        "D022": "Water Operations Cell",
+        "D023": "Drainage Operations Cell",
+        "D026": "Health Facility Inspection Cell",
     }
     return did, (fallback_name or fallback_map.get(did) or f"Department {did}")
 
@@ -694,3 +699,166 @@ def setup_demo_ext03(db: Session, scope: str = "BOTH") -> Dict[str, Any]:
             created_ids.append("TASK-LOOP-001")
 
     return {"scope": scope, "synthetic_demo": True, "created_task_ids": created_ids}
+
+
+_MULTI_DEPT_SPECS = [
+    {
+        "group": "water",
+        "default_dept": "D002",
+        "aliases": {"D002", "D022"},
+        "title": "Repair burst water pipeline / stop leakage",
+        "description": "Isolate and repair water pipeline burst or active leakage before road resurfacing begins.",
+        "priority": "CRITICAL",
+        "hours": 24,
+        "pattern": re.compile(
+            r"\b(water|pipline|pipeline|pipe\s*line|pipe|burst|leak(?:age|ing|s)?|tap|supply)\b|पाणी|पाईप|गळती|पानी|पाइप",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "group": "electricity",
+        "default_dept": "D005",
+        "aliases": {"D005"},
+        "title": "Inspect & repair damaged streetlight / electrical hazard",
+        "description": "Parallel safety inspection and repair of affected street lamp, pole, or exposed wiring.",
+        "priority": "HIGH",
+        "hours": 36,
+        "pattern": re.compile(
+            r"\b(street\s*lamps?|street\s*lights?|streetlamps?|streetlights?|lamps?|lights?|poles?|electri\w*|wires?|wiring|cables?|shock)\b|पथदिवे|वीज|बिजली|खांब|तार",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "group": "drainage",
+        "default_dept": "D003",
+        "aliases": {"D003", "D023"},
+        "title": "Clear blocked drainage / sanitation hazard",
+        "description": "Clear affected drain, sewage overflow, or waste buildup caused by the incident.",
+        "priority": "HIGH",
+        "hours": 36,
+        "pattern": re.compile(
+            r"\b(drain\w*|sewag\w*|sewers?|garbag\w*|waste|trash|litter|dumping|sanit\w*)\b|नाली|गटार|कचरा",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "group": "road",
+        "default_dept": "D001",
+        "aliases": {"D001", "D021"},
+        "title": "Repair & resurface damaged road",
+        "description": "Restore washed-out or damaged road surface after underground pipe/drainage repairs complete.",
+        "priority": "HIGH",
+        "hours": 72,
+        "pattern": re.compile(
+            r"\b(roads?|rodes?|pothol\w*|footpaths?|sidewalks?|pavements?|asphalt)\b|रस्ता|रस्ते|खड्डे|सड़क|सडक|गड्ढे",
+            re.IGNORECASE,
+        ),
+    },
+]
+
+
+def detect_multi_departments(text: str, primary_department_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Detect distinct civic departments mentioned in a complaint (typo-tolerant, multilingual).
+
+    Strips 'street lamp' / 'street light' phrases so they never falsely match Road.
+    Returns specs in execution order; returns [] if fewer than 2 distinct departments match.
+    """
+    cleaned = (text or "").lower()
+    if not cleaned.strip():
+        return []
+    prim = (primary_department_id or "").strip().upper()
+    matched: List[Dict[str, Any]] = []
+    seen_groups: set[str] = set()
+
+    for spec in _MULTI_DEPT_SPECS:
+        target_text = cleaned
+        if spec["group"] == "road":
+            target_text = re.sub(r"street[\s\-]*(lamps?|lights?)", " ", target_text)
+        if spec["pattern"].search(target_text) or (prim and prim in spec["aliases"]):
+            if spec["group"] in seen_groups:
+                continue
+            seen_groups.add(spec["group"])
+            dept_id = prim if (prim and prim in spec["aliases"]) else spec["default_dept"]
+            matched.append({**spec, "department_id": dept_id})
+
+    return matched if len(matched) >= 2 else []
+
+
+def auto_create_multi_dept_tasks(db: Session, ticket: GrievanceTicket) -> List[DepartmentTask]:
+    """Idempotently decompose a multi-department grievance into linked `DepartmentTask` rows.
+
+    - Water (D002/D022) and Electricity (D005) start READY in parallel.
+    - Road (D001/D021) starts BLOCKED waiting for Water (or Drainage if no Water task exists).
+    - Does nothing for single-department complaints or if tasks already exist for this grievance.
+    """
+    existing = (
+        db.query(DepartmentTask)
+        .filter(DepartmentTask.grievance_id == ticket.grievance_id)
+        .order_by(DepartmentTask.created_at.asc())
+        .all()
+    )
+    if existing:
+        return existing
+
+    combined_text = f"{ticket.raw_text or ''} {ticket.ai_summary or ''}"
+    specs = detect_multi_departments(combined_text, ticket.department_id)
+    if len(specs) < 2:
+        return []
+
+    now = utcnow()
+    created_by_group: Dict[str, DepartmentTask] = {}
+    created_tasks: List[DepartmentTask] = []
+
+    for idx, spec in enumerate(specs, start=1):
+        did, dname = resolve_department(db, spec["department_id"])
+        tid = f"{ticket.grievance_id}-T{idx}"
+        task = DepartmentTask(
+            task_id=tid,
+            grievance_id=ticket.grievance_id,
+            data_scope="PRODUCTION",
+            title=spec["title"],
+            description=spec["description"],
+            department_id=did,
+            department_name=dname,
+            assigned_officer_name=f"{dname} Duty Queue",
+            priority=spec["priority"],
+            is_mandatory=True,
+            status="READY",
+            deadline=now + timedelta(hours=spec["hours"]),
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(task)
+        created_by_group[spec["group"]] = task
+        created_tasks.append(task)
+
+    db.flush()
+
+    # Wire dependency DAG: Road waits for Water (or Drainage when Water is absent).
+    road_task = created_by_group.get("road")
+    blocker_task = created_by_group.get("water") or created_by_group.get("drainage")
+    if road_task and blocker_task:
+        add_dependency(db, road_task, blocker_task.task_id, None, "AI_SYSTEM")
+
+    for t in created_tasks:
+        if t.status == "READY":
+            _record_status_change(
+                db, t, None, "READY", None, "AI_SYSTEM",
+                "Auto-created from multi-department grievance; ready to start in parallel.",
+            )
+
+    dept_summary = ", ".join(
+        f"{t.task_id} ({t.department_id}: {t.status})" for t in created_tasks
+    )
+    log_ai_action(
+        db=db,
+        grievance_id=ticket.grievance_id,
+        action_type="MULTI_DEPT_TASKS_CREATED",
+        confidence=0.95,
+        reasoning=f"Decomposed grievance into {len(created_tasks)} linked department tasks: {dept_summary}.",
+        actor="AI_SYSTEM",
+    )
+    db.commit()
+    for t in created_tasks:
+        db.refresh(t)
+    return created_tasks
