@@ -505,3 +505,64 @@ class HotspotReviewRequest(BaseModel):
     recommendation_text: Optional[str] = Field(default=None, max_length=2000)
     inspection_findings: Optional[str] = Field(default=None, max_length=4000)
     officer_notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+# --- Extension 03: Department Dependencies & Hand-off Loops ---
+
+TaskStatusValue = Literal[
+    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "COMPLETED", "REJECTED", "ESCALATED"
+]
+
+
+class TaskCreateRequest(BaseModel):
+    task_id: Optional[str] = Field(default=None, max_length=64)
+    title: str = Field(..., min_length=2, max_length=255)
+    description: str = Field(default="", max_length=2000)
+    department_id: str = Field(..., min_length=1, max_length=64)
+    assigned_officer_id: Optional[int] = None
+    assigned_officer_name: Optional[str] = Field(default=None, max_length=255)
+    priority: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] = "MEDIUM"
+    is_mandatory: bool = True
+    deadline_hours: int = Field(default=48, ge=1, le=2400)
+    depends_on_task_ids: List[str] = Field(default_factory=list)
+
+
+class TaskUpdateRequest(BaseModel):
+    status: Optional[TaskStatusValue] = None
+    completion_remarks: Optional[str] = Field(default=None, max_length=2000)
+    progress_notes: Optional[str] = Field(default=None, max_length=2000)
+    meaningful_progress: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class TaskAssignRequest(BaseModel):
+    department_id: Optional[str] = Field(default=None, max_length=64)
+    assigned_officer_id: Optional[int] = None
+    assigned_officer_name: str = Field(..., min_length=1, max_length=255)
+    reason: str = Field(default="Ownership assignment", max_length=1000)
+
+
+class TaskTransferRequest(BaseModel):
+    to_department_id: str = Field(..., min_length=1, max_length=64)
+    to_officer_id: Optional[int] = None
+    to_officer_name: Optional[str] = Field(default=None, max_length=255)
+    reason: str = Field(..., min_length=2, max_length=1000)
+    progress_notes: str = Field(default="", max_length=2000)
+    meaningful_progress: bool = False
+
+
+class TaskDependencyRequest(BaseModel):
+    depends_on_task_id: str = Field(..., min_length=1, max_length=64)
+
+
+class ResolveLoopRequest(BaseModel):
+    assigned_department_id: str = Field(..., min_length=1, max_length=64)
+    assigned_officer_id: Optional[int] = None
+    assigned_officer_name: str = Field(..., min_length=1, max_length=255)
+    decision: str = Field(..., min_length=3, max_length=2000)
+    override_reason: str = Field(..., min_length=3, max_length=1000)
+    resume_status: Optional[Literal["READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD"]] = None
+
+
+class TaskDemoRequest(BaseModel):
+    scope: Literal["DEMO_A", "DEMO_B", "BOTH"] = "BOTH"

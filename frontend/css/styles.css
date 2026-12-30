@@ -264,3 +264,12 @@ button,input,select{min-height:44px}
 .hs-list li{margin:.25rem 0}
 .hs-cards{display:grid;gap:.6rem;margin-top:.65rem}
 .hs-card{background:var(--card)}
+
+/* Extension 03: Department Coordination & Task Dependencies UI */
+.tk-flow{display:grid;gap:.55rem}
+.tk-node{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--brand);border-radius:10px;padding:.75rem .9rem}
+.tk-node.BLOCKED{border-left-color:var(--warn);background:#fffcf5}
+.tk-node.ESCALATED{border-left-color:var(--bad);background:#fef6f5}
+.tk-node.COMPLETED{border-left-color:var(--ok);background:#f5fbf7}
+.tk-block{font-size:.82rem;color:var(--warn);font-weight:600;margin-top:.2rem}
+.tk-loop{font-size:.82rem;color:var(--bad);font-weight:700;margin-top:.2rem}

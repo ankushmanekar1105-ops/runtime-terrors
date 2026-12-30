@@ -16,6 +16,7 @@
 *.sqlite3
 chroma_db/
 backend/uploads/
+backend/private_media/
 
 # Python
 venv/

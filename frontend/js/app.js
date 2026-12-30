@@ -45,8 +45,9 @@ function recorder(box, onResult) {
         if (!box.isConnected) return;
         mic.classList.remove("on"); mic.disabled = true; status.textContent = "Writing your letter…";
         const form = new FormData();
-        form.append("audio", new Blob(chunks, { type }), "speech." + (type.includes("mp4") ? "mp4" : "webm"));
+        form.append("file", new Blob(chunks, { type }), "speech." + (type.includes("mp4") ? "mp4" : "webm"));
         form.append("language", language.value);
+        form.append("taluka", session.user?.taluka || "Nanded");
         try { const result = await api.voice(form); if (box.isConnected) onResult(result, language.value); }
         catch (e) { toast(e.message); }
         reset();
@@ -146,6 +147,7 @@ function home(role = "CITIZEN", signup = false) {
       const loginPayload = { identifier: data.identifier, secret: data.secret };
       if (data.totp_code) loginPayload.totp_code = data.totp_code;
       const res = await api.login(loginPayload);
+      if (!res?.access_token) throw new Error("Sign in did not return an access token.");
       const meta = ROLE_MATRIX[officerRole];
       session.user = {
         ...res,
@@ -158,7 +160,17 @@ function home(role = "CITIZEN", signup = false) {
       location.hash = r === "POLICY_ADMIN" ? "policy-admin" : (["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(r) ? "queue" : "home");
       return;
     }
-    session.user = await (signup ? api.signup(data) : api.login({ ...data, role }));
+    if (signup) {
+      const res = await api.signup(data);
+      if (!res?.access_token) throw new Error("Account created, but sign in failed. Please sign in with your mobile number and PIN.");
+      session.user = res;
+      toast("Account created! Welcome.");
+      location.hash = "home";
+      return;
+    }
+    const res = await api.login({ ...data, role });
+    if (!res?.access_token) throw new Error("Sign in did not return an access token.");
+    session.user = res;
     location.hash = "home";
   });
 }
@@ -532,10 +544,10 @@ function fileView() {
   app.querySelectorAll("[data-mode]").forEach(b => (b.onclick = () => choose(b.dataset.mode)));
   recorder($("#voice"), (r, language) => {
     form.hidden = false;
-    form.raw_text.value = r.letter;
+    form.raw_text.value = r.transcript || r.masked_text || "";
     $("#voice").scrollIntoView();
     form.language.value = language;
-    $("#summary").textContent = "Summary: " + r.summary;
+    $("#summary").textContent = r.summary ? "Summary: " + r.summary : "";
     clearReview();
   });
   choose(mode);
@@ -754,7 +766,9 @@ function queueView() {
       ${u.officer_department ? `<p class="muted" style="margin:.35rem 0 0">${esc(u.officer_department)}</p>` : ""}
     </div>` : "";
   app.innerHTML = `<h1>Complaint queue</h1>${roleCard}<div id="counts"></div>
+    <div id="officer-ev-pending"></div>
     <div id="officer-conn" class="panel" style="margin:1rem 0"></div>
+    <div id="officer-tasks" class="panel" style="margin:1rem 0"></div>
     <div id="officer-hotspots" class="panel" style="margin:1rem 0"></div>
     <div class="row"><label>Search<input id="search" type="search" placeholder="ID, summary or department"></label>
     <label>Status<select id="status"><option value="">All</option>${options(["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"])}</select></label>
@@ -811,6 +825,8 @@ function queueView() {
     filter();
   });
   loadOverview();
+  if (window.renderPendingEvidenceBanner) window.renderPendingEvidenceBanner($("#officer-ev-pending"));
+  if (window.renderTasksPanel) window.renderTasksPanel($("#officer-tasks"));
   if (window.renderHotspotsPanel) window.renderHotspotsPanel($("#officer-hotspots"));
   ["#search", "#status", "#priority", "#attention"].forEach(s => ($(s).oninput = filter));
 }
@@ -841,6 +857,10 @@ async function showDetail(t) {
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
   const history = $("#history");
   const followupsBox = $("#followups");
+  const evidenceBox = $("#evidence");
+  if (evidenceBox && window.renderEvidencePanel) {
+    window.renderEvidencePanel(evidenceBox, t.grievance_id);
+  }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
     if (followupsBox) {
@@ -1383,10 +1403,16 @@ function render() {
   if (dialog.open) dialog.close();
   if (page === "accept-invite") {
     $("#nav").innerHTML = `<a href="#">Sign in</a>`;
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
     const params = new URLSearchParams(queryStr);
     return acceptInviteView(params.get("token") || "");
   }
-  if (!user) { $("#nav").innerHTML = ""; return home(); }
+  if (!user || !user.access_token) {
+    if (user) session.user = null;
+    $("#nav").innerHTML = "";
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
+    return home();
+  }
   const links = user.role === "POLICY_ADMIN"
     ? [["policy-admin", "Policy Versions"]]
     : ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(user.role)
@@ -1395,7 +1421,13 @@ function render() {
   const current = links.some(([k]) => k === page) ? page : links[0][0];
   $("#nav").innerHTML = links.map(([k, v]) => `<a href="#${k}" ${k === current ? 'aria-current="page"' : ""}>${v}</a>`).join("") +
     `<button class="ghost" id="out">Sign out</button>`;
-  $("#out").onclick = () => { session.user = null; location.hash = ""; render(); };
+  $("#out").onclick = () => {
+    session.user = null;
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
+    location.hash = "";
+    render();
+  };
+  if (window.syncChatbotAuth) window.syncChatbotAuth();
   ({ home: dashView, file: fileView, mine: mineView, queue: queueView, "policy-admin": policyAdminView })[current]();
 }
 addEventListener("online", async () => {

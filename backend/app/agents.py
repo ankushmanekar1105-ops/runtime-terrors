@@ -403,13 +403,67 @@ def _estimate_urgency(text: str, category) -> str:
 
 
 def _gemini_models() -> List[str]:
-    primary = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    chain = [primary, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    primary = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    chain = [primary, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
     dedup: List[str] = []
     for m in chain:
         if m not in dedup:
             dedup.append(m)
     return dedup
+
+
+def _try_groq_whisper_transcribe(
+    audio_bytes: bytes,
+    audio_mime: str = "audio/webm",
+    language_hint: str = "",
+) -> Tuple[Optional[str], str]:
+    """Optional Groq Whisper fallback (`whisper-large-v3-turbo`) via httpx.
+
+    Returns (transcript_text, source_or_reason). Only activates when a real
+    (non-placeholder) GROQ_API_KEY is configured.
+    """
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key or api_key.startswith("your_"):
+        return None, "GROQ_API_KEY missing or placeholder"
+
+    model = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
+    ext_map = {
+        "audio/webm": "webm",
+        "audio/mp4": "mp4",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/ogg": "ogg",
+        "audio/flac": "flac",
+        "audio/m4a": "m4a",
+    }
+    ext = ext_map.get((audio_mime or "").split(";", 1)[0].strip().lower(), "webm")
+    data: Dict[str, str] = {"model": model}
+    lang_code = (language_hint or "").strip().lower()[:2]
+    if lang_code in ("en", "hi", "mr"):
+        data["language"] = lang_code
+
+    try:
+        import httpx
+
+        resp = httpx.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            files={"file": (f"speech.{ext}", audio_bytes, audio_mime or "audio/webm")},
+            data=data,
+            timeout=30.0,
+        )
+        if resp.status_code != 200:
+            logger.warning("Groq Whisper transcription failed with HTTP %s", resp.status_code)
+            return None, f"groq HTTP {resp.status_code}"
+        text_out = (resp.json().get("text") or "").strip()
+        if not text_out:
+            return None, "groq returned empty transcript"
+        return text_out, f"groq/{model}"
+    except Exception as exc:
+        logger.warning("Groq Whisper transcription error: %s", type(exc).__name__)
+        return None, f"groq: {type(exc).__name__}"
 
 
 def _try_gemini_intake(
@@ -572,7 +626,23 @@ def run_intake_agent(
             "model_used": source_note,
         }
 
-    # Offline fallback path
+    # Offline fallback path — for audio, try Groq Whisper before giving up.
+    transcription_source = "text"
+    groq_reason = ""
+    if audio_bytes and not masked_input:
+        whisper_text, groq_note = _try_groq_whisper_transcribe(
+            audio_bytes=audio_bytes,
+            audio_mime=audio_mime,
+            language_hint=language_hint,
+        )
+        if whisper_text:
+            masked_input = mask_pii(whisper_text)
+            detected_language = normalize_language_label(language_hint, whisper_text)
+            transcription_source = groq_note
+            logger.info("Audio transcribed via Groq Whisper fallback (%s).", groq_note)
+        else:
+            groq_reason = groq_note
+
     logger.warning("Intake using offline fallback (%s)", source_note)
     if audio_bytes and not masked_input:
         return {
@@ -595,7 +665,7 @@ def run_intake_agent(
             "ai_warning": get_ai_offline_warning(detected_language),
             "model_used": "offline_fallback",
             "audio_unavailable": True,
-            "fallback_reason": source_note,
+            "fallback_reason": f"{source_note}; {groq_reason}" if groq_reason else source_note,
         }
 
     # Strip injected directive clauses before topic scoring so adversarial keywords don't hijack routing
@@ -623,7 +693,7 @@ def run_intake_agent(
         {
             "masked_text": masked_input,
             "transcript": masked_input,
-            "transcription_source": "text",
+            "transcription_source": transcription_source,
             "category_id": category.category_id,
             "secondary_category_id": secondary,
             "taluka": taluka,

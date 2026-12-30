@@ -18,7 +18,7 @@ async function request(path, { method = "GET", body, extraHeaders = {} } = {}) {
   if (!res.ok) {
     if (method === "DELETE" && (res.status === 405 || data.detail === "Not Found"))
       throw new Error("Delete is not on the server yet. Redeploy the backend with the new main.py.");
-    if (res.status === 401 && token) { session.user = null; location.hash = ""; dispatchEvent(new Event("hashchange")); }
+    if (res.status === 401 && session.user) { session.user = null; location.hash = ""; dispatchEvent(new Event("hashchange")); }
     const d = data.detail;
     throw new Error(typeof d === "string" ? d : d?.[0]?.msg || `Request failed (${res.status}).`);
   }
@@ -38,6 +38,7 @@ const api = {
   voice: body => post("voice", body),
   login: body => post("login", body),
   signup: body => post("signup", body),
+  verify: token => post("verify", { token }),
   categories: async () => request(route("categories")),
   draft: body => post("draft", body),
   submit: (body, idempotencyKey = "") => post("submit", body, "", idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
@@ -59,6 +60,27 @@ const api = {
   analyzeHotspots: (use_ai = true) => post("hotspotsAnalyze", { use_ai }),
   runHotspotDemo: (scope = "BOTH", use_ai = true) => post("hotspotsDemo", { scope, use_ai }),
   reviewHotspot: async (id, body) => request(route("hotspotReview", id), { method: "PATCH", body }),
+  evidenceList: async id => request(route("evidenceList", id)),
+  uploadCaseImage: async (id, formData, idemKey) => request(route("evidenceUpload", id), { method: "POST", body: formData, extraHeaders: { "Idempotency-Key": idemKey } }),
+  scanAttachment: async id => request(route("attachmentScan", id), { method: "POST" }),
+  linkEvidence: (id, body) => post("evidenceLink", body, id),
+  reviewEvidence: async (id, body) => request(route("evidenceReview", id), { method: "PATCH", body }),
+  pendingEvidence: async () => request(route("evidencePending")),
+  fetchAttachmentBlobUrl: async id => {
+    const token = session.user?.access_token;
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const res = await fetch(API_BASE + route("attachmentContent", id), { headers });
+    if (!res.ok) throw new Error(`Preview unavailable (${res.status})`);
+    return URL.createObjectURL(await res.blob());
+  },
+  tasks: async (query = "") => request(route("tasks") + (query ? `?${query}` : "")),
+  taskHistory: async id => request(route("taskHistory", id)),
+  assignTask: (id, body) => post("taskAssign", body, id),
+  updateTask: async (id, body) => request(route("taskDetail", id), { method: "PATCH", body }),
+  transferTask: (id, body) => post("taskTransfer", body, id),
+  resolveTaskLoop: (id, body) => post("taskResolveLoop", body, id),
+  runTaskDemo: (scope = "BOTH") => post("tasksDemo", { scope }),
+  escalations: async () => request(route("escalations")),
   securityEvents: async () => request(route("securityEvents")),
   runSecurityDemo: () => post("securityDemo", {}),
   mine: async () => request(route("mine")),

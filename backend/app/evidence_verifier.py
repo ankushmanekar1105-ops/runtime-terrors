@@ -887,3 +887,258 @@ def verify_evidence_submission(
         "uncertain": uncertain,
         "needs_human_review": needs_human_review,
     }
+
+
+def _read_attachment_bytes_safe(att) -> Optional[bytes]:
+    """Read sanitized preview bytes (or quarantined original only for server-side EXIF/hash verification)."""
+    from app.media_service import read_private_object
+
+    for key in (getattr(att, "preview_object_key", None), getattr(att, "object_key", None)):
+        if key:
+            try:
+                return read_private_object(key)
+            except Exception:
+                continue
+    return None
+
+
+def _build_exif_summary_from_attachment(att, raw_bytes: Optional[bytes]) -> Dict[str, Any]:
+    """Build EXIF metadata summary preferring persisted Attachment fields (extracted pre-strip)."""
+    exif: Dict[str, Any] = {
+        "captured_at": None,
+        "timestamp_source": "missing",
+        "latitude": None,
+        "longitude": None,
+        "gps_source": "missing",
+    }
+    if getattr(att, "captured_at", None) is not None:
+        dt = att.captured_at
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        exif["captured_at"] = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        exif["timestamp_source"] = "exif_stored"
+    if getattr(att, "restricted_lat", None) is not None and getattr(att, "restricted_lon", None) is not None:
+        exif["latitude"] = float(att.restricted_lat)
+        exif["longitude"] = float(att.restricted_lon)
+        exif["gps_source"] = "exif_stored"
+
+    if raw_bytes and (exif["captured_at"] is None or exif["latitude"] is None):
+        parsed = extract_exif_metadata(raw_bytes)
+        if exif["captured_at"] is None and parsed.get("captured_at"):
+            exif["captured_at"] = parsed["captured_at"]
+            exif["timestamp_source"] = parsed.get("timestamp_source", "exif")
+        if exif["latitude"] is None and parsed.get("latitude") is not None and parsed.get("longitude") is not None:
+            exif["latitude"] = parsed["latitude"]
+            exif["longitude"] = parsed["longitude"]
+            exif["gps_source"] = parsed.get("gps_source", "exif")
+    return exif
+
+
+def verify_attachment_pair(
+    db,
+    ticket,
+    baseline_att,
+    after_att,
+    work_note: str = "",
+    landmark_confirmed: bool = False,
+    enable_ai: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Unified Extension 04 verification adapter for the live Attachment + EvidenceSubmission schema.
+
+    Reuses all deterministic anti-spoofing checks (SHA-256, pHash, dHash, 5-region crop hashes,
+    cross-grievance reuse, EXIF timestamp/GPS mismatch, blur/resolution quality) and optional
+    multimodal Gemini Vision comparison.
+
+    Never auto-approves evidence and never treats missing metadata or blur as proof of fraud.
+    """
+    from types import SimpleNamespace
+    from app.database import Attachment
+
+    if enable_ai is None:
+        enable_ai = os.getenv("EVIDENCE_ENABLE_AI", "true").strip().lower() not in ("0", "false", "no")
+
+    base_bytes = _read_attachment_bytes_safe(baseline_att) if baseline_att else None
+    after_bytes = _read_attachment_bytes_safe(after_att) if after_att else None
+
+    # Read original (pre-strip) bytes if available so EXIF metadata can still be inspected
+    from app.media_service import read_private_object
+    base_orig = None
+    after_orig = None
+    if baseline_att and baseline_att.object_key:
+        try:
+            base_orig = read_private_object(baseline_att.object_key)
+        except Exception:
+            base_orig = base_bytes
+    if after_att and after_att.object_key:
+        try:
+            after_orig = read_private_object(after_att.object_key)
+        except Exception:
+            after_orig = after_bytes
+
+    base_hashes = compute_perceptual_hashes(base_bytes) if base_bytes else {"phash": None, "dhash": None, "crop_hashes": [], "blur_score": None}
+    after_hashes = compute_perceptual_hashes(after_bytes) if after_bytes else {"phash": None, "dhash": None, "crop_hashes": [], "blur_score": None}
+
+    base_exif = _build_exif_summary_from_attachment(baseline_att, base_orig) if baseline_att else {}
+    after_exif = _build_exif_summary_from_attachment(after_att, after_orig) if after_att else {}
+
+    # Build temporary evidence namespace expected by run_deterministic_checks / run_gemini_vision_check
+    pseudo_ev = SimpleNamespace(
+        id="__current__",
+        grievance_id=ticket.grievance_id,
+        after_note_text=work_note or "",
+        before_photo_path="present" if base_bytes else None,
+        before_mime_type=getattr(baseline_att, "validated_mime", "image/jpeg") if baseline_att else None,
+        before_sha256=getattr(baseline_att, "sha256", None) if baseline_att else None,
+        before_phash=base_hashes["phash"],
+        before_dhash=base_hashes["dhash"],
+        before_crop_hashes=base_hashes["crop_hashes"],
+        before_width=getattr(baseline_att, "width", None) if baseline_att else None,
+        before_height=getattr(baseline_att, "height", None) if baseline_att else None,
+        before_blur_score=base_hashes["blur_score"],
+        before_exif_json=base_exif,
+        after_photo_path="present" if after_bytes else None,
+        after_mime_type=getattr(after_att, "validated_mime", "image/jpeg") if after_att else None,
+        after_sha256=getattr(after_att, "sha256", None) if after_att else None,
+        after_phash=after_hashes["phash"],
+        after_dhash=after_hashes["dhash"],
+        after_crop_hashes=after_hashes["crop_hashes"],
+        after_width=getattr(after_att, "width", None) if after_att else None,
+        after_height=getattr(after_att, "height", None) if after_att else None,
+        after_blur_score=after_hashes["blur_score"],
+        after_exif_json=after_exif,
+    )
+
+    # Cross-grievance reuse checks against prior attachments on OTHER grievances (bounded for speed)
+    cur_ids = {getattr(baseline_att, "attachment_id", None), getattr(after_att, "attachment_id", None)}
+    prior_atts = (
+        db.query(Attachment)
+        .filter(
+            Attachment.grievance_id.isnot(None),
+            Attachment.grievance_id != ticket.grievance_id,
+            Attachment.attachment_id.notin_([i for i in cur_ids if i]),
+            Attachment.scan_status != "REJECTED",
+        )
+        .order_by(Attachment.uploaded_at.desc())
+        .limit(40)
+        .all()
+    )
+    prior_pseudos = []
+    for pa in prior_atts:
+        p_bytes = _read_attachment_bytes_safe(pa)
+        p_ph = p_dh = None
+        p_crops: List[str] = []
+        if p_bytes:
+            try:
+                ph_info = compute_perceptual_hashes(p_bytes)
+                p_ph, p_dh, p_crops = ph_info["phash"], ph_info["dhash"], ph_info["crop_hashes"]
+            except Exception:
+                pass
+        is_before = pa.purpose in ("ISSUE", "BEFORE")
+        prior_pseudos.append(
+            SimpleNamespace(
+                id=pa.attachment_id,
+                grievance_id=pa.grievance_id,
+                before_sha256=pa.sha256 if is_before else None,
+                before_phash=p_ph if is_before else None,
+                before_dhash=p_dh if is_before else None,
+                before_crop_hashes=p_crops if is_before else [],
+                after_sha256=pa.sha256 if not is_before else None,
+                after_phash=p_ph if not is_before else None,
+                after_dhash=p_dh if not is_before else None,
+                after_crop_hashes=p_crops if not is_before else [],
+            )
+        )
+
+    matched, suspicious, uncertain = run_deterministic_checks(pseudo_ev, ticket, prior_pseudos)
+
+    if not landmark_confirmed:
+        uncertain.append(_make_finding(
+            "LANDMARK_UNCONFIRMED",
+            "Landmark continuity between baseline and after photos has not been confirmed by the officer.",
+        ))
+
+    ai_result = None
+    ai_status = "NOT_RUN"
+    ai_model: Optional[str] = None
+    if enable_ai and (base_bytes or after_bytes):
+        ai_result = run_gemini_vision_check(
+            ticket=ticket,
+            evidence=pseudo_ev,
+            before_bytes=base_bytes,
+            after_bytes=after_bytes,
+            det_matched=matched,
+            det_suspicious=suspicious,
+            det_uncertain=uncertain,
+            enable_ai=True,
+        )
+        if ai_result:
+            ai_status = "COMPLETED"
+            ai_model = str(ai_result.get("_model") or "gemini")
+            explanation = mask_pii(str(ai_result.get("explanation") or "")).strip()
+            for obs in ai_result.get("matched") or []:
+                if str(obs).strip():
+                    matched.append(_make_finding("AI_MATCHED", mask_pii(str(obs).strip())))
+            for obs in ai_result.get("suspicious") or []:
+                if str(obs).strip():
+                    suspicious.append(_make_finding("AI_SUSPICIOUS", mask_pii(str(obs).strip())))
+            for obs in ai_result.get("uncertain") or []:
+                if str(obs).strip():
+                    uncertain.append(_make_finding("AI_UNCERTAIN", mask_pii(str(obs).strip())))
+        else:
+            ai_status = "FALLBACK_DETERMINISTIC"
+            explanation = (
+                "Gemini Vision analysis could not run or returned invalid output; "
+                "deterministic file, hash, crop, quality, timestamp, and location checks were retained for human review."
+            )
+    else:
+        ai_status = "NOT_RUN"
+        explanation = (
+            "Automated visual AI comparison was not executed; deterministic integrity checks were completed. "
+            "Human review is required."
+        )
+
+    if suspicious:
+        verdict = "SUSPICIOUS"
+    elif uncertain:
+        verdict = "NEEDS_MORE_EVIDENCE"
+    else:
+        verdict = "PLAUSIBLE"
+
+    uncertainty_flags: List[str] = []
+    for item in suspicious + uncertain:
+        code = item.get("code")
+        if code and code not in uncertainty_flags:
+            uncertainty_flags.append(code)
+    if base_exif.get("captured_at") is None or after_exif.get("captured_at") is None:
+        if "MISSING_CAPTURE_TIME" not in uncertainty_flags:
+            uncertainty_flags.append("MISSING_CAPTURE_TIME")
+    if base_exif.get("latitude") is None or after_exif.get("latitude") is None:
+        if "MISSING_GPS_HUMAN_CHECK" not in uncertainty_flags:
+            uncertainty_flags.append("MISSING_GPS_HUMAN_CHECK")
+
+    # Flatten into structured ai_findings list compatible with JSON column
+    ai_findings: List[Dict[str, Any]] = [
+        {"bucket": "summary", "code": "VERDICT", "detail": verdict},
+        {"bucket": "summary", "code": "AI_EXPLANATION", "detail": explanation},
+        {"bucket": "disclaimer", "code": "AI_DISCLAIMER", "detail": AI_DISCLAIMER},
+    ]
+    for bucket_name, items in (("matched", matched), ("suspicious", suspicious), ("uncertain", uncertain)):
+        for it in items:
+            ai_findings.append({"bucket": bucket_name, **it})
+
+    uncertainty_note = (
+        f"{verdict}: {explanation} {AI_DISCLAIMER}"
+    )
+    return {
+        "verdict": verdict,
+        "ai_assessment_status": ai_status,
+        "ai_model_version": ai_model,
+        "ai_uncertainty": uncertainty_note,
+        "ai_findings": ai_findings,
+        "uncertainty_flags": uncertainty_flags,
+        "matched": matched,
+        "suspicious": suspicious,
+        "uncertain": uncertain,
+        "disclaimer": AI_DISCLAIMER,
+    }
