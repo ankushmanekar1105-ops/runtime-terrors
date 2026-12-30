@@ -62,6 +62,18 @@ def get_local_storage_dir() -> Path:
     return _BACKEND_DIR / "storage_uploads"
 
 
+def missing_s3_env_vars() -> list[str]:
+    """Return names of required S3 env vars that are missing or blank (never values)."""
+    required = (
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION",
+        "STORAGE_BUCKET",
+    )
+    return [name for name in required if not os.getenv(name, "").strip()]
+
+
 def log_storage_backend_status() -> str:
     """Log active storage backend once at startup and return its mode ('s3' or 'local')."""
     global _fallback_warned
@@ -76,10 +88,11 @@ def log_storage_backend_status() -> str:
         return "s3"
     local_dir = get_local_storage_dir()
     if not _fallback_warned:
+        missing = missing_s3_env_vars()
         logger.warning(
-            "S3 env vars not fully configured (need AWS_ENDPOINT_URL_S3, AWS_ACCESS_KEY_ID, "
-            "AWS_SECRET_ACCESS_KEY, AWS_REGION, STORAGE_BUCKET). Falling back to local ephemeral "
+            "S3 env vars not fully configured — missing/empty: %s. Falling back to local ephemeral "
             "storage at %s — files WILL be lost on container restart/redeploy.",
+            ", ".join(missing),
             local_dir,
         )
         _fallback_warned = True
