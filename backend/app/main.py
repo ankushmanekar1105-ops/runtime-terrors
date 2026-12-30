@@ -2694,3 +2694,4 @@ async def chat_with_gemini(request: Request):
         )
 
     return ChatResponse(reply=reply)
+
