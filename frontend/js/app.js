@@ -28,6 +28,14 @@ function recorder(box, onResult) {
     <p class="status" role="status">Tap and speak in any of the three languages</p>
     <label>Write the letter in<select><option value="en">English</option><option value="hi">हिन्दी</option><option value="mr">मराठी</option></select></label></div>`;
   const mic = $(".mic", box), status = $(".status", box), language = $("select", box);
+  if (window.SukrutI18n) {
+    language.value = window.SukrutI18n.getLang();
+    const syncVoiceLang = e => {
+      if (!box.isConnected) return removeEventListener("sukrut:langchange", syncVoiceLang);
+      language.value = e.detail?.lang || window.SukrutI18n.getLang();
+    };
+    addEventListener("sukrut:langchange", syncVoiceLang);
+  }
   let media;
   const reset = () => { mic.classList.remove("on"); mic.disabled = false; mic.setAttribute("aria-label", "Start recording"); status.textContent = "Tap and speak in any of the three languages"; };
   mic.onclick = async () => {
@@ -403,6 +411,14 @@ function fileView() {
     <section id="review" class="panel review-sticky" aria-live="polite"><h2>Review</h2><p class="muted">The department, priority and deadline will appear here before anything is submitted.</p>
       <ol class="review-steps"><li><b>1. Describe the issue</b><span>Pick a language, category and location.</span></li><li><b>2. Privacy &amp; routing</b><span>Personal details are masked automatically.</span></li><li><b>3. Confirm &amp; track</b><span>Submit once you verify the deadline and department.</span></li></ol></section></div>`;
   const form = $("#draft");
+  if (window.SukrutI18n) {
+    form.language.value = window.SukrutI18n.getLang();
+    const syncFormLang = e => {
+      if (!form.isConnected) return removeEventListener("sukrut:langchange", syncFormLang);
+      form.language.value = e.detail?.lang || window.SukrutI18n.getLang();
+    };
+    addEventListener("sukrut:langchange", syncFormLang);
+  }
   const categorySelect = $("#categorySelect");
   const customWrap = $("#customCategoryWrap");
   const customInput = $("#customCategoryInput");
@@ -1768,6 +1784,7 @@ function render() {
   };
   (routes[current] || dashView)();
   attachPasswordToggles(app);
+  if (window.SukrutI18n) window.SukrutI18n.apply(document.body);
 }
 addEventListener("online", async () => {
   if (window.SukrutOffline && session.user?.role === "CITIZEN") {
