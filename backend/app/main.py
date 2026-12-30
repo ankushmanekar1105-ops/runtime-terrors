@@ -29,6 +29,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
@@ -46,6 +47,7 @@ from app.database import (
     AuditLog,
     CategoryMaster,
     DepartmentDirectory,
+    EvidenceSubmission,
     GrievanceTicket,
     RagCase,
     SessionLocal,
@@ -55,6 +57,13 @@ from app.database import (
     get_db,
     init_db_and_load_csvs,
     utcnow,
+)
+from app.evidence_verifier import (
+    AI_DISCLAIMER,
+    analyze_photo_bytes,
+    resolve_evidence_file,
+    save_evidence_file,
+    verify_evidence_submission,
 )
 from app.gemini_chat import (
     ChatError,
@@ -72,6 +81,10 @@ from app.schemas import (
     CitizenTicketItem,
     CitizenTicketListResponse,
     DisputeRequest,
+    EvidenceListResponse,
+    EvidencePhotoMeta,
+    EvidenceReviewRequest,
+    EvidenceSubmissionResponse,
     GrievanceDraftRequest,
     GrievanceDraftResponse,
     GrievanceSubmitRequest,
@@ -972,3 +985,474 @@ async def chat_with_gemini(request: Request):
         )
 
     return ChatResponse(reply=reply)
+
+
+# --- Extension 04: Field Verification & Anti-Spoofing ---
+
+def _to_evidence_response(ev: EvidenceSubmission, ticket_status: Optional[str] = None) -> EvidenceSubmissionResponse:
+    return EvidenceSubmissionResponse(
+        id=ev.id,
+        grievance_id=ev.grievance_id,
+        evidence_mode=ev.evidence_mode or "before_after",
+        before_photo=EvidencePhotoMeta(
+            available=bool(ev.before_photo_path),
+            download_url=f"/api/evidence/{ev.id}/before" if ev.before_photo_path else None,
+            mime_type=ev.before_mime_type,
+            sha256=ev.before_sha256,
+            phash=ev.before_phash,
+            dhash=ev.before_dhash,
+            width=ev.before_width,
+            height=ev.before_height,
+            blur_score=ev.before_blur_score,
+            exif=ev.before_exif_json if isinstance(ev.before_exif_json, dict) else {},
+            note_text=ev.before_note_text or "",
+            submitted_by=ev.before_submitted_by,
+            uploaded_at=format_iso(ev.before_uploaded_at),
+        ),
+        after_photo=EvidencePhotoMeta(
+            available=bool(ev.after_photo_path),
+            download_url=f"/api/evidence/{ev.id}/after" if ev.after_photo_path else None,
+            mime_type=ev.after_mime_type,
+            sha256=ev.after_sha256,
+            phash=ev.after_phash,
+            dhash=ev.after_dhash,
+            width=ev.after_width,
+            height=ev.after_height,
+            blur_score=ev.after_blur_score,
+            exif=ev.after_exif_json if isinstance(ev.after_exif_json, dict) else {},
+            note_text=ev.after_note_text or "",
+            submitted_by=ev.after_submitted_by,
+            uploaded_at=format_iso(ev.after_uploaded_at),
+        ),
+        ai_verdict=ev.ai_verdict or "NEEDS_MORE_EVIDENCE",
+        ai_source=ev.ai_source or "deterministic_only",
+        ai_explanation=ev.ai_explanation or "",
+        ai_disclaimer=ev.ai_disclaimer or AI_DISCLAIMER,
+        matched=ev.matched_findings if isinstance(ev.matched_findings, list) else [],
+        suspicious=ev.suspicious_findings if isinstance(ev.suspicious_findings, list) else [],
+        uncertain=ev.uncertain_findings if isinstance(ev.uncertain_findings, list) else [],
+        needs_human_review=bool(ev.needs_human_review),
+        review_decision=ev.review_decision or "PENDING",
+        human_reviewer_id=ev.human_reviewer_id,
+        review_notes=ev.review_notes or "",
+        reviewed_at=format_iso(ev.reviewed_at),
+        ticket_status=ticket_status,
+        created_at=format_iso(ev.created_at),
+        updated_at=format_iso(ev.updated_at),
+    )
+
+
+def _apply_photo_to_evidence(
+    ev: EvidenceSubmission,
+    grievance_id: str,
+    slot: str,
+    data: bytes,
+    filename: str,
+    user_id: int,
+    note_text: str = "",
+    captured_at: Optional[str] = None,
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+) -> Dict[str, Any]:
+    meta = analyze_photo_bytes(
+        data=data,
+        filename=filename,
+        fallback_captured_at=captured_at,
+        fallback_lat=latitude,
+        fallback_lon=longitude,
+    )
+    rel_path = save_evidence_file(grievance_id, slot, data, meta["ext"])
+    now = utcnow()
+    safe_note = mask_pii((note_text or "").strip())
+
+    if slot == "before":
+        ev.before_submitted_by = user_id
+        ev.before_photo_path = rel_path
+        ev.before_mime_type = meta["mime_type"]
+        ev.before_sha256 = meta["sha256"]
+        ev.before_phash = meta["phash"]
+        ev.before_dhash = meta["dhash"]
+        ev.before_crop_hashes = meta["crop_hashes"]
+        ev.before_width = meta["width"]
+        ev.before_height = meta["height"]
+        ev.before_blur_score = meta["blur_score"]
+        ev.before_exif_json = meta["exif"]
+        ev.before_note_text = safe_note
+        ev.before_uploaded_at = now
+    else:
+        ev.after_submitted_by = user_id
+        ev.after_photo_path = rel_path
+        ev.after_mime_type = meta["mime_type"]
+        ev.after_sha256 = meta["sha256"]
+        ev.after_phash = meta["phash"]
+        ev.after_dhash = meta["dhash"]
+        ev.after_crop_hashes = meta["crop_hashes"]
+        ev.after_width = meta["width"]
+        ev.after_height = meta["height"]
+        ev.after_blur_score = meta["blur_score"]
+        ev.after_exif_json = meta["exif"]
+        ev.after_note_text = safe_note
+        ev.after_uploaded_at = now
+
+    ev.updated_at = now
+    return meta
+
+
+@app.post(
+    "/api/grievances/{grievance_id}/evidence/before",
+    response_model=EvidenceSubmissionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Evidence"],
+)
+async def upload_citizen_before_photo(
+    grievance_id: str,
+    before_photo: UploadFile = File(...),
+    note_text: str = Form(default=""),
+    captured_at: Optional[str] = Form(default=None),
+    latitude: Optional[float] = Form(default=None),
+    longitude: Optional[float] = Form(default=None),
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Citizen uploads the BEFORE photo linked to their own grievance."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=403, detail="You can only upload before photos for your own grievances.")
+
+    raw_bytes = await before_photo.read()
+    ev = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.grievance_id == grievance_id, EvidenceSubmission.after_photo_path.is_(None))
+        .order_by(EvidenceSubmission.id.desc())
+        .first()
+    )
+    if ev is None:
+        ev = EvidenceSubmission(
+            grievance_id=grievance_id,
+            evidence_mode="before_after",
+            ai_verdict="NEEDS_MORE_EVIDENCE",
+            ai_source="deterministic_only",
+            ai_explanation="Citizen before-photo uploaded. Awaiting officer repair (after) photo for comparison.",
+            ai_disclaimer=AI_DISCLAIMER,
+            needs_human_review=False,
+            review_decision="PENDING",
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        db.add(ev)
+        db.flush()
+
+    try:
+        _apply_photo_to_evidence(
+            ev=ev,
+            grievance_id=grievance_id,
+            slot="before",
+            data=raw_bytes,
+            filename=before_photo.filename or "before.jpg",
+            user_id=user.id,
+            note_text=note_text,
+            captured_at=captured_at,
+            latitude=latitude,
+            longitude=longitude,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Run lightweight integrity check on the citizen photo (cross-ticket reuse / missing metadata)
+    prior = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.id != ev.id)
+        .order_by(EvidenceSubmission.id.desc())
+        .limit(200)
+        .all()
+    )
+    verify_evidence_submission(db=db, evidence=ev, ticket=ticket, prior_submissions=prior, enable_ai=False)
+    if ev.ai_verdict == "SUSPICIOUS":
+        ticket.status = "HUMAN_REVIEW"
+        ticket.policy_gate_reason = "Evidence flagged for human review after citizen before-photo check."
+        ticket.updated_at = utcnow()
+    db.commit()
+    db.refresh(ev)
+    db.refresh(ticket)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="BEFORE_PHOTO_UPLOADED",
+        confidence=1.0,
+        reasoning=f"Citizen uploaded before photo (evidence_id={ev.id}, verdict={ev.ai_verdict}).",
+        actor="CITIZEN_PORTAL",
+    )
+    return _to_evidence_response(ev, ticket_status=ticket.status)
+
+
+@app.post(
+    "/api/officer/tickets/{grievance_id}/evidence",
+    response_model=EvidenceSubmissionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Evidence"],
+)
+@app.post(
+    "/api/officer/tickets/{grievance_id}/evidence/after",
+    response_model=EvidenceSubmissionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Evidence"],
+)
+async def upload_officer_repair_evidence(
+    grievance_id: str,
+    after_photo: Optional[UploadFile] = File(default=None),
+    before_photo: Optional[UploadFile] = File(default=None),
+    note_text: str = Form(default=""),
+    evidence_mode: str = Form(default="before_after"),
+    captured_at: Optional[str] = Form(default=None),
+    latitude: Optional[float] = Form(default=None),
+    longitude: Optional[float] = Form(default=None),
+    use_ai: bool = Form(default=True),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Officer submits AFTER repair photo (paired with citizen's BEFORE photo) and runs verification."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    mode = (evidence_mode or "before_after").strip().lower()
+    if mode not in ("before_after", "officer_note"):
+        raise HTTPException(status_code=400, detail="evidence_mode must be 'before_after' or 'officer_note'.")
+
+    if mode == "before_after" and after_photo is None and before_photo is None:
+        raise HTTPException(status_code=400, detail="Please attach an after_photo when reporting a repair.")
+
+    # Attach to the latest open citizen-uploaded before-photo record if one exists
+    ev = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.grievance_id == grievance_id, EvidenceSubmission.after_photo_path.is_(None))
+        .order_by(EvidenceSubmission.id.desc())
+        .first()
+    )
+    if ev is None:
+        ev = EvidenceSubmission(
+            grievance_id=grievance_id,
+            evidence_mode=mode,
+            ai_verdict="NEEDS_MORE_EVIDENCE",
+            ai_source="deterministic_only",
+            ai_disclaimer=AI_DISCLAIMER,
+            needs_human_review=True,
+            review_decision="PENDING",
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        db.add(ev)
+        db.flush()
+    else:
+        ev.evidence_mode = mode
+
+    try:
+        if before_photo is not None and not ev.before_photo_path:
+            b_bytes = await before_photo.read()
+            _apply_photo_to_evidence(
+                ev=ev,
+                grievance_id=grievance_id,
+                slot="before",
+                data=b_bytes,
+                filename=before_photo.filename or "before.jpg",
+                user_id=user.id,
+                note_text="",
+            )
+        if after_photo is not None:
+            a_bytes = await after_photo.read()
+            _apply_photo_to_evidence(
+                ev=ev,
+                grievance_id=grievance_id,
+                slot="after",
+                data=a_bytes,
+                filename=after_photo.filename or "after.jpg",
+                user_id=user.id,
+                note_text=note_text,
+                captured_at=captured_at,
+                latitude=latitude,
+                longitude=longitude,
+            )
+        elif note_text:
+            ev.after_note_text = mask_pii(note_text.strip())
+            ev.after_submitted_by = user.id
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    prior = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.id != ev.id)
+        .order_by(EvidenceSubmission.id.desc())
+        .limit(200)
+        .all()
+    )
+    from starlette.concurrency import run_in_threadpool
+
+    result = await run_in_threadpool(
+        verify_evidence_submission,
+        db,
+        ev,
+        ticket,
+        prior,
+        use_ai and mode == "before_after",
+    )
+
+    # Automatic non-punitive escalation to HUMAN_REVIEW for doubtful / suspicious / uncertain evidence
+    if result["needs_human_review"]:
+        ticket.status = "HUMAN_REVIEW"
+        reason_tag = "suspicious flags detected" if result["verdict"] == "SUSPICIOUS" else "more evidence or human review needed"
+        ticket.policy_gate_reason = f"Field evidence routed to human review ({reason_tag}). AI alone cannot prove a repair happened."
+        ticket.updated_at = utcnow()
+
+    db.commit()
+    db.refresh(ev)
+    db.refresh(ticket)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="EVIDENCE_SUBMITTED",
+        confidence=1.0 if result["verdict"] == "PLAUSIBLE" else 0.5,
+        reasoning=(
+            f"evidence_id={ev.id}, verdict={result['verdict']}, source={result['ai_source']}, "
+            f"matched={len(result['matched'])}, suspicious={len(result['suspicious'])}, uncertain={len(result['uncertain'])}. "
+            f"{mask_pii(result['explanation'][:240])}"
+        ),
+        actor="AI_SYSTEM" if result["ai_source"].startswith("gemini") else "HUMAN_OFFICER",
+    )
+    return _to_evidence_response(ev, ticket_status=ticket.status)
+
+
+@app.get(
+    "/api/grievances/{grievance_id}/evidence",
+    response_model=EvidenceListResponse,
+    tags=["Evidence"],
+)
+def list_grievance_evidence(
+    grievance_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if user.role != "OFFICER" and ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not have access to this grievance's evidence.")
+
+    rows = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.grievance_id == grievance_id)
+        .order_by(EvidenceSubmission.id.desc())
+        .all()
+    )
+    return EvidenceListResponse(
+        grievance_id=grievance_id,
+        total=len(rows),
+        submissions=[_to_evidence_response(r, ticket_status=ticket.status) for r in rows],
+    )
+
+
+@app.get("/api/officer/evidence/pending-review", tags=["Evidence"])
+def list_pending_evidence_reviews(
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(EvidenceSubmission)
+        .filter(
+            EvidenceSubmission.needs_human_review == True,  # noqa: E712
+            EvidenceSubmission.review_decision.in_(["PENDING", "REQUEST_MORE_EVIDENCE"]),
+        )
+        .order_by(EvidenceSubmission.updated_at.desc())
+        .all()
+    )
+    return {
+        "total": len(rows),
+        "submissions": [_to_evidence_response(r).model_dump() for r in rows],
+    }
+
+
+@app.get("/api/evidence/{evidence_id}/{slot}", tags=["Evidence"])
+def download_evidence_photo(
+    evidence_id: int,
+    slot: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """RBAC-protected image download (never exposed via public StaticFiles)."""
+    if slot not in ("before", "after"):
+        raise HTTPException(status_code=400, detail="Slot must be 'before' or 'after'.")
+    ev = db.query(EvidenceSubmission).filter(EvidenceSubmission.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence submission not found.")
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == ev.grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Linked grievance not found.")
+    if user.role != "OFFICER" and ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not have access to this photo.")
+
+    rel_path = ev.before_photo_path if slot == "before" else ev.after_photo_path
+    mime_type = ev.before_mime_type if slot == "before" else ev.after_mime_type
+    file_path = resolve_evidence_file(rel_path)
+    if file_path is None:
+        raise HTTPException(status_code=404, detail=f"No {slot} photo found for this evidence record.")
+    return FileResponse(path=str(file_path), media_type=mime_type or "image/jpeg")
+
+
+@app.patch(
+    "/api/officer/evidence/{evidence_id}/review",
+    response_model=EvidenceSubmissionResponse,
+    tags=["Evidence"],
+)
+def review_evidence_submission(
+    evidence_id: int,
+    req: EvidenceReviewRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Human reviewer approves, rejects, or requests more evidence for a submission."""
+    ev = db.query(EvidenceSubmission).filter(EvidenceSubmission.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence submission not found.")
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == ev.grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Linked grievance not found.")
+
+    now = utcnow()
+    ev.human_reviewer_id = user.id
+    ev.review_decision = req.decision
+    ev.review_notes = mask_pii((req.review_notes or "").strip())
+    ev.reviewed_at = now
+    ev.updated_at = now
+
+    if req.decision == "APPROVED":
+        ev.needs_human_review = False
+        ticket.updated_at = now
+    elif req.decision == "REJECTED":
+        ev.needs_human_review = True
+        ticket.status = "HUMAN_REVIEW"
+        ticket.policy_gate_reason = "Repair evidence rejected by human reviewer; re-inspection required."
+        ticket.updated_at = now
+    else:  # REQUEST_MORE_EVIDENCE
+        ev.needs_human_review = True
+        ticket.status = "HUMAN_REVIEW"
+        ticket.policy_gate_reason = "Human reviewer requested clearer or additional evidence."
+        ticket.updated_at = now
+
+    db.commit()
+    db.refresh(ev)
+    db.refresh(ticket)
+
+    log_ai_action(
+        db=db,
+        grievance_id=ev.grievance_id,
+        action_type=f"EVIDENCE_REVIEW_{req.decision}",
+        confidence=1.0,
+        reasoning=f"evidence_id={ev.id} reviewed by {user.email or user.name}: {req.decision}. Notes: {ev.review_notes}",
+        actor="HUMAN_OFFICER",
+    )
+    return _to_evidence_response(ev, ticket_status=ticket.status)

@@ -244,6 +244,67 @@ class WebhookLog(Base):
     timestamp = Column(String, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
+class EvidenceSubmission(Base):
+    """Extension 04: Citizen before-photo + Officer after-photo & anti-spoofing audit record."""
+
+    __tablename__ = "evidence_submissions"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String, nullable=False, index=True)
+    evidence_mode = Column(String(20), nullable=False, default="before_after")  # before_after | officer_note
+
+    # Citizen BEFORE photo ownership & metadata
+    before_submitted_by = Column(Integer, nullable=True, index=True)
+    before_photo_path = Column(String(512), nullable=True)
+    before_mime_type = Column(String(64), nullable=True)
+    before_sha256 = Column(String(64), nullable=True, index=True)
+    before_phash = Column(String(64), nullable=True)
+    before_dhash = Column(String(64), nullable=True)
+    before_crop_hashes = Column(JSON, default=list)
+    before_width = Column(Integer, nullable=True)
+    before_height = Column(Integer, nullable=True)
+    before_blur_score = Column(Float, nullable=True)
+    before_exif_json = Column(JSON, default=dict)
+    before_note_text = Column(Text, default="")
+    before_uploaded_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Officer AFTER photo ownership & metadata
+    after_submitted_by = Column(Integer, nullable=True, index=True)
+    after_photo_path = Column(String(512), nullable=True)
+    after_mime_type = Column(String(64), nullable=True)
+    after_sha256 = Column(String(64), nullable=True, index=True)
+    after_phash = Column(String(64), nullable=True)
+    after_dhash = Column(String(64), nullable=True)
+    after_crop_hashes = Column(JSON, default=list)
+    after_width = Column(Integer, nullable=True)
+    after_height = Column(Integer, nullable=True)
+    after_blur_score = Column(Float, nullable=True)
+    after_exif_json = Column(JSON, default=dict)
+    after_note_text = Column(Text, default="")
+    after_uploaded_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Multimodal AI + deterministic verification findings
+    ai_verdict = Column(String(32), nullable=False, default="NEEDS_MORE_EVIDENCE")  # PLAUSIBLE | NEEDS_MORE_EVIDENCE | SUSPICIOUS
+    ai_source = Column(String(32), nullable=False, default="deterministic_only")   # gemini | deterministic_only
+    ai_explanation = Column(Text, default="")
+    ai_disclaimer = Column(
+        Text,
+        default="An AI assessment alone cannot prove that a repair happened. Human verification is required for doubtful, suspicious, or uncertain evidence.",
+    )
+    matched_findings = Column(JSON, default=list)
+    suspicious_findings = Column(JSON, default=list)
+    uncertain_findings = Column(JSON, default=list)
+
+    # Human-in-the-loop review state
+    needs_human_review = Column(Boolean, nullable=False, default=True)
+    human_reviewer_id = Column(Integer, nullable=True, index=True)
+    review_decision = Column(String(32), nullable=False, default="PENDING")  # PENDING | APPROVED | REJECTED | REQUEST_MORE_EVIDENCE
+    review_notes = Column(Text, default="")
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:

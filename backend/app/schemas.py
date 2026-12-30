@@ -233,3 +233,64 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+
+
+# --- Extension 04: Field Verification & Anti-Spoofing ---
+
+EvidenceReviewDecision = Literal["APPROVED", "REJECTED", "REQUEST_MORE_EVIDENCE"]
+
+
+class EvidenceFindingItem(BaseModel):
+    code: str
+    detail: str
+    related_grievance_id: Optional[str] = None
+
+
+class EvidencePhotoMeta(BaseModel):
+    available: bool = False
+    download_url: Optional[str] = None
+    mime_type: Optional[str] = None
+    sha256: Optional[str] = None
+    phash: Optional[str] = None
+    dhash: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    blur_score: Optional[float] = None
+    exif: Dict[str, Any] = Field(default_factory=dict)
+    note_text: str = ""
+    submitted_by: Optional[int] = None
+    uploaded_at: Optional[str] = None
+
+
+class EvidenceSubmissionResponse(BaseModel):
+    id: int
+    grievance_id: str
+    evidence_mode: str = "before_after"
+    before_photo: EvidencePhotoMeta
+    after_photo: EvidencePhotoMeta
+    ai_verdict: str
+    ai_source: str
+    ai_explanation: str
+    ai_disclaimer: str
+    matched: List[EvidenceFindingItem] = Field(default_factory=list)
+    suspicious: List[EvidenceFindingItem] = Field(default_factory=list)
+    uncertain: List[EvidenceFindingItem] = Field(default_factory=list)
+    needs_human_review: bool = True
+    review_decision: str = "PENDING"
+    human_reviewer_id: Optional[int] = None
+    review_notes: str = ""
+    reviewed_at: Optional[str] = None
+    ticket_status: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class EvidenceListResponse(BaseModel):
+    grievance_id: str
+    total: int
+    submissions: List[EvidenceSubmissionResponse]
+
+
+class EvidenceReviewRequest(BaseModel):
+    decision: EvidenceReviewDecision
+    review_notes: str = Field(default="", max_length=2000)

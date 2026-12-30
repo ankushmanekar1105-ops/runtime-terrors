@@ -445,6 +445,8 @@ async function showDetail(t) {
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
     : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
+    <h3 style="margin-top:1.5rem">Field Verification (Before / After Photos)</h3>
+    <div id="evidence"></div>
     <h3 style="margin-top:1.5rem">History</h3><div id="history"></div>`;
   $("#close").onclick = () => dialog.close();
   if (!dialog.open) dialog.showModal();
@@ -452,6 +454,7 @@ async function showDetail(t) {
   const update = $("#update"), dispute = $("#dispute");
   if (update) onSubmit(update, async data => { await api.update(t.grievance_id, data); saved("Update saved."); });
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
+  renderEvidenceSection($("#evidence"), t, officer);
   const history = $("#history");
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
@@ -459,6 +462,106 @@ async function showDetail(t) {
       ? `<ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
       : "<p>No activity recorded yet.</p>");
   });
+}
+
+/* Extension 04: Citizen before-photo, Officer after-photo & Human review panel */
+async function renderEvidenceSection(box, t, officer) {
+  if (!box) return;
+  const blobUrls = [];
+  const cleanup = () => blobUrls.splice(0).forEach(u => URL.revokeObjectURL(u));
+  dialog.addEventListener("close", cleanup, { once: true });
+
+  const renderFindings = (title, items, cls) => items?.length
+    ? `<div><strong class="${cls}">${esc(title)}</strong><ul>${items.map(i => `<li>${esc(i.detail || i.code)}</li>`).join("")}</ul></div>`
+    : "";
+
+  const draw = async () => {
+    const data = await api.evidenceList(t.grievance_id).catch(() => ({ submissions: [] }));
+    if (!box.isConnected) return;
+    cleanup();
+    const subs = data.submissions || [];
+    const uploadForm = officer
+      ? `<form id="evAfterForm" class="ev-card">
+          <strong>Submit repair (after) photo</strong>
+          <label>After photo (JPEG/PNG/WebP, max 5 MB)<input type="file" name="after_photo" accept="image/jpeg,image/png,image/webp" required></label>
+          <label>Repair note (optional)<textarea name="note_text" style="min-height:68px" placeholder="Describe the repair completed"></textarea></label>
+          <button>Upload after photo &amp; verify</button>
+        </form>`
+      : `<form id="evBeforeForm" class="ev-card">
+          <strong>Upload before photo</strong>
+          <label>Before photo (JPEG/PNG/WebP, max 5 MB)<input type="file" name="before_photo" accept="image/jpeg,image/png,image/webp" required></label>
+          <label>Photo note (optional)<input name="note_text" placeholder="Short description of the problem shown"></label>
+          <button>Upload before photo</button>
+        </form>`;
+
+    const listHtml = subs.length ? subs.map(ev => `
+      <article class="ev-card" data-ev="${esc(ev.id)}">
+        <div class="row" style="justify-content:space-between">
+          <span class="ev-badge ev-${esc(ev.ai_verdict)}">${label(ev.ai_verdict)}</span>
+          <span class="muted">Review: ${label(ev.review_decision)} · Source: ${esc(ev.ai_source)}</span>
+        </div>
+        <p style="margin:.6rem 0">${esc(ev.ai_explanation)}</p>
+        <p class="ev-disclaimer">${esc(ev.ai_disclaimer)}</p>
+        <div class="ev-photos">
+          <figure class="ev-photo">${ev.before_photo?.available ? `<img data-img="${esc(ev.before_photo.download_url)}" alt="Citizen before photo">` : `<div class="muted" style="padding:2rem 0;text-align:center">No before photo</div>`}<figcaption>Before (Citizen)${ev.before_photo?.exif?.captured_at ? ` · ${esc(date(ev.before_photo.exif.captured_at))}` : " · No timestamp"}</figcaption></figure>
+          <figure class="ev-photo">${ev.after_photo?.available ? `<img data-img="${esc(ev.after_photo.download_url)}" alt="Officer after photo">` : `<div class="muted" style="padding:2rem 0;text-align:center">Awaiting after photo</div>`}<figcaption>After (Officer)${ev.after_photo?.exif?.captured_at ? ` · ${esc(date(ev.after_photo.exif.captured_at))}` : " · No timestamp"}</figcaption></figure>
+        </div>
+        <div class="ev-buckets">
+          ${renderFindings("Matched", ev.matched, "LOW")}
+          ${renderFindings("Suspicious", ev.suspicious, "HIGH")}
+          ${renderFindings("Uncertain", ev.uncertain, "MEDIUM")}
+        </div>
+        ${officer && ev.after_photo?.available ? `<div class="row" style="margin-top:.6rem">
+          <button type="button" class="ghost" data-review="APPROVED" data-ev-id="${esc(ev.id)}">Approve</button>
+          <button type="button" class="ghost" data-review="REQUEST_MORE_EVIDENCE" data-ev-id="${esc(ev.id)}">Request more evidence</button>
+          <button type="button" class="ghost" data-review="REJECTED" data-ev-id="${esc(ev.id)}">Reject</button>
+        </div>` : ""}
+      </article>`).join("") : `<p class="muted">No verification photos uploaded yet.</p>`;
+
+    box.innerHTML = uploadForm + listHtml;
+
+    box.querySelectorAll("img[data-img]").forEach(async img => {
+      try {
+        const blob = await api.evidenceImageBlob(img.dataset.img);
+        if (!img.isConnected) return;
+        const url = URL.createObjectURL(blob);
+        blobUrls.push(url);
+        img.src = url;
+      } catch {
+        img.alt = "Photo unavailable";
+      }
+    });
+
+    const beforeForm = $("#evBeforeForm", box);
+    if (beforeForm) beforeForm.addEventListener("submit", e => {
+      e.preventDefault();
+      busy(e.submitter, async () => {
+        await api.evidenceBefore(t.grievance_id, new FormData(beforeForm));
+        toast("Before photo uploaded.");
+        await draw();
+      });
+    });
+
+    const afterForm = $("#evAfterForm", box);
+    if (afterForm) afterForm.addEventListener("submit", e => {
+      e.preventDefault();
+      busy(e.submitter, async () => {
+        const res = await api.evidenceAfter(t.grievance_id, new FormData(afterForm));
+        toast(`Verification complete: ${res.ai_verdict.replace(/_/g, " ")}.`);
+        await draw();
+      });
+    });
+
+    box.querySelectorAll("[data-review]").forEach(btn => {
+      btn.onclick = () => busy(btn, async () => {
+        await api.evidenceReview(btn.dataset.evId, { decision: btn.dataset.review, review_notes: `Reviewer marked ${btn.dataset.review}.` });
+        toast(`Review saved: ${btn.dataset.review.replace(/_/g, " ")}.`);
+        await draw();
+      });
+    });
+  };
+
+  load(box, draw);
 }
 
 /* Routing */

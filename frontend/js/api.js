@@ -45,5 +45,17 @@ const api = {
   queue: async () => request(route("queue")),
   detail: async g => request(route("detail", g)),
   update: async (g, body) => request(route("update", g), { method: "PATCH", body }),
-  dispute: (g, reason) => post("dispute", { reason }, g)
+  dispute: (g, reason) => post("dispute", { reason }, g),
+  evidenceList: async g => request(route("evidenceList", g)),
+  evidenceBefore: (g, formData) => post("evidenceBefore", formData, g),
+  evidenceAfter: (g, formData) => post("evidenceAfter", formData, g),
+  evidenceReview: async (evId, body) => request(route("evidenceReview", evId), { method: "PATCH", body }),
+  evidenceImageBlob: async urlPath => {
+    const headers = {};
+    const token = session.user?.access_token;
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(API_BASE + urlPath, { headers });
+    if (!res.ok) throw new Error(`Photo load failed (${res.status})`);
+    return res.blob();
+  }
 };

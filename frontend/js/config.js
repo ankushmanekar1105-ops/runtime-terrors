@@ -22,5 +22,9 @@ const ROUTES = {
   detail: "/api/grievances/{id}",
   update: "/api/officer/tickets/{id}",
   dispute: "/api/grievances/{id}/dispute",
-  chat: "/api/chat"
+  chat: "/api/chat",
+  evidenceList: "/api/grievances/{id}/evidence",
+  evidenceBefore: "/api/grievances/{id}/evidence/before",
+  evidenceAfter: "/api/officer/tickets/{id}/evidence/after",
+  evidenceReview: "/api/officer/evidence/{id}/review"
 };

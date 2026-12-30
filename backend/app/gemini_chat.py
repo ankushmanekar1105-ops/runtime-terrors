@@ -131,6 +131,32 @@ def get_configured_model() -> str:
     return (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
 
 
+def get_model_candidates() -> List[str]:
+    """Return ordered deduplicated Gemini model candidates starting with GEMINI_MODEL."""
+    primary = get_configured_model()
+    candidates = [primary]
+    for fb in _FALLBACK_MODELS:
+        if fb not in candidates:
+            candidates.append(fb)
+    return candidates
+
+
+def create_gemini_client():
+    """Create an authenticated google-genai Client using the validated .env API key."""
+    api_key = get_api_key()
+    try:
+        from google import genai
+    except ImportError:
+        logger.error("google-genai package is not installed.")
+        raise ChatConfigError(
+            "The Gemini SDK is not installed on the server. Please install backend requirements."
+        )
+    try:
+        return genai.Client(api_key=api_key)
+    except Exception as exc:
+        raise _classify_sdk_error(exc) from None
+
+
 def get_api_key() -> str:
     key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not key or key.lower().startswith(_PLACEHOLDER_PREFIXES):
@@ -218,11 +244,7 @@ def generate_chat_reply(
 ) -> str:
     """Send a validated multi-turn conversation to Gemini and return the text reply."""
     clean_message = sanitize_text(message, MAX_MESSAGE_CHARS)
-    api_key = get_api_key()
-    model_name = get_configured_model()
-
     try:
-        from google import genai
         from google.genai import types
     except ImportError:
         logger.error("google-genai package is not installed.")
@@ -244,15 +266,8 @@ def generate_chat_reply(
     else:
         contents.append(types.Content(role="user", parts=[types.Part.from_text(text=clean_message)]))
 
-    try:
-        client = genai.Client(api_key=api_key)
-    except Exception as exc:
-        raise _classify_sdk_error(exc) from None
-
-    model_candidates = [model_name]
-    for fb in _FALLBACK_MODELS:
-        if fb not in model_candidates:
-            model_candidates.append(fb)
+    client = create_gemini_client()
+    model_candidates = get_model_candidates()
 
     response = None
     last_error: Optional[ChatError] = None
