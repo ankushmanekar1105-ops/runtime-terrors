@@ -234,10 +234,6 @@ button,input,select{min-height:44px}
 .pa-empty{color:var(--muted);font-size:.9rem;margin:.35rem 0 .75rem}
 
 /* Extension 05: Silent Citizens & Poor Connectivity UI */
-.net-pill{display:inline-flex;align-items:center;gap:.4rem;font-size:.8rem;font-weight:700;padding:.28rem .7rem;border-radius:99px;border:1px solid var(--line);background:var(--card)}
-.net-pill i{width:8px;height:8px;border-radius:50%;background:var(--ok)}
-.net-pill.offline{background:#fff4e5;border-color:#f5c26b;color:var(--warn)}
-.net-pill.offline i{background:var(--warn)}
 .conn-banner{border-radius:12px;padding:.85rem 1rem;margin:.75rem 0;border:1px solid #f5c26b;background:#fff8eb;color:#6b4000}
 .conn-banner.ok{border-color:#a7dfc0;background:#eefbf3;color:#115736}
 .conn-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem;margin:.75rem 0}
@@ -268,3 +264,22 @@ button,input,select{min-height:44px}
 .tk-node.COMPLETED{border-left-color:var(--ok);background:#f5fbf7}
 .tk-block{font-size:.82rem;color:var(--warn);font-weight:600;margin-top:.2rem}
 .tk-loop{font-size:.82rem;color:var(--bad);font-weight:700;margin-top:.2rem}
+
+/* Officer Hierarchy Consoles (Senior Officer, Supervisor, Duty Officer) */
+.off-hero{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:1rem;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:1.35rem 1.5rem;margin-bottom:1rem;box-shadow:0 14px 40px -28px #14213d66}
+.off-hero h1{font-size:clamp(1.6rem,3vw,2.2rem);margin:0}
+.off-hero-main{min-width:0;flex:1}
+.off-actions{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.off-badge{display:inline-flex;align-items:center;font-size:.78rem;font-weight:700;padding:.2rem .65rem;border-radius:99px;letter-spacing:.02em;text-transform:uppercase}
+.off-badge-role{background:var(--brand-soft);color:var(--brand);border:1px solid #c6d6fb}
+.off-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:.75rem;margin:.85rem 0}
+.off-num-brand{color:var(--brand)}
+.off-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:start}
+.off-notice{background:#f8faff;border:1px solid #c9dafc;border-left:4px solid var(--brand);border-radius:12px;padding:.95rem 1.15rem;margin:.75rem 0 1rem;color:var(--ink)}
+.off-notice code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.86em;background:#e8effd;padding:.08rem .35rem;border-radius:4px}
+.off-btn-link{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-weight:600;padding:.58rem 1.05rem;border-radius:99px;border:1px solid var(--brand);background:var(--brand);color:#fff;text-decoration:none;cursor:pointer;white-space:nowrap}
+.off-btn-link.off-btn-ghost{background:transparent;color:var(--brand);border-color:var(--line)}
+.off-sm-btn{padding:.28rem .72rem;min-height:32px;font-size:.82rem}
+.off-mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.82em;background:#eef1f6;padding:.1rem .35rem;border-radius:4px;word-break:break-all}
+.off-accept-wrap{max-width:640px;margin:1rem auto}
+@media(max-width:860px){.off-split{grid-template-columns:1fr}}
