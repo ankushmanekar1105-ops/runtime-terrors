@@ -907,7 +907,7 @@ function queueView() {
       ovBox.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center">
         <h3 style="margin:0">Silent Citizens &amp; Urgent Escalations</h3>
         <div class="row">
-          <select id="sweepHours" style="width:auto;margin:0;min-height:36px;padding:.3rem .6rem"><option value="0">Current time</option><option value="24">Simulate +24h</option><option value="48">Simulate +48h</option><option value="72">Simulate +72h</option></select>
+          <select id="sweepHours" style="width:auto;margin:0;min-height:36px;padding:.3rem .6rem"><option value="0">Current time</option><option value="24">Simulate +24h</option><option value="48">Simulate +48h</option><option value="72">Simulate +72h</option><option value="96">Simulate +96h</option><option value="120">Simulate +120h</option><option value="168">Simulate +168h (7d)</option></select>
           <button type="button" class="ghost" id="runSweepBtn" style="padding:.35rem .85rem;min-height:36px">Run reminder sweep</button>
         </div>
       </div>
@@ -921,7 +921,10 @@ function queueView() {
       $("#runSweepBtn").onclick = e => busy(e.target, async () => {
         const hrs = Number($("#sweepHours").value || 0);
         const res = await api.checkFollowups(hrs);
-        toast(`Sweep complete: ${res.reminders_sent_count} reminder(s), ${res.escalated_count} escalation(s).`);
+        const escIds = Array.isArray(res.escalated_tickets) && res.escalated_tickets.length
+          ? ` — Escalated: ${res.escalated_tickets.slice(0, 5).join(", ")}${res.escalated_tickets.length > 5 ? ` (+${res.escalated_tickets.length - 5} more)` : ""}`
+          : "";
+        toast(`Sweep complete (+${hrs}h): ${res.reminders_sent_count} reminder(s), ${res.escalated_count} escalation(s)${escIds}.`);
         queueView();
       });
     } catch {
