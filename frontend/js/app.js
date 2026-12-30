@@ -833,13 +833,16 @@ function queueView() {
 
 /* Detail, history, officer update and citizen dispute */
 async function showDetail(t) {
-  const officer = session.user.role === "OFFICER";
+  const officer = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user.role);
   dialog.innerHTML = `<div class="row" style="justify-content:space-between"><h2>${esc(t.grievance_id)}</h2><button class="ghost" id="close">Close</button></div>
     <p>${esc(t.summary)}</p><div class="box">${esc(t.masked_text)}</div>
     <dl><dt>Status</dt><dd>${label(t.status)}</dd><dt>Department</dt><dd>${esc(t.department)}</dd>
     <dt>Filed</dt><dd>${date(t.created_at)}</dd><dt>Deadline</dt><dd>${date(t.sla_deadline)}</dd>
+    <dt>Policy Version</dt><dd><span id="detPolicyVer">${esc(t.policy_version || "V1")}</span></dd>
+    <dt>Escalation</dt><dd id="detEscLevel">Level ${esc(t.escalation_level ?? 0)} (${esc(label(t.escalation_owner_role || "DUTY_OFFICER"))})</dd>
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
+    <div id="missingFieldsBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
@@ -863,6 +866,47 @@ async function showDetail(t) {
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
+    const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox");
+    if (pvEl) pvEl.textContent = d.policy_version || "V1";
+    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
+    if (mfBox) {
+      const mList = d.missing_fields || [];
+      const specs = d.missing_field_specs || {};
+      if (!officer && mList.length && !done(d)) {
+        mfBox.innerHTML = `<form id="missingAnswersForm" class="ev-card" style="margin:.75rem 0">
+          <strong>Additional Details Required (${esc(d.policy_version || "Policy")})</strong>
+          ${mList.map(k => {
+            const sp = specs[k] || { prompt: k, kind: "text", rule: "" };
+            if (sp.kind === "boolean") {
+              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="boolean" required><option value="">Choose…</option><option value="true">Yes</option><option value="false">No</option></select></label>`;
+            }
+            if (sp.kind === "enum") {
+              const opts = String(sp.rule || "").split("|").filter(Boolean);
+              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="enum" required><option value="">Choose…</option>${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>`;
+            }
+            if (sp.kind === "integer") {
+              return `<label>${esc(sp.prompt)} (${esc(sp.rule)})<input type="number" name="${esc(k)}" data-kind="integer" required></label>`;
+            }
+            return `<label>${esc(sp.prompt)}<input type="text" name="${esc(k)}" data-kind="text" required></label>`;
+          }).join("")}
+          <button type="submit">Submit missing details</button>
+        </form>`;
+        const mfForm = $("#missingAnswersForm", mfBox);
+        if (mfForm) onSubmit(mfForm, async () => {
+          const payload = {};
+          mfForm.querySelectorAll("[name]").forEach(el => {
+            const kind = el.dataset.kind;
+            if (kind === "boolean") payload[el.name] = el.value === "true";
+            else if (kind === "integer") payload[el.name] = parseInt(el.value, 10);
+            else payload[el.name] = el.value.trim();
+          });
+          await api.submitAnswers(t.grievance_id, payload);
+          saved("Additional details saved.");
+        });
+      } else {
+        mfBox.innerHTML = "";
+      }
+    }
     if (followupsBox) {
       const fList = d.follow_ups || [];
       const rList = d.reminders || [];

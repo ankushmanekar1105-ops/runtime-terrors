@@ -23,10 +23,12 @@ from sqlalchemy.orm import Session
 
 from app.agents import log_ai_action, mask_pii
 from app.database import (
+    CategoryMaster,
     EscalationEvent,
     FollowUpMessage,
     GrievanceTicket,
     InAppNotification,
+    PolicySnapshot,
     ReminderLog,
     format_iso,
     utcnow,
@@ -35,6 +37,88 @@ from app.database import (
 logger = logging.getLogger(__name__)
 
 _ACTIVE_STATUSES = ("OPEN", "IN_PROGRESS", "HUMAN_REVIEW")
+_ESCALATION_OWNERS = ("DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER", "HUMAN_INTERVENTION")
+
+
+def _get_category_escalation_windows(db: Session, ticket: GrievanceTicket) -> tuple[int, int]:
+    """Read (supervisor_hours, senior_hours) from active/ticket PolicySnapshot, falling back to (24, 12)."""
+    ver = (ticket.policy_version or "").strip().upper()
+    snap = None
+    if ver:
+        snap = db.query(PolicySnapshot).filter(PolicySnapshot.version_id == ver).first()
+    if snap is None:
+        snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    if snap and isinstance(snap.snapshot_json, dict):
+        cat_cfg = (snap.snapshot_json.get("categories") or {}).get(ticket.category_id or "")
+        if isinstance(cat_cfg, dict):
+            try:
+                sup_h = max(1, int(cat_cfg.get("sup") or 24))
+                sen_h = max(1, int(cat_cfg.get("sen") or 12))
+                return sup_h, sen_h
+            except (TypeError, ValueError):
+                pass
+    return 24, 12
+
+
+def advance_sla_escalation_ladder(
+    db: Session,
+    ticket: GrievanceTicket,
+    now_dt: datetime,
+    reason_prefix: str = "OVERDUE_SLA",
+    detail_override: Optional[str] = None,
+    escalated_by: str = "SYSTEM",
+    deadline_base: Optional[datetime] = None,
+) -> bool:
+    """
+    Advance a grievance 1 rung on the 3-level escalation ladder:
+      0 (DUTY_OFFICER) -> 1 (SUPERVISOR, +sup_h) -> 2 (SENIOR_OFFICER, +sen_h) -> 3 (HUMAN_INTERVENTION, deadline=None).
+    Preserves `prior_sla_deadline`, original `created_at`, and uses idempotent `trigger_key`.
+    """
+    cur_lvl = int(ticket.escalation_level or 0)
+    if cur_lvl >= 3:
+        return False
+    next_lvl = min(cur_lvl + 1, 3)
+    owner_role = _ESCALATION_OWNERS[next_lvl]
+    cycle = int(ticket.repair_cycle or 1)
+    trigger_key = f"{reason_prefix}:{ticket.grievance_id}:cycle{cycle}:lvl{next_lvl}"
+
+    sup_h, sen_h = _get_category_escalation_windows(db, ticket)
+    base_dt = _to_naive_or_aware(deadline_base or ticket.sla_deadline or now_dt, now_dt) or now_dt
+    old_deadline = ticket.sla_deadline
+    if next_lvl == 1:
+        new_deadline = base_dt + timedelta(hours=sup_h)
+        code = "ESCALATED_SUPERVISOR" if reason_prefix != "DISPUTE_REOPEN" else "DISPUTE_REOPEN"
+    elif next_lvl == 2:
+        new_deadline = base_dt + timedelta(hours=sen_h)
+        code = "ESCALATED_SENIOR" if reason_prefix != "DISPUTE_REOPEN" else "DISPUTE_REOPEN"
+    else:
+        new_deadline = None
+        code = "HUMAN_INTERVENTION"
+
+    detail = detail_override or (
+        f"Missed SLA deadline ({format_iso(old_deadline) or 'N/A'}) escalated from level {cur_lvl} "
+        f"to level {next_lvl} ({owner_role})."
+    )
+    did = record_escalation(
+        db=db,
+        ticket=ticket,
+        trigger_key=trigger_key,
+        reason_code=code,
+        reason_detail=detail,
+        escalated_by=escalated_by,
+        move_to_human_review=True,
+    )
+    if not did:
+        return False
+
+    ticket.prior_sla_deadline = old_deadline
+    ticket.sla_deadline = new_deadline
+    ticket.escalation_level = next_lvl
+    ticket.escalation_owner_role = owner_role
+    ticket.rev = int(ticket.rev or 1) + 1
+    if next_lvl == 3:
+        ticket.needs_human_attention = True
+    return True
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -223,21 +307,32 @@ def run_reminder_and_escalation_sweep(
         created_at = _to_naive_or_aware(ticket.created_at, effective_now) or effective_now
         sla_deadline = _to_naive_or_aware(ticket.sla_deadline, effective_now)
 
-        # 1. Check overdue SLA
-        if sla_deadline is not None and effective_now > sla_deadline:
+        # 1. Check overdue SLA ladder (Duty -> Supervisor -> Senior -> Human Intervention)
+        stepped = False
+        while (
+            int(ticket.escalation_level or 0) < 3
+            and sla_deadline is not None
+            and effective_now >= sla_deadline
+        ):
             if not ticket.sla_breach_risk:
                 ticket.sla_breach_risk = True
                 overdue_flagged.append(ticket.grievance_id)
-            did = record_escalation(
+            did = advance_sla_escalation_ladder(
                 db=db,
                 ticket=ticket,
-                trigger_key=f"OVERDUE_SLA:{ticket.grievance_id}:{format_iso(ticket.sla_deadline) or 'none'}",
-                reason_code="OVERDUE_SLA",
-                reason_detail=f"SLA deadline passed for {pri} priority grievance; human review required.",
+                now_dt=effective_now,
+                reason_prefix="OVERDUE_SLA",
                 escalated_by="SYSTEM",
+                deadline_base=sla_deadline,
             )
-            if did:
-                escalated_ids.append(ticket.grievance_id)
+            if not did:
+                break
+            stepped = True
+            escalated_ids.append(ticket.grievance_id)
+            sla_deadline = _to_naive_or_aware(ticket.sla_deadline, effective_now)
+        if not stepped and sla_deadline is not None and effective_now > sla_deadline and not ticket.sla_breach_risk:
+            ticket.sla_breach_risk = True
+            overdue_flagged.append(ticket.grievance_id)
 
         # 2. Check urgent / emergency cases waiting too long even without citizen reply
         if pri in ("CRITICAL", "HIGH"):
