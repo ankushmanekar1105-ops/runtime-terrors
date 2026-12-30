@@ -371,26 +371,71 @@
     const scopeWarning = !isSupervisorTarget && (!lockedDept || !lockedTaluka);
     const inviterEmail = u.identifier || "";
 
-    const baseAppUrl = `${location.origin}${location.pathname}`;
-    const acceptUrl = `${baseAppUrl}#accept-invite`;
+    const savedOriginKey = "sukrut_invite_frontend_origin";
+    const defaultOrigin = `${location.origin}${location.pathname}`.replace(/\/$/, "");
+    const initialOrigin = (localStorage.getItem(savedOriginKey) || defaultOrigin).replace(/\/$/, "");
+    const isLocalHost = ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].includes(location.hostname);
+
+    const getShareOrigin = () => {
+      const el = $("#inviteShareOrigin");
+      const raw = (el ? el.value : initialOrigin).trim().replace(/\/$/, "");
+      return raw || defaultOrigin;
+    };
+
+    const showShareCard = (res, record) => {
+      const activationUrl = res.activation_url || `${getShareOrigin()}/#accept-invite`;
+      const waDigits = String(record.phone || "").replace(/\D/g, "");
+      const waNum = waDigits.length === 10 ? "91" + waDigits : waDigits;
+      const summary = res.message_text || buildHandoffText(record, activationUrl);
+      const waUrl = `https://wa.me/${waNum}?text=${encodeURIComponent(summary)}`;
+      const mailUrl = res.mailto_url || `mailto:${encodeURIComponent(record.contact)}?subject=${encodeURIComponent(`Sukrut Portal — ${targetLabel} Invitation`)}&body=${encodeURIComponent(summary)}`;
+      const localWarn = /127\.0\.0\.1|localhost/.test(activationUrl)
+        ? `<div class="conn-banner" style="margin:.5rem 0"><strong>Heads up:</strong> This link uses <code>localhost / 127.0.0.1</code> — it will only open on <b>this computer</b>. To open it on a phone via WhatsApp, paste your deployed website URL (or same-Wi-Fi LAN URL) into <b>Shareable Portal URL</b> above, then click <b>Resend</b>.</div>`
+        : "";
+      $("#staffInviteResult").innerHTML = `<div class="conn-banner ok">
+        <strong>Invitation Ready: <code>${esc(res.invitation_id)}</code></strong>
+        <p style="margin:.3rem 0 .45rem;font-size:.88rem">
+          ${esc(record.full_name)} (<code>${esc(record.contact)}</code>) invited as <b>${esc(res.target_role)}</b> for
+          ${esc(res.department_id ? getDepartmentPostLabel(res.department_id) : "—")}, ${esc(res.taluka)}.
+          Valid until ${esc(date(res.expires_at))}.
+        </p>
+        ${res.email_note ? `<p class="muted" style="font-size:.82rem;margin:.1rem 0 .5rem">${esc(res.email_note)}</p>` : ""}
+        <div class="box" style="font-size:.8rem;margin:.45rem 0;word-break:break-all"><b>One-click Activation Link (includes token):</b><br>${esc(activationUrl)}</div>
+        ${localWarn}
+        <div class="row" style="gap:.4rem">
+          <button type="button" class="ghost off-sm-btn" id="copyLatestLink">Copy Activation Link</button>
+          <button type="button" class="ghost off-sm-btn" id="copyLatestInv">Copy Full Message</button>
+          <a class="off-btn-link off-sm-btn" href="${esc(waUrl)}" target="_blank" rel="noopener">Share on WhatsApp</a>
+          <a class="off-btn-link off-sm-btn" href="${esc(mailUrl)}">Open Email app</a>
+          <a class="off-btn-link off-btn-ghost off-sm-btn" href="${esc(activationUrl)}">Open Here</a>
+        </div>
+      </div>`;
+      $("#copyLatestLink").onclick = () => copyText(activationUrl, "Activation link copied.");
+      $("#copyLatestInv").onclick = () => copyText(summary, "Full invitation message copied.");
+    };
 
     app.innerHTML = `
       <div class="row" style="justify-content:space-between;align-items:end;margin-bottom:.75rem">
         <div>
           <h1 style="margin-bottom:.25rem">Manage ${esc(targetLabelPlural)}</h1>
-          <p class="muted" style="margin:0">Onboard ${esc(targetLabel.toLowerCase())} profiles, track issued invitations, rotate tokens, or deactivate accounts.</p>
+          <p class="muted" style="margin:0">Onboard ${esc(targetLabel.toLowerCase())} profiles, share one-click WhatsApp/Email activation links, rotate tokens, or deactivate accounts.</p>
         </div>
         <a href="#accept-invite" class="off-btn-link">Open Invitation Activation Page</a>
       </div>
 
       <div class="off-notice">
-        <strong>How staff credential creation works with the existing backend (no backend edits)</strong>
+        <strong>One-click ${esc(targetLabel)} onboarding (3 simple steps)</strong>
         <p style="margin:.35rem 0 0;font-size:.9rem">
-          This portal uses the secure invitation endpoint <code>POST /api/auth/invitations</code>.
-          The server creates a <b>PENDING</b> invitation valid for 24 hours and writes a one-time token into the backend <code>staff_invitation_inbox</code> table (passwords cannot be set directly by a manager, and the raw token is not returned by HTTP).
-          Once the ${esc(targetLabel)} receives the token, they open <a href="#accept-invite">Activate Account</a> to set their password (10+ chars) and MFA authenticator code, then sign in normally on the Officer Login screen.
-          <br><span class="muted">Note: Because no backend list endpoint exists for ${esc(targetLabelPlural.toLowerCase())}, the tracker below shows invitations issued from this browser (metadata only — no passwords or tokens stored).</span>
+          1) Fill the form below and click <b>Send ${esc(targetLabel)} Invitation</b>.
+          2) Click <b>Share on WhatsApp</b> or <b>Copy Activation Link</b> — the link automatically includes the one-time token (valid 24 hours).
+          3) The ${esc(targetLabel)} taps the link, sets their password (10+ chars) + 6-digit MFA code, and signs in on the Officer tab.
         </p>
+        <div class="row" style="margin-top:.65rem;align-items:end">
+          <label style="margin:0;flex:1;min-width:260px">Shareable Portal URL (used inside WhatsApp/Email links)
+            <input id="inviteShareOrigin" value="${esc(initialOrigin)}" placeholder="https://your-site.github.io/runtime-terrors/frontend">
+          </label>
+        </div>
+        ${isLocalHost ? `<p class="muted" style="font-size:.82rem;margin:.35rem 0 0">You are currently viewing this portal on <code>${esc(location.hostname)}</code> (local only). Links with <code>127.0.0.1</code> only work on this PC — enter your deployed public URL above before sharing on WhatsApp to another phone.</p>` : ""}
       </div>
 
       ${scopeWarning ? `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14">
@@ -469,7 +514,14 @@
     syncIdem();
     $("#invNewIdem").onclick = () => { currentIdem = makeUuidV4(); syncIdem(); };
 
-    const buildHandoffText = rec => [
+    const shareOriginEl = $("#inviteShareOrigin");
+    if (shareOriginEl) {
+      shareOriginEl.addEventListener("change", () => {
+        try { localStorage.setItem(savedOriginKey, shareOriginEl.value.trim().replace(/\/$/, "")); } catch {}
+      });
+    }
+
+    const buildHandoffText = (rec, activationUrl = `${getShareOrigin()}/#accept-invite`) => [
       `Sukrut Grievance Portal — ${roleDisplayName(rec.target_role)} Invitation`,
       `Name: ${rec.full_name}`,
       `Official Email (Login ID): ${rec.contact}`,
@@ -483,9 +535,12 @@
       rec.shift ? `Shift: ${rec.shift}` : null,
       `Invitation ID: ${rec.invitation_id}`,
       `Expires: ${date(rec.expires_at)}`,
-      `Activation Page: ${acceptUrl}`,
-      `Note: Obtain your one-time invite token from the system administrator / staff_invitation_inbox, then set your password (10+ chars) and MFA authenticator code.`
-    ].filter(Boolean).join("\n");
+      ``,
+      `Tap to activate your account (valid for 24 hours):`,
+      activationUrl,
+      ``,
+      `Set your password (min 10 characters) and link your 6-digit authenticator app (MFA).`
+    ].filter(x => x !== null).join("\n");
 
     const drawInvites = () => {
       const list = readLocalInvites(inviterEmail).filter(x => x.target_role === targetRole);
@@ -534,12 +589,23 @@
           const res = await api.resendStaffInvite(btn.dataset.resendInv);
           const all = readLocalInvites(inviterEmail);
           const idx = all.findIndex(x => x.invitation_id === btn.dataset.resendInv);
+          let rec = { invitation_id: res.invitation_id, target_role: res.target_role, full_name: targetLabel, contact: "", phone: "", district: res.district, department_id: res.department_id, taluka: res.taluka };
           if (idx >= 0) {
             all[idx].expires_at = res.expires_at;
             all[idx].status = res.status;
+            rec = all[idx];
             saveLocalInvites(inviterEmail, all);
           }
-          toast(`Token rotated & expiry extended for ${res.invitation_id}.`);
+          if (res.activation_url) {
+            // Re-point host if the manager configured a custom Shareable Portal URL
+            const tokenMatch = res.activation_url.match(/[?&]token=([^&#]+)/);
+            if (tokenMatch) {
+              res.activation_url = `${getShareOrigin()}/#accept-invite?token=${tokenMatch[1]}`;
+              res.message_text = buildHandoffText(rec, res.activation_url);
+            }
+          }
+          showShareCard(res, rec);
+          toast(`New activation link ready for ${res.invitation_id}.`);
           drawInvites();
         });
       });
@@ -563,11 +629,13 @@
     };
 
     onSubmit($("#staffInviteForm"), async data => {
+      const shareOrigin = getShareOrigin();
       const payload = {
         contact: String(data.contact || "").trim().toLowerCase(),
         district: dist,
         department_id: String(data.department_id || "").trim(),
-        taluka: String(data.taluka || "").trim()
+        taluka: String(data.taluka || "").trim(),
+        frontend_origin: shareOrigin
       };
       const res = await api.inviteStaff(payload, currentIdem);
       const record = {
@@ -594,27 +662,7 @@
       else all.unshift(record);
       saveLocalInvites(inviterEmail, all);
 
-      const waDigits = record.phone.replace(/\D/g, "");
-      const waNum = waDigits.length === 10 ? "91" + waDigits : waDigits;
-      const summary = buildHandoffText(record);
-      const waUrl = `https://wa.me/${waNum}?text=${encodeURIComponent(summary)}`;
-      const mailUrl = `mailto:${encodeURIComponent(record.contact)}?subject=${encodeURIComponent(`Sukrut Portal — ${targetLabel} Invitation`)}&body=${encodeURIComponent(summary)}`;
-
-      $("#staffInviteResult").innerHTML = `<div class="conn-banner ok">
-        <strong>Invitation Created: <code>${esc(res.invitation_id)}</code></strong>
-        <p style="margin:.3rem 0 .5rem;font-size:.88rem">
-          ${esc(record.full_name)} (<code>${esc(record.contact)}</code>) invited as <b>${esc(res.target_role)}</b> for
-          ${esc(res.department_id ? getDepartmentPostLabel(res.department_id) : "—")}, ${esc(res.taluka)}.
-          Valid until ${esc(date(res.expires_at))}.
-        </p>
-        <div class="row" style="gap:.4rem">
-          <button type="button" class="ghost off-sm-btn" id="copyLatestInv">Copy handoff summary</button>
-          <a class="off-btn-link off-sm-btn" href="${esc(waUrl)}" target="_blank" rel="noopener">Share on WhatsApp</a>
-          <a class="off-btn-link off-sm-btn" href="${esc(mailUrl)}">Open Email app</a>
-          <a class="off-btn-link off-sm-btn" href="#accept-invite">Activation page</a>
-        </div>
-      </div>`;
-      $("#copyLatestInv").onclick = () => copyText(summary, "Invitation summary copied.");
+      showShareCard(res, record);
 
       $("#staffInviteForm").reset();
       if (!isSupervisorTarget) {
@@ -658,9 +706,10 @@
           <h1 style="font-size:1.75rem;margin-bottom:.25rem">Activate Staff Account</h1>
           <a href="#" class="muted" style="font-size:.88rem">← Back to Sign in</a>
         </div>
-        <p class="muted">For invited <b>Supervisors</b> and <b>Duty Officers</b> (and Senior Officers). Enter your one-time invitation token, set your password, and enroll a 6-digit MFA authenticator code.</p>
+        <p class="muted">For invited <b>Supervisors</b>, <b>Duty Officers</b>, and <b>Senior Officers</b>. Complete the 3 quick steps below to activate your login.</p>
+        ${prefillToken ? `<div class="conn-banner ok" style="margin:.6rem 0"><strong>Invitation token detected automatically!</strong> You don't need to copy any token — just fill in your name, password, and MFA code below.</div>` : ""}
         <form id="acceptInviteForm">
-          <label>One-time Invitation Token<input name="token" value="${esc(prefillToken)}" required minlength="16" placeholder="Paste token from your invitation / staff_invitation_inbox" autocomplete="off"></label>
+          <label>1. One-time Invitation Token<input name="token" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled from your invite link, or paste token" autocomplete="off"></label>
           <label>Full Name<input name="name" required placeholder="e.g. Rajesh Patil" autocomplete="name"></label>
           <div class="row">
             <label>Create Password (min 10 characters)<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>

@@ -1001,6 +1001,30 @@ def create_staff_invitation(
         detail=f"Invited {target_role} for district={inv_district}, dept={dept_id}, taluka={taluka}.",
     )
     db.commit()
+    from urllib.parse import quote
+
+    role_label = target_role.replace("_", " ").title()
+    base_url = _resolve_frontend_base(req.frontend_origin, request)
+    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}"
+    expires_str = format_iso(expires_at) or ""
+    scope_bits = [f"District: {inv_district}"]
+    if dept_id:
+        scope_bits.append(f"Department: {dept_id}")
+    if taluka:
+        scope_bits.append(f"Taluka: {taluka}")
+    subject = f"Sukrut Grievance Portal — {role_label} Invite ({inv_district})"
+    message_text = (
+        f"Hello,\n\n"
+        f"You have been invited as a {role_label} on the Sukrut Grievance Redressal Portal.\n"
+        f"{', '.join(scope_bits)}\n"
+        f"Official Email (Login ID): {contact_norm}\n\n"
+        f"Tap to activate your account (valid for 24 hours):\n{activation_url}\n\n"
+        f"On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+        f"Invite ID: {inv_id}"
+    )
+    whatsapp_url = f"https://wa.me/?text={quote(message_text, safe='')}"
+    mailto_url = f"mailto:{quote(contact_norm, safe='@.')}?subject={quote(subject, safe='')}&body={quote(message_text, safe='')}"
+    email_sent, email_note = _try_send_smtp_email(contact_norm, subject, message_text)
     return StaffInvitationResponse(
         invitation_id=inv_id,
         target_role=target_role,
@@ -1008,7 +1032,13 @@ def create_staff_invitation(
         department_id=dept_id,
         taluka=taluka,
         status="PENDING",
-        expires_at=format_iso(expires_at) or "",
+        expires_at=expires_str,
+        activation_url=activation_url,
+        whatsapp_url=whatsapp_url,
+        mailto_url=mailto_url,
+        message_text=message_text,
+        email_sent=email_sent,
+        email_note=email_note,
     )
 
 
@@ -1136,6 +1166,7 @@ def revoke_staff_invitation(
 @app.post("/api/staff/invitations/{invitation_id}/resend", response_model=StaffInvitationResponse, tags=["Staff Management"])
 def resend_staff_invitation(
     invitation_id: str,
+    request: Request,
     manager: User = Depends(require_manager),
     db: Session = Depends(get_db),
 ):
@@ -1166,6 +1197,30 @@ def resend_staff_invitation(
         detail="Token rotated and expiry extended by 24h.",
     )
     db.commit()
+    from urllib.parse import quote
+
+    role_label = inv.target_role.replace("_", " ").title()
+    base_url = _resolve_frontend_base(None, request)
+    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}"
+    expires_str = format_iso(inv.expires_at) or ""
+    scope_bits = [f"District: {inv.district}"]
+    if inv.department_id:
+        scope_bits.append(f"Department: {inv.department_id}")
+    if inv.taluka:
+        scope_bits.append(f"Taluka: {inv.taluka}")
+    subject = f"Sukrut Grievance Portal — {role_label} Invite ({inv.district})"
+    message_text = (
+        f"Hello,\n\n"
+        f"Your {role_label} invitation link has been refreshed on the Sukrut Grievance Redressal Portal.\n"
+        f"{', '.join(scope_bits)}\n"
+        f"Official Email (Login ID): {inv.contact_normalized}\n\n"
+        f"Tap to activate your account (valid for 24 hours):\n{activation_url}\n\n"
+        f"On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+        f"Invite ID: {inv.invitation_id}"
+    )
+    whatsapp_url = f"https://wa.me/?text={quote(message_text, safe='')}"
+    mailto_url = f"mailto:{quote(inv.contact_normalized, safe='@.')}?subject={quote(subject, safe='')}&body={quote(message_text, safe='')}"
+    email_sent, email_note = _try_send_smtp_email(inv.contact_normalized, subject, message_text)
     return StaffInvitationResponse(
         invitation_id=inv.invitation_id,
         target_role=inv.target_role,
@@ -1173,7 +1228,13 @@ def resend_staff_invitation(
         department_id=inv.department_id,
         taluka=inv.taluka,
         status=inv.status,
-        expires_at=format_iso(inv.expires_at) or "",
+        expires_at=expires_str,
+        activation_url=activation_url,
+        whatsapp_url=whatsapp_url,
+        mailto_url=mailto_url,
+        message_text=message_text,
+        email_sent=email_sent,
+        email_note=email_note,
     )
 
 
