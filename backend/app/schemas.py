@@ -89,6 +89,31 @@ class InvitationRevokeRequest(BaseModel):
     reason: str = Field(default="Revoked by manager", min_length=3, max_length=255)
 
 
+class SeniorOfficerInviteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=255)
+    email: str = Field(..., min_length=5, max_length=255)
+    whatsapp_number: Optional[str] = Field(default=None, max_length=20)
+    district: Optional[str] = Field(default=None, max_length=100)
+    frontend_origin: Optional[str] = Field(default=None, max_length=255)
+
+
+class SeniorOfficerInviteResponse(BaseModel):
+    invitation_id: str
+    name: str
+    email: str
+    district: str
+    target_role: str = "SENIOR_OFFICER"
+    status: str = "PENDING"
+    expires_at: str
+    activation_url: str
+    whatsapp_url: Optional[str] = None
+    mailto_url: str
+    message_text: str
+    email_sent: bool = False
+    email_note: str = ""
+
+
 # --- Citizen Draft & Submit ---
 
 class SimilarCaseSchema(BaseModel):

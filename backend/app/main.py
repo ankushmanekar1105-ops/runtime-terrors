@@ -148,6 +148,8 @@ from app.schemas import (
     HotspotReviewRequest,
     InvitationRevokeRequest,
     LoginRequest,
+    SeniorOfficerInviteRequest,
+    SeniorOfficerInviteResponse,
     OfficerTicketItem,
     OfficerTicketListResponse,
     OfficerTicketUpdateRequest,
@@ -1150,6 +1152,242 @@ def disable_staff_account(
         "revoked_invitations": len(pending_invs),
         "reassigned_to": replacement_label,
     }
+
+
+def _normalize_whatsapp_digits(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return None
+    if len(digits) == 10:
+        return "91" + digits
+    if 11 <= len(digits) <= 15:
+        return digits
+    raise HTTPException(status_code=422, detail="WhatsApp number must be 10 digits or include country code (11-15 digits).")
+
+
+def _try_send_smtp_email(to_email: str, subject: str, body: str) -> tuple[bool, str]:
+    """Optional free SMTP sender (e.g. Gmail App Password / Brevo). Never raises."""
+    host = os.getenv("SMTP_HOST", "").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASS", "").strip()
+    if not (host and user and password):
+        return False, "SMTP not configured — use WhatsApp, Email app, or Copy Message button (100% free)."
+    try:
+        import smtplib
+        from email.message import EmailMessage
+
+        port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+        sender = os.getenv("SMTP_FROM", user).strip() or user
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = to_email
+        msg.set_content(body)
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=10) as s:
+                s.login(user, password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=10) as s:
+                s.starttls()
+                s.login(user, password)
+                s.send_message(msg)
+        return True, f"Invite email sent automatically to {to_email}."
+    except Exception as exc:
+        logger.warning("Optional SMTP invite send failed: %s", type(exc).__name__)
+        return False, f"Auto-email failed ({type(exc).__name__}) — use WhatsApp, Email app, or Copy Message button."
+
+
+def _resolve_frontend_base(req_origin: Optional[str], request: Request) -> str:
+    candidate = (req_origin or request.headers.get("origin") or os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    if candidate.startswith(("http://", "https://")) and " " not in candidate:
+        return candidate
+    return "http://127.0.0.1:5500/frontend"
+
+
+@app.get("/api/admin/senior-officers", tags=["Policy Admin"])
+def list_senior_officers(
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    del admin
+    officers = (
+        db.query(User)
+        .filter(User.role == "SENIOR_OFFICER")
+        .order_by(User.id.desc())
+        .all()
+    )
+    invs = (
+        db.query(StaffInvitation)
+        .filter(StaffInvitation.target_role == "SENIOR_OFFICER")
+        .order_by(StaffInvitation.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    now_aware = _utc_aware(utcnow())
+    inv_items = []
+    for inv in invs:
+        eff_status = inv.status
+        if eff_status == "PENDING" and _utc_aware(inv.expires_at) and _utc_aware(inv.expires_at) < now_aware:
+            eff_status = "EXPIRED"
+        inv_items.append(
+            {
+                "invitation_id": inv.invitation_id,
+                "email": inv.contact_normalized,
+                "district": inv.district,
+                "status": eff_status,
+                "expires_at": format_iso(inv.expires_at),
+                "created_at": format_iso(inv.created_at),
+            }
+        )
+    return {
+        "officers": [
+            {
+                "user_id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "district": u.district,
+                "is_active": bool(u.is_active),
+                "is_verified": bool(u.is_verified),
+                "mfa_enabled": bool(u.mfa_enabled),
+                "created_at": format_iso(u.created_at),
+            }
+            for u in officers
+        ],
+        "invitations": inv_items,
+    }
+
+
+@app.post(
+    "/api/admin/senior-officers/invite",
+    response_model=SeniorOfficerInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Policy Admin"],
+)
+def invite_senior_officer_admin(
+    req: SeniorOfficerInviteRequest,
+    request: Request,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    from urllib.parse import quote
+
+    _check_rate_limit(db, f"so-invite:ip:{_client_ip(request)}", 20)
+    _check_rate_limit(db, f"so-invite:actor:{admin.id}", 15)
+
+    email_norm = req.email.strip().lower()
+    if "@" not in email_norm or "." not in email_norm.split("@", 1)[-1]:
+        raise HTTPException(status_code=422, detail="Please enter a valid official email address.")
+    if admin.email and admin.email.lower() == email_norm:
+        raise HTTPException(status_code=409, detail="Self-invitation is not permitted.")
+
+    inv_district = admin.district or "Nanded"
+    if req.district and req.district.strip().lower() != inv_district.lower():
+        raise HTTPException(status_code=403, detail="Cross-district invitation denied.")
+
+    wa_digits = _normalize_whatsapp_digits(req.whatsapp_number)
+
+    existing_user = db.query(User).filter(func.lower(User.email) == email_norm).first()
+    if existing_user:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    now = utcnow()
+    pending_dup = (
+        db.query(StaffInvitation)
+        .filter(
+            StaffInvitation.contact_normalized == email_norm,
+            StaffInvitation.target_role == "SENIOR_OFFICER",
+            StaffInvitation.district == inv_district,
+            StaffInvitation.status == "PENDING",
+        )
+        .first()
+    )
+    if pending_dup:
+        if _utc_aware(pending_dup.expires_at) and _utc_aware(pending_dup.expires_at) < _utc_aware(now):
+            pending_dup.status = "EXPIRED"
+            db.flush()
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail="A pending Senior Officer invitation already exists for this email. Revoke it first to resend.",
+            )
+
+    inv_id = f"INV-{uuid.uuid4().hex[:16]}"
+    raw_tok, tok_digest = generate_opaque_token()
+    expires_at = now + timedelta(hours=24)
+
+    db.add(
+        StaffInvitation(
+            invitation_id=inv_id,
+            idempotency_key=str(uuid.uuid4()),
+            contact_normalized=email_norm,
+            inviter_user_id=admin.id,
+            target_role="SENIOR_OFFICER",
+            district=inv_district,
+            department_id=None,
+            taluka=inv_district,
+            token_digest=tok_digest,
+            status="PENDING",
+            expires_at=expires_at,
+        )
+    )
+    db.add(
+        StaffInvitationInbox(
+            recipient_contact=email_norm,
+            purpose="STAFF_INVITE",
+            reference_id=inv_id,
+            token_once=raw_tok,
+        )
+    )
+    _record_account_audit(
+        db,
+        "SENIOR_OFFICER_INVITED_ADMIN_UI",
+        actor_user_id=admin.id,
+        actor_label="POLICY_ADMIN",
+        invitation_id=inv_id,
+        detail=f"Invited SENIOR_OFFICER for district={inv_district} (whatsapp_link={'yes' if wa_digits else 'no'}).",
+    )
+    db.commit()
+
+    base_url = _resolve_frontend_base(req.frontend_origin, request)
+    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}"
+    display_name = req.name.strip()
+    expires_str = format_iso(expires_at) or ""
+    subject = f"Sukrut Grievance Portal — Senior Officer Invite ({inv_district})"
+    message_text = (
+        f"Hello {display_name},\n\n"
+        f"You have been invited as a Senior Officer for {inv_district} District on the Sukrut Grievance Redressal Portal.\n\n"
+        f"Official Email: {email_norm}\n"
+        f"Activate your account (valid for 24 hours):\n{activation_url}\n\n"
+        f"On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+        f"Invite ID: {inv_id}"
+    )
+    wa_target = wa_digits or ""
+    whatsapp_url = (
+        f"https://wa.me/{wa_target}?text={quote(message_text, safe='')}"
+        if wa_digits
+        else f"https://wa.me/?text={quote(message_text, safe='')}"
+    )
+    mailto_url = f"mailto:{quote(email_norm, safe='@.')}?subject={quote(subject, safe='')}&body={quote(message_text, safe='')}"
+    email_sent, email_note = _try_send_smtp_email(email_norm, subject, message_text)
+
+    return SeniorOfficerInviteResponse(
+        invitation_id=inv_id,
+        name=display_name,
+        email=email_norm,
+        district=inv_district,
+        target_role="SENIOR_OFFICER",
+        status="PENDING",
+        expires_at=expires_str,
+        activation_url=activation_url,
+        whatsapp_url=whatsapp_url,
+        mailto_url=mailto_url,
+        message_text=message_text,
+        email_sent=email_sent,
+        email_note=email_note,
+    )
 
 
 @app.post("/api/auth/logout", tags=["Auth"])
