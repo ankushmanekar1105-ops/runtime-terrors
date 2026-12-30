@@ -197,3 +197,46 @@ def test_production_analysis_and_rbac(ext06_env):
     assert hp["pattern_type"] == "RECURRING_HOTSPOT"
     assert hp["repair_cycles"] == 1
     assert set(hp["case_ids"]) == {"GRV-PROD-1", "GRV-PROD-2"}
+
+
+def test_ward_boundary_hotspot_id_uniqueness_paraphrase_and_review_preservation(ext06_env):
+    from app.hotspot_service import _locations_match, persist_hotspots
+
+    # 1. Missing GPS: "Ward 1" must NOT match "Ward 12"
+    ok_w, _ = _locations_match(
+        {"taluka": "Nanded", "locality": "Ward 1", "latitude": None, "longitude": None},
+        {"taluka": "Nanded", "locality": "Ward 12", "latitude": None, "longitude": None},
+        1.0,
+    )
+    assert ok_w is False
+
+    # 2. Same-day paraphrased leak reports at identical GPS merge into 1 incident
+    para = [
+        {"grievance_id": "P-1", "category_id": "C003", "taluka": "Nanded", "locality": "Market Lane", "description": "Water pipe burst flooding street", "created_at": "2026-01-10T09:00:00Z", "status": "OPEN", "latitude": 19.14, "longitude": 77.32},
+        {"grievance_id": "P-2", "category_id": "C003", "taluka": "Nanded", "locality": "Market Lane", "description": "Main line broke leaking heavily", "created_at": "2026-01-10T14:00:00Z", "status": "OPEN", "latitude": 19.14, "longitude": 77.32},
+    ]
+    rp = analyze_records_into_hotspots(para, enable_ai=False)
+    assert len(rp) == 1 and rp[0]["distinct_incident_count"] == 1 and rp[0]["pattern_type"] == "SINGLE_INCIDENT"
+
+    # 3. Two GPS-distinct clusters sharing locality name get UNIQUE hotspot_ids
+    col = [
+        {"grievance_id": "CA-1", "category_id": "C003", "taluka": "Nanded", "locality": "Station Road", "description": "water leak north", "created_at": "2026-01-05T09:00:00Z", "status": "OPEN", "latitude": 19.1383, "longitude": 77.3210},
+        {"grievance_id": "CA-2", "category_id": "C003", "taluka": "Nanded", "locality": "Station Road", "description": "water leak north again", "created_at": "2026-05-05T09:00:00Z", "status": "OPEN", "latitude": 19.1384, "longitude": 77.3211},
+        {"grievance_id": "CB-1", "category_id": "C003", "taluka": "Nanded", "locality": "Station Road", "description": "water leak south", "created_at": "2026-01-10T09:00:00Z", "status": "OPEN", "latitude": 19.1883, "longitude": 77.3710},
+        {"grievance_id": "CB-2", "category_id": "C003", "taluka": "Nanded", "locality": "Station Road", "description": "water leak south again", "created_at": "2026-05-10T09:00:00Z", "status": "OPEN", "latitude": 19.1884, "longitude": 77.3711},
+    ]
+    rc = analyze_records_into_hotspots(col, enable_ai=False)
+    assert len(rc) == 2
+    assert len({x["hotspot_id"] for x in rc}) == 2
+
+    # 4. Officer-modified recommendation survives re-analysis upsert
+    db = SessionLocal()
+    saved = persist_hotspots(db, rc, data_scope="PRODUCTION")
+    target = saved[0]
+    target.inspection_status = "MODIFIED"
+    target.recommendation_text = "Custom officer recommendation kept."
+    db.commit()
+    resaved = persist_hotspots(db, rc, data_scope="PRODUCTION")
+    kept = [x for x in resaved if x.hotspot_id == target.hotspot_id][0]
+    assert kept.recommendation_text == "Custom officer recommendation kept."
+    db.close()
