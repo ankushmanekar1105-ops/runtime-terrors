@@ -22,6 +22,8 @@ const ROUTES = {
   submit: "/api/grievances/submit",
   mine: "/api/grievances/my",
   queue: "/api/officer/tickets",
+  supervisorDutyOfficers: "/api/supervisor/duty-officers",
+  supervisorAssign: "/api/supervisor/tickets/{id}/assign",
   detail: "/api/grievances/{id}",
   update: "/api/officer/tickets/{id}",
   dispute: "/api/grievances/{id}/dispute",

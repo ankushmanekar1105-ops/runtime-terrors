@@ -402,6 +402,19 @@ def transfer_task(
             )
 
         if task.data_scope == "PRODUCTION":
+            parent_ticket = (
+                db.query(GrievanceTicket)
+                .filter(GrievanceTicket.grievance_id == task.grievance_id)
+                .first()
+            )
+            if parent_ticket:
+                parent_ticket.has_conflict = True
+                loop_msg = f"Hand-off loop detected on task {task.task_id} ({' -> '.join(depts_involved)})"
+                parts = [p.strip() for p in (parent_ticket.conflict_reason or "").split(";") if p.strip()]
+                if loop_msg.lower() not in {p.lower() for p in parts}:
+                    parts.append(loop_msg)
+                parent_ticket.conflict_reason = "; ".join(parts)
+                parent_ticket.updated_at = now
             log_ai_action(
                 db=db,
                 grievance_id=task.grievance_id,

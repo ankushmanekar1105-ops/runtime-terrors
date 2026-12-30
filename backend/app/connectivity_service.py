@@ -115,6 +115,12 @@ def advance_sla_escalation_ladder(
     ticket.sla_deadline = new_deadline
     ticket.escalation_level = next_lvl
     ticket.escalation_owner_role = owner_role
+    ticket.has_conflict = True
+    esc_reason = f"SLA escalated to level {next_lvl} ({owner_role})"
+    existing_parts = [p.strip() for p in (ticket.conflict_reason or "").split(";") if p.strip()]
+    if esc_reason.lower() not in {p.lower() for p in existing_parts}:
+        existing_parts.append(esc_reason)
+    ticket.conflict_reason = "; ".join(existing_parts)
     ticket.rev = int(ticket.rev or 1) + 1
     if next_lvl == 3:
         ticket.needs_human_attention = True

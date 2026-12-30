@@ -35,7 +35,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response as RawResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -128,6 +128,13 @@ from app.task_service import (
     unlock_dependent_tasks,
 )
 from app.evidence_verifier import AI_DISCLAIMER, verify_attachment_pair
+from app.routing_service import (
+    assign_ticket_on_submit,
+    departments_match,
+    flag_ticket_conflict,
+    list_active_department_duty_officers,
+    supervisor_assign_ticket,
+)
 from app.manage import sync_hf_principal_if_present
 from app.media_service import (
     MAX_IMAGE_BYTES,
@@ -201,6 +208,10 @@ from app.schemas import (
     StaffDisableRequest,
     StaffInvitationRequest,
     StaffInvitationResponse,
+    SupervisorAssignRequest,
+    SupervisorAssignResponse,
+    SupervisorDutyOfficerItem,
+    SupervisorDutyOfficerListResponse,
     SweepRequest,
     TaskAssignRequest,
     TaskCreateRequest,
@@ -441,10 +452,12 @@ def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket) -> bool:
     role = _effective_role(user.role)
     if role == "SENIOR_OFFICER":
         return True
+    if role == "DUTY_OFFICER" and ticket.assigned_to_user_id is not None and ticket.assigned_to_user_id == user.id:
+        return True
     if role in ("DUTY_OFFICER", "SUPERVISOR"):
         if user.taluka and ticket.taluka and user.taluka.lower() != ticket.taluka.lower():
             return False
-        if user.department_id and ticket.department_id and user.department_id != ticket.department_id:
+        if user.department_id and ticket.department_id and not departments_match(user.department_id, ticket.department_id):
             return False
         return True
     return False
@@ -636,7 +649,14 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         summary=t.ai_summary or "",
         masked_text=t.masked_text or "",
         category_id=t.category_id or "",
+        department_id=t.department_id or "",
         department=t.department or "",
+        assigned_to_user_id=t.assigned_to_user_id,
+        assigned_officer=t.assigned_officer,
+        assigned_role=t.assigned_role,
+        assigned_at=format_iso(t.assigned_at),
+        has_conflict=bool(t.has_conflict),
+        conflict_reason=t.conflict_reason,
         taluka=t.taluka or "",
         locality=t.locality or "Unspecified",
         priority=t.priority or "MEDIUM",
@@ -1373,23 +1393,33 @@ def disable_staff_account(
 
     # Reassign open tickets assigned to departing user (never orphan work!).
     replacement_label = "Senior Escalation Queue"
+    replacement_uid = None
+    replacement_role = "SENIOR_OFFICER"
     if req.reassign_to_user_id is not None:
         rep = db.query(User).filter(User.id == req.reassign_to_user_id, User.is_active == True).first()  # noqa: E712
         if not rep or _effective_role(rep.role) not in _STAFF_ROLES:
             raise HTTPException(status_code=400, detail="Invalid replacement staff account.")
         replacement_label = rep.email or rep.name
-    if target.name or target.email:
-        open_tickets = (
-            db.query(GrievanceTicket)
-            .filter(
-                GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
-                GrievanceTicket.assigned_officer.in_([x for x in (target.email, target.name) if x]),
-            )
-            .all()
+        replacement_uid = rep.id
+        replacement_role = _effective_role(rep.role)
+    match_clauses = [GrievanceTicket.assigned_to_user_id == target.id]
+    text_labels = [x for x in (target.email, target.name) if x]
+    if text_labels:
+        match_clauses.append(GrievanceTicket.assigned_officer.in_(text_labels))
+    open_tickets = (
+        db.query(GrievanceTicket)
+        .filter(
+            GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
+            or_(*match_clauses),
         )
-        for tk in open_tickets:
-            tk.assigned_officer = replacement_label
-            tk.updated_at = now
+        .all()
+    )
+    for tk in open_tickets:
+        tk.assigned_officer = replacement_label
+        tk.assigned_to_user_id = replacement_uid
+        tk.assigned_role = replacement_role
+        tk.assigned_at = now
+        tk.updated_at = now
 
     _record_account_audit(
         db,
@@ -2218,6 +2248,7 @@ def submit_grievance(
         taluka=req.taluka.strip(),
         locality=(req.locality or "Unspecified").strip() or "Unspecified",
         priority=req_pri,
+        confidence=float(req.confidence) if req.confidence is not None else 0.0,
         status=initial_status,
         policy_gate_reason="Mandatory human review (sensitive/protected category)" if is_protected else "Routed via AI draft confirmation",
         suggested_sop=req.suggested_sop or "",
@@ -2315,6 +2346,19 @@ def submit_grievance(
         )
 
     linked_tasks = auto_create_multi_dept_tasks(db, ticket)
+    assign_ticket_on_submit(
+        db=db,
+        ticket=ticket,
+        linked_tasks=linked_tasks,
+        confidence=req.confidence,
+        draft_source=req.draft_source,
+        secondary_category_id=req.secondary_category_id,
+        is_protected=is_protected,
+        missing_owner=(not bool(ticket.department_id)),
+        now=now,
+    )
+    db.commit()
+    db.refresh(ticket)
     submit_msg = "Grievance submitted and routed successfully."
     if linked_tasks:
         dept_names = ", ".join(t.department_name for t in linked_tasks)
@@ -2694,7 +2738,14 @@ def get_grievance_detail(
         "summary": ticket.ai_summary or "",
         "masked_text": ticket.masked_text or "",
         "category_id": ticket.category_id,
+        "department_id": ticket.department_id or "",
         "department": ticket.department,
+        "assigned_to_user_id": ticket.assigned_to_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
+        "assigned_officer": ticket.assigned_officer if _effective_role(user.role) in _STAFF_ROLES else None,
+        "assigned_role": ticket.assigned_role,
+        "assigned_at": format_iso(ticket.assigned_at),
+        "has_conflict": bool(ticket.has_conflict) if _effective_role(user.role) in _STAFF_ROLES else False,
+        "conflict_reason": ticket.conflict_reason if _effective_role(user.role) in _STAFF_ROLES else None,
         "taluka": ticket.taluka,
         "locality": ticket.locality or "Unspecified",
         "priority": ticket.priority,
@@ -2894,6 +2945,14 @@ def dispute_grievance(
     )
     ticket.policy_gate_reason = f"Disputed: {safe_reason}"
     ticket.updated_at = now
+    flag_ticket_conflict(
+        db=db,
+        ticket=ticket,
+        reason=f"Citizen disputed resolution: {safe_reason}",
+        actor=actor_label,
+        route_to_supervisor=True,
+        now=now,
+    )
     db.commit()
     db.refresh(ticket)
 
@@ -3487,6 +3546,14 @@ def submit_ticket_evidence(
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = utcnow()
     db.add(ev)
+    if verification and verification.get("verdict") in ("SUSPICIOUS", "NEEDS_MORE_EVIDENCE"):
+        flag_ticket_conflict(
+            db=db,
+            ticket=ticket,
+            reason=f"E4 repair evidence flagged ({verification.get('verdict')})",
+            actor="EVIDENCE_VERIFIER",
+            route_to_supervisor=True,
+        )
     db.commit()
     db.refresh(ev)
 
@@ -3537,6 +3604,15 @@ def review_ticket_evidence(
     )
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = now
+    if req.decision in ("REJECTED", "NEEDS_MORE_EVIDENCE"):
+        flag_ticket_conflict(
+            db=db,
+            ticket=ticket,
+            reason=f"E4 evidence review marked {req.decision}",
+            actor="HUMAN_OFFICER",
+            route_to_supervisor=True,
+            now=now,
+        )
     db.commit()
     db.refresh(ev)
 
@@ -3559,6 +3635,7 @@ def list_officer_tickets(
     taluka: Optional[str] = Query(default=None),
     priority: Optional[str] = Query(default=None),
     department: Optional[str] = Query(default=None),
+    conflict_only: Optional[bool] = Query(default=None),
     user: User = Depends(require_officer),
     db: Session = Depends(get_db),
 ):
@@ -3571,13 +3648,163 @@ def list_officer_tickets(
         query = query.filter(GrievanceTicket.priority == priority.upper())
     if department:
         query = query.filter(func.lower(GrievanceTicket.department) == department.strip().lower())
+    if conflict_only is True:
+        query = query.filter(GrievanceTicket.has_conflict == True)  # noqa: E712
+    elif conflict_only is False:
+        query = query.filter(GrievanceTicket.has_conflict == False)  # noqa: E712
+
     tickets = query.order_by(GrievanceTicket.created_at.desc()).all()
-    if _effective_role(user.role) != "SENIOR_OFFICER":
-        tickets = [t for t in tickets if _ticket_in_staff_scope(user, t)]
+    role = _effective_role(user.role)
+    if role == "SENIOR_OFFICER":
+        scoped = tickets
+    elif role == "SUPERVISOR":
+        # Strictly same department (alias-aware) AND only conflicted/escalated/unassigned tickets.
+        scoped = [
+            t for t in tickets
+            if _ticket_in_staff_scope(user, t)
+            and (
+                bool(t.has_conflict)
+                or t.status == "HUMAN_REVIEW"
+                or int(t.escalation_level or 0) >= 1
+                or bool(t.needs_human_attention)
+                or t.assigned_to_user_id is None
+            )
+        ]
+    else:
+        # DUTY_OFFICER: tickets assigned directly to this officer, or unassigned non-conflict in their department.
+        # Legacy OFFICER accounts without department_id retain taluka-wide visibility for backward compatibility.
+        if user.role == "OFFICER" and not user.department_id:
+            scoped = [t for t in tickets if _ticket_in_staff_scope(user, t)]
+        else:
+            scoped = [
+                t for t in tickets
+                if (
+                    t.assigned_to_user_id == user.id
+                    or (
+                        t.assigned_to_user_id is None
+                        and not bool(t.has_conflict)
+                        and t.status != "HUMAN_REVIEW"
+                        and _ticket_in_staff_scope(user, t)
+                    )
+                )
+            ]
     return OfficerTicketListResponse(
-        total=len(tickets),
-        tickets=[_to_officer_item(t) for t in tickets],
+        total=len(scoped),
+        tickets=[_to_officer_item(t) for t in scoped],
     )
+
+
+@app.get("/api/supervisor/duty-officers", response_model=SupervisorDutyOfficerListResponse, tags=["Supervisor"])
+def list_supervisor_duty_officers(
+    department_id: Optional[str] = Query(default=None),
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Return active DUTY_OFFICER accounts strictly scoped to the supervisor's department."""
+    role = _effective_role(user.role)
+    if role == "SUPERVISOR":
+        if not user.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Supervisor account has no department assigned.",
+            )
+        target_dept = user.department_id
+        officers = list_active_department_duty_officers(
+            db, target_dept, taluka=user.taluka, strict_taluka=False
+        )
+    else:
+        target_dept = (department_id or "").strip().upper() or None
+        if target_dept:
+            officers = list_active_department_duty_officers(db, target_dept, strict_taluka=False)
+        else:
+            officers = (
+                db.query(User)
+                .filter(
+                    User.role.in_(("DUTY_OFFICER", "OFFICER")),
+                    User.is_active == True,  # noqa: E712
+                    User.is_verified == True,  # noqa: E712
+                    User.department_id.isnot(None),
+                )
+                .order_by(User.department_id.asc(), User.id.asc())
+                .all()
+            )
+
+    ids = [o.id for o in officers]
+    load_map: Dict[int, int] = {}
+    if ids:
+        rows = (
+            db.query(GrievanceTicket.assigned_to_user_id, func.count(GrievanceTicket.grievance_id))
+            .filter(
+                GrievanceTicket.assigned_to_user_id.in_(ids),
+                GrievanceTicket.status.in_(("OPEN", "IN_PROGRESS", "HUMAN_REVIEW")),
+            )
+            .group_by(GrievanceTicket.assigned_to_user_id)
+            .all()
+        )
+        load_map = {int(uid): int(cnt) for uid, cnt in rows if uid is not None}
+
+    items = [
+        SupervisorDutyOfficerItem(
+            user_id=o.id,
+            name=o.name,
+            email=o.email,
+            department_id=o.department_id or "",
+            taluka=o.taluka,
+            district=o.district or "Nanded",
+            active_ticket_count=load_map.get(o.id, 0),
+        )
+        for o in officers
+    ]
+    return SupervisorDutyOfficerListResponse(
+        department_id=target_dept,
+        total=len(items),
+        duty_officers=items,
+    )
+
+
+@app.post("/api/supervisor/tickets/{grievance_id}/assign", response_model=SupervisorAssignResponse, tags=["Supervisor"])
+def assign_ticket_as_supervisor(
+    grievance_id: str,
+    req: SupervisorAssignRequest,
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Assign a conflicted (or department) complaint to an active DUTY_OFFICER in the same department."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    role = _effective_role(user.role)
+    if role == "SUPERVISOR":
+        if not user.department_id or not departments_match(user.department_id, ticket.department_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot assign a complaint outside your department.",
+            )
+
+    target = db.query(User).filter(User.id == req.duty_officer_user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="Duty officer not found.")
+    if not target.is_active or not target.is_verified:
+        raise HTTPException(status_code=400, detail="Target duty officer account is inactive or unverified.")
+    if _effective_role(target.role) != "DUTY_OFFICER":
+        raise HTTPException(status_code=400, detail="Target account must have the DUTY_OFFICER role.")
+    if not target.department_id or not departments_match(target.department_id, ticket.department_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Cross-department assignment blocked: officer belongs to {target.department_id or 'none'}, complaint belongs to {ticket.department_id}.",
+        )
+    if role == "SUPERVISOR" and not departments_match(user.department_id, target.department_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-department assignment blocked: officer is outside your department.",
+        )
+
+    result = supervisor_assign_ticket(db, ticket, target, user, note=req.note)
+    db.commit()
+    db.refresh(ticket)
+    result["assigned_at"] = format_iso(ticket.assigned_at) or ""
+    return SupervisorAssignResponse(**result)
 
 
 @app.patch("/api/officer/tickets/{grievance_id}", response_model=OfficerTicketUpdateResponse, tags=["Officer"])
@@ -4467,6 +4694,13 @@ def officer_escalate_ticket(
         reason_detail=req.reason.strip(),
         escalated_by="HUMAN_OFFICER",
         move_to_human_review=True,
+    )
+    flag_ticket_conflict(
+        db=db,
+        ticket=ticket,
+        reason=f"Escalated ({(req.reason_code or 'MANUAL').upper()}): {req.reason.strip()}",
+        actor="HUMAN_OFFICER",
+        route_to_supervisor=True,
     )
     db.commit()
     db.refresh(ticket)

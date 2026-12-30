@@ -214,6 +214,9 @@ class GrievanceSubmitRequest(BaseModel):
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
     draft_id: Optional[str] = Field(default=None, max_length=64)
     answers: Dict[str, Any] = Field(default_factory=dict)
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    draft_source: Optional[str] = Field(default=None, max_length=64)
+    secondary_category_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class CitizenAnswersRequest(BaseModel):
@@ -274,7 +277,14 @@ class OfficerTicketItem(BaseModel):
     summary: str
     masked_text: str
     category_id: str
+    department_id: str = ""
     department: str
+    assigned_to_user_id: Optional[int] = None
+    assigned_officer: Optional[str] = None
+    assigned_role: Optional[str] = None
+    assigned_at: Optional[str] = None
+    has_conflict: bool = False
+    conflict_reason: Optional[str] = None
     taluka: str
     locality: str = "Unspecified"
     priority: str
@@ -320,6 +330,38 @@ class OfficerTicketUpdateResponse(BaseModel):
     resolution_notes: str
     updated_at: str
     rag_indexed: bool
+
+
+class SupervisorDutyOfficerItem(BaseModel):
+    user_id: int
+    name: str
+    email: Optional[str] = None
+    department_id: str
+    taluka: Optional[str] = None
+    district: str = "Nanded"
+    active_ticket_count: int = 0
+
+
+class SupervisorDutyOfficerListResponse(BaseModel):
+    department_id: Optional[str] = None
+    total: int
+    duty_officers: List[SupervisorDutyOfficerItem]
+
+
+class SupervisorAssignRequest(BaseModel):
+    duty_officer_user_id: int
+    note: str = Field(default="", max_length=500)
+
+
+class SupervisorAssignResponse(BaseModel):
+    grievance_id: str
+    department_id: str
+    assigned_to_user_id: int
+    assigned_officer: str
+    assigned_role: str
+    assigned_at: str
+    has_conflict: bool
+    conflict_reason: Optional[str] = None
 
 
 # --- Aux ---

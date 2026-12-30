@@ -757,7 +757,10 @@ function fileView() {
         raw_text: rawTextForApi,
         language: data.language,
         locality: `${data.area}: ${data.locality || "Not given"}`,
-        draft_id: currentDraftId || undefined
+        draft_id: currentDraftId || undefined,
+        confidence: typeof d.confidence === "number" ? d.confidence : undefined,
+        draft_source: d.draft_source || undefined,
+        secondary_category_id: d.secondary_category_id || undefined
       };
       try {
         const r = await api.submit(submitBody, submissionIdemKey);
@@ -790,11 +793,28 @@ function deadline(t) {
   const hours = Math.ceil(Math.abs(left) / 36e5);
   return `<span class="muted">${left < 0 ? `Overdue by ${hours} h` : `${hours} h left`}</span><span class="sla ${left < 0 ? "late" : ""}"><i style="width:${used}%"></i></span>`;
 }
-const row = t => `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
-  <strong>${esc(t.summary)}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
-  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
+const row = t => {
+  const isStaff = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
+  const conflictBadge = isStaff && t.has_conflict
+    ? ` <span class="pa-chip pa-chip-rem" title="${esc(t.conflict_reason || "Conflict review required")}">Conflict</span>`
+    : "";
+  const assignMeta = isStaff
+    ? (t.assigned_role === "DUTY_OFFICER" && t.assigned_officer
+      ? ` · <span class="LOW">Assigned: ${esc(t.assigned_officer)}</span>`
+      : t.assigned_role === "SUPERVISOR"
+        ? ` · <span class="MEDIUM">Awaiting supervisor assignment</span>`
+        : ` · <span class="muted">Unassigned</span>`)
+    : "";
+  const reasonLine = isStaff && t.has_conflict && t.conflict_reason
+    ? `<span class="muted" style="font-size:.82rem;color:#8a2c24"><b>Reason:</b> ${esc(t.conflict_reason)}</span>`
+    : "";
+  return `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
+  <strong>${esc(t.summary)}${conflictBadge}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
+  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${assignMeta}${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
+  ${reasonLine}
   ${t.others ? `<span class="same">${t.others} other report(s) of this type in your taluka</span>` : ""}
   ${deadline(t)}</button>${session.user.role === "CITIZEN" && ["OPEN", "HUMAN_REVIEW"].includes(t.status) ? `<button type="button" class="del" data-del="${esc(t.grievance_id)}">Delete</button>` : ""}</li>`;
+};
 function drawList(box, tickets, empty, shown = 25) {
   box.innerHTML = tickets.length ? `<ul class="tickets">${tickets.slice(0, shown).map(row).join("")}</ul>${tickets.length > shown ? `<button type="button" class="ghost" data-more>Show more (${tickets.length - shown} left)</button>` : ""}` : `<p class="panel">${empty}</p>`;
   const more = $("[data-more]", box);
@@ -904,7 +924,10 @@ async function showDetail(t) {
     <dt>Policy Version</dt><dd><span id="detPolicyVer">${esc(t.policy_version || "V1")}</span></dd>
     <dt>Escalation</dt><dd id="detEscLevel">Level ${esc(t.escalation_level ?? 0)} (${esc(label(t.escalation_owner_role || "DUTY_OFFICER"))})</dd>
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
+    ${officer ? `<dt>Assigned To</dt><dd id="detAssigned">${esc(t.assigned_officer || "Unassigned")} ${t.assigned_role ? `<span class="pa-chip">${esc(t.assigned_role)}</span>` : ""}</dd>` : ""}
+    ${officer && t.has_conflict ? `<dt>Conflict</dt><dd><span class="pa-chip pa-chip-rem">Conflict</span> ${esc(t.conflict_reason || "Supervisor review required")}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
+    <div id="supervisorAssignBox"></div>
     <div id="missingFieldsBox"></div>
     <div id="linkedTasksBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
@@ -930,6 +953,35 @@ async function showDetail(t) {
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
+    const supAssignBox = $("#supervisorAssignBox");
+    const isReviewer = ["SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
+    if (supAssignBox && isReviewer) {
+      try {
+        const doRes = await api.supervisorDutyOfficers(session.user?.role === "SENIOR_OFFICER" ? (d.department_id || t.department_id || "") : "");
+        const officers = doRes.duty_officers || [];
+        if (officers.length) {
+          supAssignBox.innerHTML = `<form id="supAssignForm" class="ev-card" style="margin:.75rem 0">
+            <strong>Assign to Duty Officer (${esc(d.department || t.department)})</strong>
+            <div class="row" style="align-items:end;margin-top:.35rem">
+              <label style="flex:1;margin:0">Duty Officer<select name="duty_officer_user_id" required>
+                <option value="">Select duty officer…</option>
+                ${officers.map(o => `<option value="${esc(o.user_id)}" ${Number(o.user_id) === Number(d.assigned_to_user_id) ? "selected" : ""}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)</option>`).join("")}
+              </select></label>
+              <button type="submit">Assign to Duty Officer</button>
+            </div>
+          </form>`;
+          const saf = $("#supAssignForm", supAssignBox);
+          if (saf) onSubmit(saf, async fd => {
+            await api.assignTicketToDutyOfficer(t.grievance_id, fd.duty_officer_user_id);
+            saved("Complaint assigned to Duty Officer.");
+          });
+        } else {
+          supAssignBox.innerHTML = `<p class="muted" style="font-size:.86rem">No active Duty Officers found in this department yet.</p>`;
+        }
+      } catch {
+        supAssignBox.innerHTML = "";
+      }
+    }
     const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox"), ltBox = $("#linkedTasksBox");
     if (ltBox) {
       const lTasks = d.linked_tasks || [];

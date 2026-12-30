@@ -205,6 +205,11 @@ class GrievanceTicket(Base):
     department_id = Column(String, index=True)
     department = Column(String, nullable=True)
     assigned_officer = Column(String, nullable=True)
+    assigned_to_user_id = Column(Integer, nullable=True, index=True)
+    assigned_role = Column(String(32), nullable=True)
+    assigned_at = Column(DateTime(timezone=True), nullable=True)
+    has_conflict = Column(Boolean, nullable=False, default=False, index=True)
+    conflict_reason = Column(Text, nullable=True)
     taluka = Column(String, index=True)
     locality = Column(String, nullable=True)             # Default "Unspecified"
     urgency = Column(String, default="Medium")
@@ -973,6 +978,11 @@ def _ensure_grievance_columns() -> None:
         ("escalation_level", "INTEGER NOT NULL DEFAULT 0"),
         ("escalation_owner_role", "VARCHAR(32) NOT NULL DEFAULT 'DUTY_OFFICER'"),
         ("prior_sla_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("assigned_to_user_id", "INTEGER"),
+        ("assigned_role", "VARCHAR(32)"),
+        ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("has_conflict", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("conflict_reason", "TEXT"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:
@@ -984,10 +994,14 @@ def _ensure_grievance_columns() -> None:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE grievances ADD COLUMN {col_name} {col_type}"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
         else:
             for col_name, col_type in col_defs:
                 conn.execute(text(f"ALTER TABLE grievances ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
 
 
 def _ensure_draft_columns() -> None:

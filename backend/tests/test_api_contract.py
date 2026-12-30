@@ -316,3 +316,177 @@ def test_similar_and_delete_citizen_grievance():
         d_res = client.delete(f"/api/grievances/{gid}", headers=hdr)
         assert d_res.status_code == 200 and d_res.json()["deleted"] is True
         assert client.get(f"/api/grievances/{gid}", headers=hdr).status_code == 404
+
+
+def _create_staff_user(role: str, email: str, name: str, department_id: str, taluka: str = "Nanded"):
+    db = SessionLocal()
+    try:
+        salt = generate_salt()
+        u = User(
+            role=role,
+            email=email,
+            name=name,
+            district="Nanded",
+            department_id=department_id,
+            taluka=taluka,
+            salt=salt,
+            password_hash=hash_secret("StrongPass123!", salt),
+            is_active=True,
+            is_verified=True,
+            mfa_enabled=False,
+            session_version=1,
+        )
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        token = create_access_token(
+            user_id=u.id,
+            role=u.role,
+            identifier=u.email,
+            name=u.name,
+            taluka=u.taluka,
+            session_version=1,
+            district=u.district,
+            department_id=u.department_id,
+        )
+        return u.id, {"Authorization": f"Bearer {token}"}
+    finally:
+        db.close()
+
+
+def test_department_scoped_assignment_and_conflict_routing():
+    from app.database import AuditLog, GrievanceTicket
+
+    _, _, cit_hdr = _create_citizen_and_draft()
+    _, sup_d001_hdr = _create_staff_user("SUPERVISOR", "sup.d001@test.gov", "Sup Road", "D001", "Nanded")
+    _, sup_d002_hdr = _create_staff_user("SUPERVISOR", "sup.d002@test.gov", "Sup Water", "D002", "Nanded")
+    do_d001_id, do_d001_hdr = _create_staff_user("DUTY_OFFICER", "do.d001@test.gov", "Duty Road", "D001", "Nanded")
+    do_d002_id, do_d002_hdr = _create_staff_user("DUTY_OFFICER", "do.d002@test.gov", "Duty Water", "D002", "Nanded")
+
+    with TestClient(app) as client:
+        # 1) Clean (no-conflict) complaint -> auto-assigned directly to D001 duty officer, excluded from supervisor queue
+        clean_res = client.post(
+            "/api/grievances/submit",
+            json={
+                "raw_text": "Small pothole near Shivaji Chowk",
+                "masked_text": "Small pothole near Shivaji Chowk",
+                "category_id": "C001",
+                "department": "Public Works Department",
+                "taluka": "Nanded",
+                "locality": "Urban: Shivaji Chowk",
+                "summary": "Clean pothole report",
+                "priority": "MEDIUM",
+                "estimated_sla_hours": 120,
+                "confidence": 0.92,
+                "draft_source": "gemini",
+            },
+            headers={**cit_hdr, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert clean_res.status_code == 201, clean_res.text
+        clean_gid = clean_res.json()["grievance_id"]
+
+        db = SessionLocal()
+        clean_tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == clean_gid).first()
+        assert clean_tk is not None
+        assert clean_tk.has_conflict is False
+        assert clean_tk.assigned_to_user_id == do_d001_id
+        assert clean_tk.assigned_role == "DUTY_OFFICER"
+        assert clean_tk.assigned_at is not None
+        db.close()
+
+        # Duty officer D001 sees clean ticket; supervisor D001 MUST NOT see clean conflict-free ticket
+        do1_list = client.get("/api/officer/tickets", headers=do_d001_hdr)
+        assert do1_list.status_code == 200
+        assert clean_gid in [t["grievance_id"] for t in do1_list.json()["tickets"]]
+
+        sup1_list = client.get("/api/officer/tickets", headers=sup_d001_hdr)
+        assert sup1_list.status_code == 200
+        assert clean_gid not in [t["grievance_id"] for t in sup1_list.json()["tickets"]]
+
+        # 2) Conflicted complaint (low confidence + offline_fallback) -> routed strictly to D001 supervisor
+        conf_res = client.post(
+            "/api/grievances/submit",
+            json={
+                "raw_text": "Unclear road collapse complaint needing review",
+                "masked_text": "Unclear road collapse complaint needing review",
+                "category_id": "C001",
+                "department": "Public Works Department",
+                "taluka": "Nanded",
+                "locality": "Urban: Station Road",
+                "summary": "Ambiguous road complaint",
+                "priority": "HIGH",
+                "estimated_sla_hours": 120,
+                "confidence": 0.35,
+                "draft_source": "offline_fallback",
+            },
+            headers={**cit_hdr, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert conf_res.status_code == 201, conf_res.text
+        conf_gid = conf_res.json()["grievance_id"]
+
+        sup1_conf = client.get("/api/officer/tickets", headers=sup_d001_hdr).json()["tickets"]
+        sup1_ids = [t["grievance_id"] for t in sup1_conf]
+        assert conf_gid in sup1_ids
+        conf_item = next(t for t in sup1_conf if t["grievance_id"] == conf_gid)
+        assert conf_item["has_conflict"] is True
+        assert conf_item["conflict_reason"]
+
+        # Different department supervisor (D002) MUST NOT see D001's conflict complaint
+        sup2_ids = [t["grievance_id"] for t in client.get("/api/officer/tickets", headers=sup_d002_hdr).json()["tickets"]]
+        assert conf_gid not in sup2_ids
+
+        # Duty officer D001 does NOT see it before supervisor assigns it
+        assert conf_gid not in [t["grievance_id"] for t in client.get("/api/officer/tickets", headers=do_d001_hdr).json()["tickets"]]
+
+        # Duty officer dropdown is department-scoped
+        do_opts = client.get("/api/supervisor/duty-officers", headers=sup_d001_hdr)
+        assert do_opts.status_code == 200
+        opt_ids = [o["user_id"] for o in do_opts.json()["duty_officers"]]
+        assert do_d001_id in opt_ids
+        assert do_d002_id not in opt_ids
+
+        # 3) Cross-department assignment MUST be blocked; unauthorized role MUST be blocked
+        bad_role = client.post(
+            f"/api/supervisor/tickets/{conf_gid}/assign",
+            json={"duty_officer_user_id": do_d001_id},
+            headers=do_d001_hdr,
+        )
+        assert bad_role.status_code == 403
+
+        cross_dept = client.post(
+            f"/api/supervisor/tickets/{conf_gid}/assign",
+            json={"duty_officer_user_id": do_d002_id},
+            headers=sup_d001_hdr,
+        )
+        assert cross_dept.status_code == 403
+
+        cross_sup = client.post(
+            f"/api/supervisor/tickets/{conf_gid}/assign",
+            json={"duty_officer_user_id": do_d002_id},
+            headers=sup_d002_hdr,
+        )
+        assert cross_sup.status_code == 403
+
+        # Same-department supervisor assigns conflicted complaint to D001 duty officer
+        ok_assign = client.post(
+            f"/api/supervisor/tickets/{conf_gid}/assign",
+            json={"duty_officer_user_id": do_d001_id, "note": "Please inspect site today."},
+            headers=sup_d001_hdr,
+        )
+        assert ok_assign.status_code == 200, ok_assign.text
+        assert ok_assign.json()["assigned_to_user_id"] == do_d001_id
+        assert ok_assign.json()["assigned_role"] == "DUTY_OFFICER"
+
+        # 4) Once assigned, complaint appears in that duty officer's dashboard & audit log preserves grievance_id
+        do1_after = [t["grievance_id"] for t in client.get("/api/officer/tickets", headers=do_d001_hdr).json()["tickets"]]
+        assert conf_gid in do1_after
+        assert conf_gid not in [t["grievance_id"] for t in client.get("/api/officer/tickets", headers=do_d002_hdr).json()["tickets"]]
+
+        db = SessionLocal()
+        audit_types = {
+            a.action_type
+            for a in db.query(AuditLog).filter(AuditLog.grievance_id == conf_gid).all()
+        }
+        assert "AUTO_ROUTED_TO_SUPERVISOR" in audit_types
+        assert "SUPERVISOR_ASSIGNED_TO_DUTY_OFFICER" in audit_types
+        db.close()
