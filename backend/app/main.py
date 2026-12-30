@@ -2504,6 +2504,82 @@ def delete_guest_draft(client_token: str, draft_id: str, db: Session = Depends(g
     return {"deleted": True, "draft_id": draft_id}
 
 
+@app.get("/api/grievances/similar", tags=["Grievances"])
+def similar_grievance_counts(
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Return count of other grievances sharing the same incident cluster for each of the citizen's tickets."""
+    my_tickets = (
+        db.query(GrievanceTicket.grievance_id, GrievanceTicket.incident_cluster_id)
+        .filter(GrievanceTicket.citizen_user_id == user.id)
+        .all()
+    )
+    cluster_ids = sorted({cid for _, cid in my_tickets if cid})
+    if not cluster_ids:
+        return {}
+    rows = (
+        db.query(GrievanceTicket.incident_cluster_id, func.count(GrievanceTicket.grievance_id))
+        .filter(GrievanceTicket.incident_cluster_id.in_(cluster_ids))
+        .group_by(GrievanceTicket.incident_cluster_id)
+        .all()
+    )
+    counts = {cid: int(cnt) for cid, cnt in rows}
+    result: Dict[str, int] = {}
+    for gid, cid in my_tickets:
+        if cid and counts.get(cid, 0) > 1:
+            result[gid] = counts[cid] - 1
+    return result
+
+
+@app.delete("/api/grievances/{grievance_id}", tags=["Grievances"])
+def delete_citizen_grievance(
+    grievance_id: str,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Allow a citizen to delete their own open/waiting grievance and clean up linked records & objects."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket or ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.status in ("RESOLVED", "AUTO_RESOLVED", "CLOSED"):
+        raise HTTPException(status_code=409, detail="Resolved or closed grievances cannot be deleted.")
+
+    # Collect object keys before deleting DB rows
+    atts = db.query(Attachment).filter(Attachment.grievance_id == grievance_id).all()
+    obj_keys = [k for a in atts for k in (a.object_key, a.preview_object_key) if k]
+
+    # Clean up linked child records cleanly
+    ev_ids = [r[0] for r in db.query(EvidenceSubmission.evidence_id).filter(EvidenceSubmission.grievance_id == grievance_id).all()]
+    if ev_ids:
+        db.query(EvidenceReviewHistory).filter(EvidenceReviewHistory.evidence_id.in_(ev_ids)).delete(synchronize_session=False)
+    db.query(EvidenceSubmission).filter(EvidenceSubmission.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(Attachment).filter(Attachment.grievance_id == grievance_id).delete(synchronize_session=False)
+
+    t_ids = [r[0] for r in db.query(DepartmentTask.task_id).filter(DepartmentTask.grievance_id == grievance_id).all()]
+    if t_ids:
+        db.query(TaskDependency).filter((TaskDependency.task_id.in_(t_ids)) | (TaskDependency.depends_on_task_id.in_(t_ids))).delete(synchronize_session=False)
+        db.query(TaskStatusHistory).filter(TaskStatusHistory.task_id.in_(t_ids)).delete(synchronize_session=False)
+        db.query(TaskTransferHistory).filter(TaskTransferHistory.task_id.in_(t_ids)).delete(synchronize_session=False)
+        db.query(TaskEscalation).filter(TaskEscalation.task_id.in_(t_ids)).delete(synchronize_session=False)
+    db.query(DepartmentTask).filter(DepartmentTask.grievance_id == grievance_id).delete(synchronize_session=False)
+
+    db.query(FollowUpMessage).filter(FollowUpMessage.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(AuditLog).filter(AuditLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(WebhookLog).filter(WebhookLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(PolicyImpactLog).filter(PolicyImpactLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(CitizenDraft).filter(CitizenDraft.submitted_grievance_id == grievance_id).update(
+        {"submitted_grievance_id": None}, synchronize_session=False
+    )
+    db.delete(ticket)
+    db.commit()
+
+    for key in obj_keys:
+        delete_private_object(key)
+
+    return {"deleted": True, "grievance_id": grievance_id}
+
+
 @app.get("/api/grievances/{grievance_id}", tags=["Grievances"])
 def get_grievance_detail(
     grievance_id: str,

@@ -263,3 +263,56 @@ def test_invalid_file_type_and_empty_file_rejected():
     db = SessionLocal()
     assert db.query(Attachment).count() == 0
     db.close()
+
+
+def test_png_with_xmp_xml_metadata_accepted_and_stripped():
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    raw_rows = b"".join(b"\x00" + bytes((10, 20, 30)) * 8 for _ in range(8))
+    ihdr = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    xmp = b'<?xpacket begin=""?><x:xmpmeta xmlns:x="adobe:ns:meta/"><svg/></x:xmpmeta>'
+    png_with_xmp = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"tEXt", b"XML:com.adobe.xmp\x00" + xmp) + chunk(b"IDAT", zlib.compress(raw_rows)) + chunk(b"IEND", b"")
+
+    _, draft_id, hdr = _create_citizen_and_draft()
+    with TestClient(app) as client:
+        up = client.post(
+            f"/api/grievances/drafts/{draft_id}/images",
+            files={"file": ("1-1-1.png", png_with_xmp, "image/png")},
+            headers={**hdr, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert up.status_code == 202, up.text
+        att_id = up.json()["attachment_id"]
+        assert client.post(f"/api/attachments/{att_id}/scan", headers=hdr).status_code == 200
+        prev = client.get(f"/api/attachments/{att_id}/content", headers=hdr)
+        assert prev.status_code == 200
+        assert b"xmpmeta" not in prev.content and b"<svg" not in prev.content
+
+
+def test_similar_and_delete_citizen_grievance():
+    _, _, hdr = _create_citizen_and_draft()
+    with TestClient(app) as client:
+        sim = client.get("/api/grievances/similar", headers=hdr)
+        assert sim.status_code == 200 and isinstance(sim.json(), dict)
+
+        sub = client.post(
+            "/api/grievances/submit",
+            json={
+                "raw_text": "Pothole near test delete road",
+                "masked_text": "Pothole near test delete road",
+                "category_id": "C001",
+                "department": "Public Works Department",
+                "taluka": "Nanded",
+                "locality": "Urban: Test",
+                "summary": "Delete test",
+                "priority": "MEDIUM",
+                "estimated_sla_hours": 72,
+            },
+            headers={**hdr, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert sub.status_code == 201, sub.text
+        gid = sub.json()["grievance_id"]
+
+        d_res = client.delete(f"/api/grievances/{gid}", headers=hdr)
+        assert d_res.status_code == 200 and d_res.json()["deleted"] is True
+        assert client.get(f"/api/grievances/{gid}", headers=hdr).status_code == 404
