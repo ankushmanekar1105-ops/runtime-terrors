@@ -53,7 +53,7 @@ if run_backend:
     print(f"Backend  -> http://127.0.0.1:8000/docs ({label})")
     procs.append(
         subprocess.Popen(
-            [str(VENV_PYTHON), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+            [str(VENV_PYTHON), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--timeout-keep-alive", "30"],
             cwd=str(BACKEND_DIR),
             env=env,
         )

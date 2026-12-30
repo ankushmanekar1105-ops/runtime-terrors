@@ -1530,7 +1530,7 @@ function forgotPasswordView(prefillToken = "") {
       <h2 style="font-size:1.15rem">Set New Password / PIN</h2>
       <form id="resetForm">
         <label>Reset token<input name="token" id="resetTokenInput" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled above, or paste reset token" autocomplete="off"></label>
-        <label id="resetMfaWrap" hidden>6-digit Authenticator Code (MFA, required for your account)
+        <label id="resetMfaWrap" ${prefillToken ? "" : "hidden"}>6-digit Authenticator Code (MFA${prefillToken ? ", if enabled on your account" : ", required for your account"})
           <input name="totp_code" id="resetTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" placeholder="Enter 6-digit code" autocomplete="one-time-code">
         </label>
         <div class="row">
@@ -1592,6 +1592,19 @@ function forgotPasswordView(prefillToken = "") {
       <div style="margin-top:.65rem"><a class="off-btn-link off-sm-btn" href="#">Go to Sign in</a></div>
     </div>`;
     toast("Password / PIN reset successfully!");
+  });
+
+  // Also ensure the MFA field appears if backend asks for MFA during token-link reset
+  const resetFormEl = $("#resetForm");
+  resetFormEl.addEventListener("submit", () => {
+    setTimeout(() => {
+      const msg = ($("#toast")?.textContent || "").toLowerCase();
+      if (msg.includes("mfa") && mfaWrap.hidden) {
+        mfaWrap.hidden = false;
+        totpInput.required = true;
+        totpInput.focus();
+      }
+    }, 350);
   });
 
   attachPasswordToggles(app);

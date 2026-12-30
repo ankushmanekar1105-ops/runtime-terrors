@@ -3,16 +3,48 @@ const session = {
   set user(u) { u ? sessionStorage.setItem("user", JSON.stringify(u)) : sessionStorage.removeItem("user"); }
 };
 
-async function request(path, { method = "GET", body, extraHeaders = {} } = {}) {
+async function request(path, { method = "GET", body, extraHeaders = {}, timeoutMs, retries } = {}) {
   const file = body instanceof FormData;
   const headers = file ? { ...extraHeaders } : { "Content-Type": "application/json", ...extraHeaders };
   const token = session.user?.access_token;
   if (token) headers.Authorization = `Bearer ${token}`;
+
+  const effectiveTimeout = timeoutMs ?? (file ? 60000 : 25000);
+  const maxRetries = retries ?? (method === "GET" ? 2 : 0);
+  const isLocalApi = API_BASE.includes("127.0.0.1") || API_BASE.includes("localhost");
+
   let res;
-  try {
-    res = await fetch(API_BASE + path, { method, headers, body: file ? body : body && JSON.stringify(body) });
-  } catch {
-    throw new Error("Cannot reach the server. It may be waking up or have hit an error. Wait a minute, then try again.");
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+    try {
+      res = await fetch(API_BASE + path, {
+        method,
+        headers,
+        body: file ? body : body && JSON.stringify(body),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (attempt < maxRetries && [502, 503, 504].includes(res.status)) {
+        await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+      break;
+    } catch (err) {
+      clearTimeout(timer);
+      if (attempt < maxRetries) {
+        await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      if (err?.name === "AbortError") {
+        throw new Error(isLocalApi
+          ? "Local backend took too long to respond. Please check the backend terminal and try again."
+          : "Server took too long to respond (it may be waking up). Please retry in a few seconds.");
+      }
+      throw new Error(isLocalApi
+        ? `Cannot reach the local backend (${API_BASE}). Make sure the backend server is running.`
+        : "Cannot reach the server. It may be waking up or have hit an error. Wait a moment, then try again.");
+    }
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -31,7 +63,6 @@ function route(name, id = "") {
 }
 const post = async (name, body, id, extraHeaders = {}) => request(route(name, id), { method: "POST", body, extraHeaders });
 const api = {
-  stats: async () => request(route("stats")),
   stats: async () => request(route("stats")),
   similar: async () => request(route("similar")),
   remove: async g => request(route("remove", g), { method: "DELETE" }),

@@ -7,7 +7,6 @@ const API_BASE = (
   : "https://hackfusion04.onrender.com";
 
 const ROUTES = {
-  stats: "/api/stats",
   stats: "/api/stats", // public totals
   similar: "/api/grievances/similar",
   remove: "/api/grievances/{id}",
