@@ -491,7 +491,9 @@ function fileView() {
     if (d.raw_text) form.raw_text.value = d.raw_text;
     if (d.attachment_meta?.name) {
       draftAttachmentMeta = d.attachment_meta;
-      attachInfo.textContent = `Restored attachment: ${d.attachment_meta.name}`;
+      attachInfo.textContent = d.attachment_meta.data_url
+        ? `Restored attachment: ${d.attachment_meta.name}`
+        : `Draft referenced "${d.attachment_meta.name}" — please re-select the photo file before submitting (files over 350 KB aren't cached offline).`;
     }
     draftStatus.textContent = `Resumed draft • saved ${date(d.last_saved_at)}`;
     choose("type");
@@ -585,9 +587,15 @@ function fileView() {
           draftAttachmentMeta.name || "issue.jpg",
           { type: draftAttachmentMeta.type || blob.type || "image/jpeg" }
         );
-      } catch (_) {}
+      } catch (e) {
+        console.warn("[Sukrut Upload] Could not restore draft photo:", e);
+      }
     }
-    if (!photoToUpload) return "";
+    if (!photoToUpload) {
+      console.info("[Sukrut Upload] No photo attached for", grievanceId);
+      return "";
+    }
+    console.info("[Sukrut Upload] Uploading", photoToUpload.name, photoToUpload.size, "bytes for", grievanceId);
     try {
       const det = await api.detail(grievanceId).catch(() => null);
       const fd = new FormData();
@@ -598,9 +606,11 @@ function fileView() {
         ? crypto.randomUUID()
         : `issue-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       const up = await api.uploadCaseImage(grievanceId, fd, idem);
+      console.info("[Sukrut Upload] Stored attachment:", up?.attachment_id, up?.scan_status);
       if (up?.attachment_id) await api.scanAttachment(up.attachment_id);
       return " Photo uploaded & scanned.";
     } catch (upErr) {
+      console.error("[Sukrut Upload] Failed:", upErr);
       return ` (Photo upload failed: ${upErr.message})`;
     }
   };
@@ -721,12 +731,18 @@ function fileView() {
          }).join("")}</div>`
       : "";
 
+    const pendingPhoto = selectedAttachmentFile || attachInput?.files?.[0] || (draftAttachmentMeta?.data_url ? draftAttachmentMeta : null);
+    const photoPreviewHtml = pendingPhoto
+      ? `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <strong>${esc(pendingPhoto.name || "issue.jpg")}</strong> (${Math.round((pendingPhoto.size || 0) / 1024)} KB)</p>`
+      : `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <em>None attached</em></p>`;
+
     $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to${plannedTasks.length >= 2 ? ` (${plannedTasks.length} departments)` : ""}<b>${esc(routedDisplay)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
       ${d.duplicate_count ? `<p class="same">${esc(d.duplicate_count)} earlier report(s) of this type in your taluka.</p>` : ""}
       <dl><dt>Category</dt><dd>${esc(categoryDisplay)}</dd>
       <dt>Policy</dt><dd>${esc(d.policy_version || "V1")}</dd>
       <dt>Priority</dt><dd class="${esc(d.priority)}">${label(d.priority)}</dd>
       <dt>Target time</dt><dd>${esc(d.estimated_sla_hours)} hours</dd></dl>
+      ${photoPreviewHtml}
       ${plannedTasksHtml}
       <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
       ${d.similar_cases.length ? `<h3>How similar cases were resolved</h3>${d.similar_cases.slice(0, 3).map(c => `<div class="box">${esc(c.resolution_text)}<br><span class="muted">${esc(c.resolution_days)} days</span></div>`).join("")}` : ""}
