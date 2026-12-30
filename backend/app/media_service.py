@@ -355,13 +355,48 @@ def scan_and_sanitize_attachment(db, attachment_id: str) -> Optional[dict]:
     try:
         raw = read_private_object(att.object_key)
         meta = validate_and_inspect_image(raw)
+
+        # Extract available EXIF timestamp/GPS BEFORE stripping metadata from the preview copy.
+        # Note: EXIF metadata is stored as an unverified client/camera hint — never proof of location/time.
+        exif_note = "no_exif"
+        try:
+            from datetime import datetime, timezone
+            from app.evidence_verifier import extract_exif_metadata
+
+            exif = extract_exif_metadata(raw)
+            notes = []
+            if exif.get("captured_at") and att.captured_at is None:
+                s = str(exif["captured_at"]).replace("Z", "+00:00")
+                dt = datetime.fromisoformat(s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                att.captured_at = dt.astimezone(timezone.utc)
+                notes.append("exif_time")
+            elif att.captured_at is None:
+                notes.append("missing_time")
+
+            if (
+                exif.get("latitude") is not None
+                and exif.get("longitude") is not None
+                and att.restricted_lat is None
+            ):
+                att.restricted_lat = float(exif["latitude"])
+                att.restricted_lon = float(exif["longitude"])
+                notes.append("exif_gps")
+            elif att.restricted_lat is None:
+                notes.append("missing_gps")
+
+            exif_note = ",".join(notes) if notes else "exif_checked"
+        except Exception:
+            exif_note = "exif_unreadable"
+
         clean_bytes = strip_image_metadata(raw, meta["format"])
         preview_key = store_private_object(clean_bytes, meta["format"], subdir="previews")
         att.preview_object_key = preview_key
         att.scan_status = "CLEAN"
-        att.scan_reason = "Validated signature/dimensions/single-frame; metadata stripped (no visual AI)."
+        att.scan_reason = f"Validated signature/dimensions/single-frame; preview metadata stripped; {exif_note} (unverified hint, no visual AI)."
         db.commit()
-        return {"attachment_id": att.attachment_id, "scan_status": "CLEAN", "preview_key": preview_key}
+        return {"attachment_id": att.attachment_id, "scan_status": "CLEAN", "preview_key": preview_key, "metadata_status": exif_note}
     except Exception as exc:
         att.scan_status = "REJECTED"
         att.scan_reason = str(exc)[:255]

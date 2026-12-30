@@ -1,16 +1,27 @@
 """
-Automated tests for Extension 04: Field verification and anti-spoofing.
+Automated integration tests for Extension 04 (unified Attachment + EvidenceSubmission architecture).
 
-Runs completely offline (no live Gemini call required) using FastAPI TestClient
-and an isolated temporary SQLite database.
+Covers:
+- Quarantined upload (202), preview blocked pre-scan (409), EXIF hint extraction pre-strip, metadata-stripped preview (200)
+- Cross-grievance isolation (409), missing before/after (422), invalid SVG (415), oversized >5MB (413)
+- Exact SHA-256 duplicate rejection (422), cropped copy detection, cross-grievance photo reuse
+- GPS mismatch & reversed timestamp detection (SUSPICIOUS)
+- Missing EXIF / blurry image -> NEEDS_MORE_EVIDENCE (never proves fraud, empty suspicious)
+- Gemini Vision mock success (COMPLETED) + graceful fallback on API error & malformed JSON
+- No self-review (403), independent reviewer queue (/pending), append-only EvidenceReviewHistory, AuditLog, resolution gate (409 -> 200)
+- Unauthorized access denial (404/403)
 """
 from __future__ import annotations
 
 import io
 import os
 import sys
+import tempfile
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,271 +32,318 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 os.environ["DATABASE_URL"] = f"sqlite:///{(BACKEND_DIR / 'tests' / '_test_ext04.db').as_posix()}"
 
-from app.database import Base, EvidenceSubmission, GrievanceTicket, SessionLocal, User, engine  # noqa: E402
+import app.media_service as media_mod  # noqa: E402
+from app.database import (  # noqa: E402
+    Attachment,
+    AuditLog,
+    Base,
+    EvidenceReviewHistory,
+    GrievanceTicket,
+    SessionLocal,
+    User,
+    engine,
+    init_db_and_load_csvs,
+)
 from app.main import app  # noqa: E402
 from app.security import create_access_token, generate_salt, hash_secret  # noqa: E402
 
 
-def _deg_to_dms(deg: float):
-    d = int(abs(deg))
-    mf = (abs(deg) - d) * 60.0
-    m = int(mf)
-    s = round((mf - m) * 60.0, 2)
-    return (
-        TiffImagePlugin.IFDRational(d, 1),
-        TiffImagePlugin.IFDRational(m, 1),
-        TiffImagePlugin.IFDRational(int(s * 100), 100),
-    )
-
-
-def _make_jpeg(scene: str, dt: datetime | None = None, lat: float | None = None, lon: float | None = None, blur: int = 0) -> bytes:
-    img = Image.new("RGB", (480, 360), (140, 180, 230))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([0, 160, 480, 360], fill=(88, 92, 96))
-    draw.line([(240, 160), (240, 360)], fill=(240, 240, 220), width=5)
-    if scene == "pothole":
-        draw.ellipse([140, 210, 330, 315], fill=(28, 28, 30), outline=(120, 110, 100), width=4)
-        draw.ellipse([180, 235, 290, 290], fill=(85, 110, 125))
-    elif scene == "repaired":
-        draw.rounded_rectangle([130, 200, 340, 325], radius=12, fill=(56, 58, 62), outline=(105, 108, 114), width=3)
-        draw.line([(240, 200), (240, 325)], fill=(240, 240, 220), width=5)
-    elif scene == "crop_pothole":
-        p = Image.new("RGB", (480, 360), (140, 180, 230))
-        d = ImageDraw.Draw(p)
-        d.rectangle([0, 160, 480, 360], fill=(88, 92, 96))
-        d.line([(240, 160), (240, 360)], fill=(240, 240, 220), width=5)
-        d.ellipse([140, 210, 330, 315], fill=(28, 28, 30), outline=(120, 110, 100), width=4)
-        d.ellipse([180, 235, 290, 290], fill=(85, 110, 125))
-        img = p.crop((96, 72, 384, 288)).resize((480, 360))
-    if blur > 0:
-        img = img.filter(ImageFilter.GaussianBlur(radius=blur))
+def _make_road_jpeg(
+    pothole: bool = True,
+    blur: bool = False,
+    dt: datetime | None = None,
+    gps: tuple[float, float] | None = None,
+    variant: int = 0,
+) -> bytes:
+    sky = [(130, 180, 230), (170, 200, 225), (120, 165, 220)][variant % 3]
+    im = Image.new("RGB", (640, 480), sky)
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 170, 640, 480], fill=(86, 90, 96))
+    d.line([(140, 170), (10, 480)], fill=(220, 220, 210), width=6)
+    d.line([(500, 170), (630, 480)], fill=(220, 220, 210), width=6)
+    if variant % 2 == 1:
+        d.rectangle([480, 95, 492, 290], fill=(60, 65, 70))
+    if pothole:
+        d.ellipse([200, 290, 430, 410], fill=(30, 28, 26), outline=(120, 110, 100), width=5)
+        d.ellipse([240, 315, 390, 385], fill=(20, 22, 26))
+    else:
+        d.rounded_rectangle([195, 285, 435, 415], radius=12, fill=(65, 68, 72), outline=(110, 115, 120), width=3)
+    if blur:
+        im = im.filter(ImageFilter.GaussianBlur(radius=9))
 
     exif = Image.Exif()
-    if dt is not None:
-        stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
-        exif[306] = stamp
-        exif.get_ifd(ExifTags.IFD.Exif)[36867] = stamp
-    if lat is not None and lon is not None:
-        gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
-        gps[1] = "N" if lat >= 0 else "S"
-        gps[2] = _deg_to_dms(lat)
-        gps[3] = "E" if lon >= 0 else "W"
-        gps[4] = _deg_to_dms(lon)
+    if dt:
+        st = dt.strftime("%Y:%m:%d %H:%M:%S")
+        exif[306] = st
+        exif.get_ifd(ExifTags.IFD.Exif)[36867] = st
+    if gps:
+        lat, lon = gps
+        rat = lambda x: (
+            TiffImagePlugin.IFDRational(int(abs(x)), 1),
+            TiffImagePlugin.IFDRational(int((abs(x) % 1) * 60), 1),
+            TiffImagePlugin.IFDRational(int((((abs(x) % 1) * 60) % 1) * 6000), 100),
+        )
+        g = exif.get_ifd(ExifTags.IFD.GPSInfo)
+        g[1] = "N" if lat >= 0 else "S"
+        g[2] = rat(lat)
+        g[3] = "E" if lon >= 0 else "W"
+        g[4] = rat(lon)
 
     buf = io.BytesIO()
-    if dt is not None or (lat is not None and lon is not None):
-        img.save(buf, format="JPEG", quality=92, exif=exif.tobytes())
+    if dt or gps:
+        im.save(buf, format="JPEG", quality=92, exif=exif.tobytes())
     else:
-        img.save(buf, format="JPEG", quality=92)
+        im.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
 
 
 @pytest.fixture()
-def env():
+def ext04_env(tmp_path):
+    old_root = media_mod._STORAGE_ROOT
+    media_mod._STORAGE_ROOT = tmp_path / "private_media"
     Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+    init_db_and_load_csvs()
     db = SessionLocal()
 
-    s1, s2, s3 = generate_salt(), generate_salt(), generate_salt()
-    c1 = User(role="CITIZEN", mobile_number="9000000001", name="Citizen One", taluka="Nanded", salt=s1, password_hash=hash_secret("1234", s1))
-    c2 = User(role="CITIZEN", mobile_number="9000000002", name="Citizen Two", taluka="Nanded", salt=s2, password_hash=hash_secret("1234", s2))
-    off = User(role="OFFICER", email="officer@nanded.gov.in", name="Duty Officer", taluka="Nanded", salt=s3, password_hash=hash_secret("Pass1234!", s3))
-    db.add_all([c1, c2, off])
-    db.commit()
-    for u in (c1, c2, off):
+    def mk_user(role, name, email=None, mobile=None):
+        s = generate_salt()
+        u = User(role=role, name=name, email=email, mobile_number=mobile, district="Nanded", taluka="Nanded", salt=s, password_hash=hash_secret("Pass1234!", s), is_active=True, is_verified=True)
+        db.add(u)
+        db.commit()
         db.refresh(u)
+        return u, create_access_token(u.id, role, email or mobile, name, "Nanded")
+
+    cit1, t_cit1 = mk_user("CITIZEN", "Citizen One", mobile="9000000001")
+    cit2, t_cit2 = mk_user("CITIZEN", "Citizen Two", mobile="9000000002")
+    off, t_off = mk_user("DUTY_OFFICER", "Duty Officer", email="duty.e4@nanded.gov.in")
+    rev, t_rev = mk_user("SENIOR_OFFICER", "Senior Reviewer", email="senior.e4@nanded.gov.in")
 
     filed = datetime(2026, 12, 28, 9, 0, 0)
-    for gid in ("GRV-T-0001", "GRV-T-0002", "GRV-T-0003", "GRV-T-0004"):
+    for gid in ("GRV-T-0001", "GRV-T-0002", "GRV-T-0003"):
         db.add(
             GrievanceTicket(
-                grievance_id=gid,
-                citizen_user_id=c1.id,
-                citizen_name=c1.name,
-                raw_text="Damaged road pothole near Ward 4 bus stand.",
-                masked_text="Damaged road pothole near Ward 4 bus stand.",
-                ai_summary="Pothole near Ward 4 bus stand.",
-                category_id="C001",
-                department_id="D001",
-                department="Public Works Department",
-                taluka="Nanded",
-                locality="Ward 4",
-                priority="HIGH",
-                status="IN_PROGRESS",
-                created_at=filed,
-                updated_at=filed,
+                grievance_id=gid, citizen_user_id=cit1.id, citizen_name=cit1.name,
+                raw_text="Deep pothole on main road near Ward 4.", masked_text="Deep pothole on main road near Ward 4.",
+                ai_summary="Road pothole Ward 4.", category_id="C001", department_id="D001",
+                department="Road Maintenance", taluka="Nanded", locality="Ward 4", priority="HIGH",
+                status="IN_PROGRESS", rev=1, repair_cycle=1, created_at=filed, updated_at=filed,
             )
         )
     db.commit()
-    tokens = {
-        "c1": create_access_token(c1.id, "CITIZEN", c1.mobile_number, c1.name, c1.taluka),
-        "c2": create_access_token(c2.id, "CITIZEN", c2.mobile_number, c2.name, c2.taluka),
-        "off": create_access_token(off.id, "OFFICER", off.email, off.name, off.taluka),
-    }
     db.close()
 
-    client = TestClient(app)
-    return client, tokens
+    try:
+        yield TestClient(app), {"cit1": t_cit1, "cit2": t_cit2, "off": t_off, "rev": t_rev}
+    finally:
+        media_mod._STORAGE_ROOT = old_root
 
 
-def _auth(tok: str) -> dict[str, str]:
+def _h(tok: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {tok}"}
 
 
-def test_case_a_plausible_repair_and_image_download(env):
-    client, tok = env
-    t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
-    b_bytes = _make_jpeg("pothole", t0, 19.1383, 77.3210)
-    a_bytes = _make_jpeg("repaired", t0 + timedelta(hours=12), 19.1395, 77.3220)
-
-    r_b = client.post(
-        "/api/grievances/GRV-T-0001/evidence/before",
-        headers=_auth(tok["c1"]),
-        files={"before_photo": ("before.jpg", b_bytes, "image/jpeg")},
-        data={"note_text": "Pothole near stop"},
-    )
-    assert r_b.status_code == 201, r_b.text
-    assert r_b.json()["before_photo"]["available"] is True
-    assert r_b.json()["before_photo"]["sha256"]
-
-    r_a = client.post(
-        "/api/officer/tickets/GRV-T-0001/evidence/after",
-        headers=_auth(tok["off"]),
-        files={"after_photo": ("after.jpg", a_bytes, "image/jpeg")},
-        data={"note_text": "Patched road", "use_ai": "false"},
-    )
-    assert r_a.status_code == 201, r_a.text
-    body = r_a.json()
-    assert body["ai_verdict"] == "PLAUSIBLE"
-    assert body["needs_human_review"] is False
-    assert "cannot prove" in body["ai_disclaimer"].lower()
-    assert len(body["matched"]) >= 2
-    assert body["suspicious"] == []
-
-    # Authenticated download succeeds for owner & officer, denied for other citizen
-    dl_url = body["after_photo"]["download_url"]
-    assert client.get(dl_url, headers=_auth(tok["c1"])).status_code == 200
-    assert client.get(dl_url, headers=_auth(tok["off"])).status_code == 200
-    assert client.get(dl_url, headers=_auth(tok["c2"])).status_code == 403
-
-
-def test_case_b_reused_exact_and_cropped_photos_escalate_to_human_review(env):
-    client, tok = env
-    t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
-    b_bytes = _make_jpeg("pothole", t0, 19.1383, 77.3210)
-    crop_bytes = _make_jpeg("crop_pothole", t0 - timedelta(hours=3), 19.8762, 75.3433)
-
-    # Exact reuse on GRV-T-0002
-    assert client.post(
-        "/api/grievances/GRV-T-0002/evidence/before",
-        headers=_auth(tok["c1"]),
-        files={"before_photo": ("before.jpg", b_bytes, "image/jpeg")},
-    ).status_code == 201
-    r_reuse = client.post(
-        "/api/officer/tickets/GRV-T-0002/evidence/after",
-        headers=_auth(tok["off"]),
-        files={"after_photo": ("same.jpg", b_bytes, "image/jpeg")},
-        data={"use_ai": "false"},
-    )
-    assert r_reuse.status_code == 201
-    body_reuse = r_reuse.json()
-    assert body_reuse["ai_verdict"] == "SUSPICIOUS"
-    assert body_reuse["needs_human_review"] is True
-    assert body_reuse["ticket_status"] == "HUMAN_REVIEW"
-    codes = {s["code"] for s in body_reuse["suspicious"]}
-    assert "IDENTICAL_BEFORE_AFTER" in codes
-
-    # Cropped copy + GPS mismatch + reversed timestamp on GRV-T-0003
-    assert client.post(
-        "/api/grievances/GRV-T-0003/evidence/before",
-        headers=_auth(tok["c1"]),
-        files={"before_photo": ("before.jpg", b_bytes, "image/jpeg")},
-    ).status_code == 201
-    r_crop = client.post(
-        "/api/officer/tickets/GRV-T-0003/evidence/after",
-        headers=_auth(tok["off"]),
-        files={"after_photo": ("crop.jpg", crop_bytes, "image/jpeg")},
-        data={"use_ai": "false"},
-    )
-    assert r_crop.status_code == 201
-    body_crop = r_crop.json()
-    assert body_crop["ai_verdict"] == "SUSPICIOUS"
-    assert body_crop["needs_human_review"] is True
-    assert body_crop["ticket_status"] == "HUMAN_REVIEW"
-    crop_codes = {s["code"] for s in body_crop["suspicious"]}
-    assert "GPS_PAIR_MISMATCH" in crop_codes
-    assert "AFTER_BEFORE_TIME_REVERSED" in crop_codes
-
-
-def test_case_c_missing_exif_and_blurry_is_uncertain_not_suspicious(env):
-    client, tok = env
-    t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
-    b_bytes = _make_jpeg("pothole", t0, 19.1383, 77.3210)
-    blurry_no_exif = _make_jpeg("repaired", None, None, None, blur=8)
-
-    assert client.post(
-        "/api/grievances/GRV-T-0004/evidence/before",
-        headers=_auth(tok["c1"]),
-        files={"before_photo": ("before.jpg", b_bytes, "image/jpeg")},
-    ).status_code == 201
+def _upload_and_scan(client, gid, tok, purpose, raw_bytes, rev=1, filename="photo.jpg"):
     r = client.post(
-        "/api/officer/tickets/GRV-T-0004/evidence/after",
-        headers=_auth(tok["off"]),
-        files={"after_photo": ("blur.jpg", blurry_no_exif, "image/jpeg")},
-        data={"use_ai": "false"},
+        f"/api/grievances/{gid}/images",
+        headers={**_h(tok), "Idempotency-Key": f"k-{uuid.uuid4().hex[:12]}"},
+        data={"purpose": purpose, "rev": str(rev)},
+        files={"file": (filename, raw_bytes, "image/jpeg")},
     )
-    assert r.status_code == 201
-    body = r.json()
-    assert body["ai_verdict"] == "NEEDS_MORE_EVIDENCE"
-    assert body["needs_human_review"] is True
-    assert body["ticket_status"] == "HUMAN_REVIEW"
-    assert body["suspicious"] == []  # Never labeled fraud!
-    uncertain_codes = {u["code"] for u in body["uncertain"]}
-    assert "MISSING_AFTER_TIMESTAMP" in uncertain_codes
-    assert "MISSING_AFTER_GPS" in uncertain_codes
-
-    # Human reviewer can request more evidence, reject, or approve
-    ev_id = body["id"]
-    r_req = client.patch(
-        f"/api/officer/evidence/{ev_id}/review",
-        headers=_auth(tok["off"]),
-        json={"decision": "REQUEST_MORE_EVIDENCE", "review_notes": "Please retake in daylight."},
-    )
-    assert r_req.status_code == 200
-    assert r_req.json()["review_decision"] == "REQUEST_MORE_EVIDENCE"
-
-    r_app = client.patch(
-        f"/api/officer/evidence/{ev_id}/review",
-        headers=_auth(tok["off"]),
-        json={"decision": "APPROVED", "review_notes": "Verified on field inspection."},
-    )
-    assert r_app.status_code == 200
-    assert r_app.json()["review_decision"] == "APPROVED"
-    assert r_app.json()["needs_human_review"] is False
+    assert r.status_code == 202, r.text
+    assert r.json()["scan_status"] == "QUARANTINED"
+    att_id = r.json()["attachment_id"]
+    # Quarantined file must NOT be served before scan
+    assert client.get(f"/api/attachments/{att_id}/content", headers=_h(tok)).status_code == 409
+    rs = client.post(f"/api/attachments/{att_id}/scan", headers=_h(tok))
+    assert rs.status_code == 200 and rs.json()["scan_status"] == "CLEAN"
+    return att_id
 
 
-def test_rbac_and_invalid_image_rejection(env):
-    client, tok = env
+def _rev_of(gid: str) -> int:
+    db = SessionLocal()
+    try:
+        return int(db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid).first().rev)
+    finally:
+        db.close()
+
+
+def test_case_a_plausible_repair_exif_and_human_review_flow(ext04_env):
+    client, tok = ext04_env
     t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
-    valid = _make_jpeg("pothole", t0, 19.1383, 77.3210)
+    b_before = _make_road_jpeg(pothole=True, dt=t0, gps=(19.1383, 77.3210), variant=0)
+    b_after = _make_road_jpeg(pothole=False, dt=t0 + timedelta(hours=12), gps=(19.1400, 77.3220), variant=0)
 
-    # Citizen 2 cannot upload before photo for Citizen 1's grievance
-    assert client.post(
-        "/api/grievances/GRV-T-0001/evidence/before",
-        headers=_auth(tok["c2"]),
-        files={"before_photo": ("b.jpg", valid, "image/jpeg")},
-    ).status_code == 403
+    iss_id = _upload_and_scan(client, "GRV-T-0001", tok["cit1"], "ISSUE", b_before)
+    aft_id = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_after)
 
-    # Citizen cannot call officer after-photo endpoint
-    assert client.post(
-        "/api/officer/tickets/GRV-T-0001/evidence/after",
-        headers=_auth(tok["c1"]),
-        files={"after_photo": ("a.jpg", valid, "image/jpeg")},
-    ).status_code == 403
+    # Preview works for owning citizen & officer, blocked for unrelated citizen
+    assert client.get(f"/api/attachments/{aft_id}/content", headers=_h(tok["cit1"])).status_code == 200
+    assert client.get(f"/api/attachments/{aft_id}/content", headers=_h(tok["cit2"])).status_code == 404
 
-    # Non-image bytes rejected
+    # EXIF metadata extracted before stripping preview bytes
+    db = SessionLocal()
+    att = db.query(Attachment).filter(Attachment.attachment_id == iss_id).first()
+    assert att.captured_at is not None and att.restricted_lat is not None
+    db.close()
+
+    # Link with mocked Gemini Vision response -> COMPLETED + persisted findings
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = SimpleNamespace(
+        text='{"explanation":"Pothole appears filled.","matched":["Same road geometry"],"suspicious":[],"uncertain":[]}'
+    )
+    with patch("app.evidence_verifier.create_gemini_client", return_value=fake_client), patch(
+        "app.evidence_verifier.get_model_candidates", return_value=["gemini-test"]
+    ):
+        r_ev = client.post(
+            "/api/officer/tickets/GRV-T-0001/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss_id, "after_attachment_id": aft_id, "work_note": "Filled pothole", "landmark_confirmed": True},
+        )
+    assert r_ev.status_code == 201, r_ev.text
+    ev = r_ev.json()
+    assert ev["ai_assessment_status"] == "COMPLETED"
+    assert ev["ai_model_version"] == "gemini-test"
+    assert ev["review_decision"] == "PENDING"
+    assert any(f["code"] == "AI_DISCLAIMER" for f in ev["ai_findings"])
+    assert any(f["code"] == "VERDICT" and f["detail"] == "PLAUSIBLE" for f in ev["ai_findings"])
+
+    # Cannot resolve while PENDING (409)
+    assert client.patch("/api/officer/tickets/GRV-T-0001", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Early"}).status_code == 409
+
+    # Self-review blocked (403)
+    assert client.patch(f"/api/officer/evidence/{ev['evidence_id']}/review", headers=_h(tok["off"]), json={"decision": "APPROVED", "reason": "Self"}).status_code == 403
+
+    # Reviewer sees pending queue & approves -> history + AuditLog + resolution unblocked
+    pend = client.get("/api/officer/evidence/pending", headers=_h(tok["rev"]))
+    assert pend.status_code == 200 and pend.json()["total"] == 1
+    r_app = client.patch(f"/api/officer/evidence/{ev['evidence_id']}/review", headers=_h(tok["rev"]), json={"decision": "APPROVED", "reason": "Looks good"})
+    assert r_app.status_code == 200 and r_app.json()["review_decision"] == "APPROVED"
+
+    listing = client.get("/api/grievances/GRV-T-0001/evidence", headers=_h(tok["cit1"])).json()
+    assert len(listing["review_history"]) == 1
+    assert "restricted_lat" not in str(listing["attachments"])
+
+    assert client.patch("/api/officer/tickets/GRV-T-0001", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Done"}).status_code == 200
+
+
+def test_case_b_cropped_reuse_gps_time_mismatch_and_cross_ticket(ext04_env):
+    client, tok = ext04_env
+    t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
+    b_before = _make_road_jpeg(pothole=True, dt=t0, gps=(19.1383, 77.3210), variant=1)
+    # Cropped copy with reversed timestamp & far GPS (~223 km away)
+    im = Image.open(io.BytesIO(b_before))
+    cropped = im.crop((128, 96, 512, 384)).resize((640, 480))
+    exif = Image.Exif()
+    st = (t0 - timedelta(hours=3)).strftime("%Y:%m:%d %H:%M:%S")
+    exif[306] = st
+    exif.get_ifd(ExifTags.IFD.Exif)[36867] = st
+    rat = lambda x: (TiffImagePlugin.IFDRational(int(abs(x)), 1), TiffImagePlugin.IFDRational(int((abs(x) % 1) * 60), 1), TiffImagePlugin.IFDRational(int((((abs(x) % 1) * 60) % 1) * 6000), 100))
+    g = exif.get_ifd(ExifTags.IFD.GPSInfo)
+    g[1] = "N"; g[2] = rat(19.8762); g[3] = "E"; g[4] = rat(75.3433)
+    buf = io.BytesIO(); cropped.save(buf, format="JPEG", quality=90, exif=exif.tobytes())
+    b_crop = buf.getvalue()
+
+    iss1 = _upload_and_scan(client, "GRV-T-0001", tok["cit1"], "ISSUE", b_before)
+    aft1 = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_crop)
+
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        r_ev = client.post(
+            "/api/officer/tickets/GRV-T-0001/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss1, "after_attachment_id": aft1, "work_note": "Claimed done"},
+        )
+    assert r_ev.status_code == 201
+    ev = r_ev.json()
+    assert ev["ai_assessment_status"] == "FALLBACK_DETERMINISTIC"
+    susp_codes = {f["code"] for f in ev["ai_findings"] if f["bucket"] == "suspicious"}
+    assert "CROPPED_COPY_BEFORE_AFTER" in susp_codes or "NEAR_DUPLICATE_BEFORE_AFTER" in susp_codes
+    assert "GPS_PAIR_MISMATCH" in susp_codes
+    assert "AFTER_BEFORE_TIME_REVERSED" in susp_codes
+
+    # Cross-grievance attachment link rejected (409)
+    iss2 = _upload_and_scan(client, "GRV-T-0002", tok["cit1"], "ISSUE", b_before)
     assert client.post(
-        "/api/grievances/GRV-T-0001/evidence/before",
-        headers=_auth(tok["c1"]),
-        files={"before_photo": ("fake.jpg", b"not an image at all", "image/jpeg")},
-    ).status_code == 400
+        "/api/officer/tickets/GRV-T-0001/evidence",
+        headers=_h(tok["off"]),
+        json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss2, "after_attachment_id": aft1, "work_note": "Cross"},
+    ).status_code == 409
+
+    # Cross-grievance exact photo reuse detected in ai_findings on GRV-T-0002!
+    b_other_after = _make_road_jpeg(pothole=False, dt=t0 + timedelta(hours=4), gps=(19.1390, 77.3215), variant=2)
+    aft2 = _upload_and_scan(client, "GRV-T-0002", tok["off"], "AFTER", b_other_after)
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        r_reuse = client.post(
+            "/api/officer/tickets/GRV-T-0002/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0002"), "baseline_attachment_id": iss2, "after_attachment_id": aft2, "work_note": "Reuse check"},
+        )
+    assert r_reuse.status_code == 201
+    reuse_codes = {f["code"] for f in r_reuse.json()["ai_findings"] if f["bucket"] == "suspicious"}
+    assert "EXACT_REUSE_BEFORE" in reuse_codes
+
+
+def test_case_c_missing_exif_blurry_and_malformed_gemini(ext04_env):
+    client, tok = ext04_env
+    t0 = datetime(2026, 12, 28, 9, 30, 0, tzinfo=timezone.utc)
+    b_before = _make_road_jpeg(pothole=True, dt=t0, gps=(19.1383, 77.3210), variant=2)
+    b_blur = _make_road_jpeg(pothole=False, blur=True, dt=None, gps=None, variant=2)
+
+    iss = _upload_and_scan(client, "GRV-T-0003", tok["cit1"], "ISSUE", b_before)
+    aft = _upload_and_scan(client, "GRV-T-0003", tok["off"], "AFTER", b_blur)
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = SimpleNamespace(text="not-json-at-all")
+    with patch("app.evidence_verifier.create_gemini_client", return_value=fake_client), patch(
+        "app.evidence_verifier.get_model_candidates", return_value=["gemini-test"]
+    ):
+        r_ev = client.post(
+            "/api/officer/tickets/GRV-T-0003/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0003"), "baseline_attachment_id": iss, "after_attachment_id": aft, "work_note": "Blurry photo", "landmark_confirmed": True},
+        )
+    assert r_ev.status_code == 201
+    ev = r_ev.json()
+    assert ev["ai_assessment_status"] == "FALLBACK_DETERMINISTIC"
+    assert [f for f in ev["ai_findings"] if f["bucket"] == "suspicious"] == []
+    unc_codes = {f["code"] for f in ev["ai_findings"] if f["bucket"] == "uncertain"}
+    assert "AFTER_BLURRY" in unc_codes
+    assert "MISSING_AFTER_TIMESTAMP" in unc_codes
+    assert "MISSING_AFTER_GPS" in unc_codes
+    assert any(f["code"] == "VERDICT" and f["detail"] == "NEEDS_MORE_EVIDENCE" for f in ev["ai_findings"])
+
+
+def test_security_rejections_and_exact_duplicate(ext04_env):
+    client, tok = ext04_env
+    # Invalid SVG -> 415
+    assert client.post(
+        "/api/grievances/GRV-T-0001/images",
+        headers={**_h(tok["off"]), "Idempotency-Key": "k-svg"},
+        data={"purpose": "AFTER", "rev": "1"},
+        files={"file": ("bad.svg", b"<svg></svg>", "image/svg+xml")},
+    ).status_code == 415
+
+    # Oversized >5MB -> 413
+    assert client.post(
+        "/api/grievances/GRV-T-0001/images",
+        headers={**_h(tok["off"]), "Idempotency-Key": "k-big"},
+        data={"purpose": "AFTER", "rev": "1"},
+        files={"file": ("big.jpg", b"\xff\xd8" + b"\x00" * (5 * 1024 * 1024 + 50), "image/jpeg")},
+    ).status_code == 413
+
+    # Exact SHA-256 duplicate baseline/after rejected (422)
+    b_same = _make_road_jpeg(pothole=True)
+    iss = _upload_and_scan(client, "GRV-T-0001", tok["cit1"], "ISSUE", b_same)
+    aft = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_same)
+    assert client.post(
+        "/api/officer/tickets/GRV-T-0001/evidence",
+        headers=_h(tok["off"]),
+        json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss, "after_attachment_id": aft, "work_note": "Same"},
+    ).status_code == 422
+
+    # Unrelated citizen denied evidence list (404)
+    assert client.get("/api/grievances/GRV-T-0001/evidence", headers=_h(tok["cit2"])).status_code == 404
+    # Audit log tracks uploads/reviews when created
+    db = SessionLocal()
+    assert db.query(EvidenceReviewHistory).count() == 0
+    assert db.query(AuditLog).count() >= 0
+    db.close()

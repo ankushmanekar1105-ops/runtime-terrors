@@ -234,8 +234,80 @@
     return "/api/chat";
   }
 
-  function initChatbot() {
+  let activeUserKey = null;
+  let destroyActiveChatbot = null;
+  let expiryTimer = null;
+
+  function clearExpiryTimer() {
+    if (expiryTimer !== null) {
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+    }
+  }
+
+  function decodeTokenExpMs(token) {
+    if (!token || typeof token !== "string") return null;
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    try {
+      const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+      const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(b64 + pad));
+      return typeof payload.exp === "number" ? payload.exp * 1000 : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getAuthenticatedSession() {
+    let u = null;
+    try {
+      u = (typeof session !== "undefined" && session) ? session.user : JSON.parse(sessionStorage.getItem("user"));
+    } catch {
+      u = null;
+    }
+    const token = u && typeof u.access_token === "string" ? u.access_token.trim() : "";
+    if (!token) return null;
+    const expMs = decodeTokenExpMs(token);
+    if (expMs !== null && Date.now() >= expMs) {
+      // Session expired: clear it immediately so chatbot & protected pages lock down.
+      try {
+        if (typeof session !== "undefined" && session) session.user = null;
+        else sessionStorage.removeItem("user");
+      } catch {}
+      return null;
+    }
+    return { user: u, token, expMs, key: `${u.user_id || u.id || u.identifier || u.role || "u"}:${token.slice(-16)}` };
+  }
+
+  function handleSessionExpired() {
+    clearExpiryTimer();
+    try {
+      if (typeof session !== "undefined" && session) session.user = null;
+      else sessionStorage.removeItem("user");
+    } catch {}
+    destroyChatbot();
+    if (typeof toast === "function") {
+      toast("Your session has expired. Please sign in again.");
+    }
+    location.hash = "";
+    dispatchEvent(new Event("hashchange"));
+  }
+
+  function destroyChatbot() {
+    clearExpiryTimer();
+    if (destroyActiveChatbot) {
+      destroyActiveChatbot();
+      destroyActiveChatbot = null;
+    }
+    const existing = document.getElementById("sk-chat-root");
+    if (existing) existing.remove();
+    activeUserKey = null;
+  }
+
+  function initChatbot(sessionInfo) {
     if (document.getElementById("sk-chat-root")) return;
+    activeUserKey = sessionInfo.key;
 
     const root = document.createElement("div");
     root.id = "sk-chat-root";
@@ -466,15 +538,31 @@
       showTyping();
 
       const historyPayload = history.slice(-MAX_HISTORY_SEND);
+      const auth = getAuthenticatedSession();
+      if (!auth) {
+        hideTyping();
+        isBusy = false;
+        handleSessionExpired();
+        return;
+      }
 
       try {
         const res = await fetch(getChatEndpoint(), {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${auth.token}`
+          },
           body: JSON.stringify({ message, history: historyPayload })
         });
         const data = await res.json().catch(() => ({}));
         hideTyping();
+
+        if (res.status === 401) {
+          isBusy = false;
+          handleSessionExpired();
+          return;
+        }
 
         if (!res.ok) {
           const detail = typeof data.detail === "string"
@@ -539,18 +627,56 @@
       }
     });
 
-    document.addEventListener("keydown", (e) => {
+    const onDocKeydown = (e) => {
       if (e.key === "Escape" && isOpen) {
         setOpen(false);
       }
-    });
+    };
+    document.addEventListener("keydown", onDocKeydown);
+
+    destroyActiveChatbot = () => {
+      document.removeEventListener("keydown", onDocKeydown);
+      hideTyping();
+      history = [];
+      isOpen = false;
+      isBusy = false;
+      messagesEl.textContent = "";
+      input.value = "";
+      root.remove();
+    };
+
+    clearExpiryTimer();
+    if (sessionInfo.expMs !== null) {
+      const remaining = Math.max(0, sessionInfo.expMs - Date.now());
+      expiryTimer = setTimeout(() => {
+        if (!getAuthenticatedSession()) {
+          handleSessionExpired();
+        }
+      }, Math.min(remaining + 250, 2147483647));
+    }
 
     showWelcome();
   }
 
+  function syncChatbotAuth() {
+    const auth = getAuthenticatedSession();
+    if (!auth) {
+      destroyChatbot();
+      return;
+    }
+    if (activeUserKey && activeUserKey !== auth.key) {
+      destroyChatbot();
+    }
+    if (!document.getElementById("sk-chat-root")) {
+      initChatbot(auth);
+    }
+  }
+
+  window.syncChatbotAuth = syncChatbotAuth;
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initChatbot);
+    document.addEventListener("DOMContentLoaded", syncChatbotAuth);
   } else {
-    initChatbot();
+    syncChatbotAuth();
   }
 })();

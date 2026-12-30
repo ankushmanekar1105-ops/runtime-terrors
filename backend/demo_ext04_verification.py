@@ -43,8 +43,12 @@ load_dotenv(BACKEND_DIR / ".env", override=False)
 # Use isolated temp DB for demo so real data is untouched
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 
-from app.database import Base, EvidenceSubmission, GrievanceTicket, SessionLocal, engine  # noqa: E402
-from app.evidence_verifier import analyze_photo_bytes, save_evidence_file, verify_evidence_submission  # noqa: E402
+import tempfile
+import uuid
+from app.database import Attachment, Base, EvidenceSubmission, GrievanceTicket, SessionLocal, engine  # noqa: E402
+from app.evidence_verifier import verify_attachment_pair  # noqa: E402
+from app.media_service import scan_and_sanitize_attachment, store_private_object, validate_and_inspect_image  # noqa: E402
+import app.media_service as _media_mod  # noqa: E402
 
 
 def _deg_to_dms_rational(deg: float):
@@ -192,39 +196,31 @@ def generate_fixtures() -> dict[str, Path]:
     return paths
 
 
-def _attach_photo(ev: EvidenceSubmission, grievance_id: str, slot: str, path: Path, user_id: int, note: str):
+def _store_and_scan(db, grievance_id: str, purpose: str, path: Path, user_id: int, role: str) -> Attachment:
     data = path.read_bytes()
-    meta = analyze_photo_bytes(data, path.name)
-    rel = save_evidence_file(grievance_id, slot, data, meta["ext"])
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    if slot == "before":
-        ev.before_submitted_by = user_id
-        ev.before_photo_path = rel
-        ev.before_mime_type = meta["mime_type"]
-        ev.before_sha256 = meta["sha256"]
-        ev.before_phash = meta["phash"]
-        ev.before_dhash = meta["dhash"]
-        ev.before_crop_hashes = meta["crop_hashes"]
-        ev.before_width = meta["width"]
-        ev.before_height = meta["height"]
-        ev.before_blur_score = meta["blur_score"]
-        ev.before_exif_json = meta["exif"]
-        ev.before_note_text = note
-        ev.before_uploaded_at = now
-    else:
-        ev.after_submitted_by = user_id
-        ev.after_photo_path = rel
-        ev.after_mime_type = meta["mime_type"]
-        ev.after_sha256 = meta["sha256"]
-        ev.after_phash = meta["phash"]
-        ev.after_dhash = meta["dhash"]
-        ev.after_crop_hashes = meta["crop_hashes"]
-        ev.after_width = meta["width"]
-        ev.after_height = meta["height"]
-        ev.after_blur_score = meta["blur_score"]
-        ev.after_exif_json = meta["exif"]
-        ev.after_note_text = note
-        ev.after_uploaded_at = now
+    meta = validate_and_inspect_image(data)
+    obj_key = store_private_object(data, meta["format"], subdir="quarantine")
+    att = Attachment(
+        attachment_id=f"ATT-DEMO-{uuid.uuid4().hex[:12]}",
+        idempotency_key=f"demo-{uuid.uuid4().hex[:16]}",
+        grievance_id=grievance_id,
+        uploader_user_id=user_id,
+        uploader_role=role,
+        purpose=purpose,
+        object_key=obj_key,
+        validated_mime=meta["mime_type"],
+        width=meta["width"],
+        height=meta["height"],
+        byte_size=meta["byte_size"],
+        sha256=meta["sha256"],
+        scan_status="QUARANTINED",
+        repair_cycle=1,
+    )
+    db.add(att)
+    db.commit()
+    scan_and_sanitize_attachment(db, att.attachment_id)
+    db.refresh(att)
+    return att
 
 
 def main():
@@ -242,6 +238,8 @@ def main():
     paths = generate_fixtures()
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
+    tmp_media = tempfile.TemporaryDirectory(prefix="ext04_demo_media_")
+    _media_mod._STORAGE_ROOT = Path(tmp_media.name)
     try:
         filed_at = datetime(2026, 12, 28, 9, 0, 0)
 
@@ -253,6 +251,7 @@ def main():
                 paths["a_before"],
                 paths["a_after"],
                 "Asphalt pothole filled, compacted, and center road marking restored.",
+                True,
             ),
             (
                 "CASE B — Cropped / Mismatched Copy (Human Review Required)",
@@ -261,6 +260,7 @@ def main():
                 paths["b_before"],
                 paths["b_after_cropped"],
                 "Submitted cropped image claiming repair complete.",
+                False,
             ),
             (
                 "CASE C — Blurry & Missing EXIF (Uncertain, NOT Fraud)",
@@ -269,11 +269,11 @@ def main():
                 paths["c_before"],
                 paths["c_after_blurry"],
                 "Quick photo taken in poor lighting without camera metadata.",
+                False,
             ),
         ]
 
-        prior: list[EvidenceSubmission] = []
-        for title, gid, text, b_path, a_path, officer_note in cases:
+        for title, gid, text, b_path, a_path, officer_note, landmark_ok in cases:
             ticket = GrievanceTicket(
                 grievance_id=gid,
                 citizen_user_id=101,
@@ -292,28 +292,45 @@ def main():
                 updated_at=filed_at,
             )
             db.add(ticket)
-            ev = EvidenceSubmission(grievance_id=gid, evidence_mode="before_after")
-            db.add(ev)
-            db.flush()
+            db.commit()
 
-            _attach_photo(ev, gid, "before", b_path, 101, "Citizen before photo of pothole.")
-            _attach_photo(ev, gid, "after", a_path, 201, officer_note)
+            base_att = _store_and_scan(db, gid, "ISSUE", b_path, 101, "CITIZEN")
+            after_att = _store_and_scan(db, gid, "AFTER", a_path, 201, "DUTY_OFFICER")
 
-            result = verify_evidence_submission(
+            result = verify_attachment_pair(
                 db=db,
-                evidence=ev,
                 ticket=ticket,
-                prior_submissions=prior,
+                baseline_att=base_att,
+                after_att=after_att,
+                work_note=officer_note,
+                landmark_confirmed=landmark_ok,
                 enable_ai=use_ai,
             )
+            ev = EvidenceSubmission(
+                evidence_id=f"EVD-DEMO-{uuid.uuid4().hex[:10]}",
+                grievance_id=gid,
+                submitted_by_user_id=201,
+                repair_cycle=1,
+                evidence_mode="before_after",
+                baseline_attachment_id=base_att.attachment_id,
+                after_attachment_id=after_att.attachment_id,
+                work_note=officer_note,
+                landmark_confirmed=landmark_ok,
+                uncertainty_flags=result["uncertainty_flags"],
+                review_decision="PENDING",
+                ai_assessment_status=result["ai_assessment_status"],
+                ai_evidence_ids=[base_att.attachment_id, after_att.attachment_id],
+                ai_uncertainty=result["ai_uncertainty"],
+                ai_model_version=result["ai_model_version"],
+                ai_findings=result["ai_findings"],
+            )
+            db.add(ev)
             db.commit()
-            prior.append(ev)
 
             print("=" * 72)
             print(title)
-            print(f"Grievance: {gid} | Verdict: {result['verdict']} | Needs Human Review: {result['needs_human_review']}")
-            print(f"AI Source: {result['ai_source']}")
-            print(f"Explanation: {result['explanation']}")
+            print(f"Grievance: {gid} | Verdict: {result['verdict']} | Review: PENDING (human required)")
+            print(f"AI Status: {result['ai_assessment_status']} | Model: {result['ai_model_version'] or 'none'}")
             print(f"Disclaimer: {result['disclaimer']}")
             print("Matched:   ", json.dumps([m["detail"] for m in result["matched"]], ensure_ascii=False))
             print("Suspicious:", json.dumps([s["detail"] for s in result["suspicious"]], ensure_ascii=False))
@@ -321,6 +338,7 @@ def main():
             print()
     finally:
         db.close()
+        tmp_media.cleanup()
 
 
 if __name__ == "__main__":

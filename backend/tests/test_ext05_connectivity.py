@@ -246,3 +246,69 @@ def test_demo_d_draft_save_resume_delete_and_rbac(ext05_env):
     # RBAC: citizen cannot trigger officer sweep or overview
     assert client.post("/api/system/check-followups", headers=_h(tok["c1"]), json={}).status_code == 403
     assert client.get("/api/officer/connectivity-overview", headers=_h(tok["c1"])).status_code == 403
+
+
+def test_idempotency_payload_conflict_and_role_scoped_detail_access(ext05_env):
+    import concurrent.futures
+
+    client, tok = ext05_env
+    db = SessionLocal()
+    if db.query(CategoryMaster).filter(CategoryMaster.category_id == "C002").count() == 0:
+        db.add(CategoryMaster(category_id="C002", category_name="Water", subcategory_name="Leakage", department_id="D002", department_name="Water Supply", sla_days=3, default_priority="HIGH", auto_resolve_eligible=False))
+
+    s_duty, s_sen, s_out = generate_salt(), generate_salt(), generate_salt()
+    duty = User(role="DUTY_OFFICER", email="duty.scope@nanded.gov.in", name="Duty D001", district="Nanded", department_id="D001", taluka="Nanded", salt=s_duty, password_hash=hash_secret("Pass1234!", s_duty))
+    senior = User(role="SENIOR_OFFICER", email="senior.scope@nanded.gov.in", name="Senior All", district="Nanded", taluka="Nanded", salt=s_sen, password_hash=hash_secret("Pass1234!", s_sen))
+    out_duty = User(role="DUTY_OFFICER", email="duty.other@nanded.gov.in", name="Duty D002", district="Nanded", department_id="D002", taluka="Bhokar", salt=s_out, password_hash=hash_secret("Pass1234!", s_out))
+    db.add_all([duty, senior, out_duty])
+    db.commit()
+    for u in (duty, senior, out_duty):
+        db.refresh(u)
+    t_duty = create_access_token(duty.id, "DUTY_OFFICER", duty.email, duty.name, duty.taluka)
+    t_sen = create_access_token(senior.id, "SENIOR_OFFICER", senior.email, senior.name, senior.taluka)
+    t_out = create_access_token(out_duty.id, "DUTY_OFFICER", out_duty.email, out_duty.name, out_duty.taluka)
+    db.close()
+
+    base_payload = {
+        "raw_text": "Open manhole near Ward 3 school lane.",
+        "category_id": "C001",
+        "department": "Public Works Department",
+        "taluka": "Nanded",
+        "summary": "Open manhole near Ward 3.",
+        "priority": "HIGH",
+        "estimated_sla_hours": 48,
+    }
+    idem = "idem-conflict-check-01"
+    r1 = client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": idem}), json=base_payload)
+    assert r1.status_code == 201
+    gid = r1.json()["grievance_id"]
+
+    # Same key + identical payload -> 200 duplicate_prevented=True
+    r_same = client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": idem}), json=base_payload)
+    assert r_same.status_code == 200 and r_same.json()["duplicate_prevented"] is True and r_same.json()["grievance_id"] == gid
+
+    # Same key + different raw_text / category_id / taluka -> 409 Conflict
+    assert client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": idem}), json={**base_payload, "raw_text": "Different hospital issue"}).status_code == 409
+    assert client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": idem}), json={**base_payload, "category_id": "C002"}).status_code == 409
+    assert client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": idem}), json={**base_payload, "taluka": "Bhokar"}).status_code == 409
+
+    # Original record preserved untouched
+    db = SessionLocal()
+    rows = db.query(GrievanceTicket).filter(GrievanceTicket.idempotency_key == idem).all()
+    assert len(rows) == 1 and rows[0].raw_text == base_payload["raw_text"]
+    db.close()
+
+    # Concurrent duplicate requests produce exactly 1 record
+    def _send(_):
+        return client.post("/api/grievances/submit", headers=_h(tok["c1"], {"Idempotency-Key": "idem-conc-ext05"}), json=base_payload)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        rs = [f.result() for f in [ex.submit(_send, i) for i in range(4)]]
+    assert all(r.status_code in (200, 201) for r in rs)
+    assert len({r.json()["grievance_id"] for r in rs}) == 1
+
+    # Role-scoped GET /api/grievances/{gid}
+    assert client.get(f"/api/grievances/{gid}", headers=_h(t_sen)).status_code == 200
+    assert client.get(f"/api/grievances/{gid}", headers=_h(t_duty)).status_code == 200
+    assert client.get(f"/api/grievances/{gid}", headers=_h(t_out)).status_code == 403
+    assert client.get(f"/api/grievances/{gid}", headers=_h(tok["c2"])).status_code == 403
+    assert client.get(f"/api/grievances/{gid}", headers=_h(tok["c1"])).status_code == 200

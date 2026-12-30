@@ -754,7 +754,9 @@ function queueView() {
       ${u.officer_department ? `<p class="muted" style="margin:.35rem 0 0">${esc(u.officer_department)}</p>` : ""}
     </div>` : "";
   app.innerHTML = `<h1>Complaint queue</h1>${roleCard}<div id="counts"></div>
+    <div id="officer-ev-pending"></div>
     <div id="officer-conn" class="panel" style="margin:1rem 0"></div>
+    <div id="officer-tasks" class="panel" style="margin:1rem 0"></div>
     <div id="officer-hotspots" class="panel" style="margin:1rem 0"></div>
     <div class="row"><label>Search<input id="search" type="search" placeholder="ID, summary or department"></label>
     <label>Status<select id="status"><option value="">All</option>${options(["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"])}</select></label>
@@ -811,6 +813,8 @@ function queueView() {
     filter();
   });
   loadOverview();
+  if (window.renderPendingEvidenceBanner) window.renderPendingEvidenceBanner($("#officer-ev-pending"));
+  if (window.renderTasksPanel) window.renderTasksPanel($("#officer-tasks"));
   if (window.renderHotspotsPanel) window.renderHotspotsPanel($("#officer-hotspots"));
   ["#search", "#status", "#priority", "#attention"].forEach(s => ($(s).oninput = filter));
 }
@@ -841,6 +845,10 @@ async function showDetail(t) {
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
   const history = $("#history");
   const followupsBox = $("#followups");
+  const evidenceBox = $("#evidence");
+  if (evidenceBox && window.renderEvidencePanel) {
+    window.renderEvidencePanel(evidenceBox, t.grievance_id);
+  }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
     if (followupsBox) {
@@ -1237,7 +1245,11 @@ function render() {
   renderOfflineStatusPill();
   const user = session.user, page = location.hash.slice(1);
   if (dialog.open) dialog.close();
-  if (!user) { $("#nav").innerHTML = ""; return home(); }
+  if (!user) {
+    $("#nav").innerHTML = "";
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
+    return home();
+  }
   const links = user.role === "POLICY_ADMIN"
     ? [["policy-admin", "Policy Versions"]]
     : ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(user.role)
@@ -1246,7 +1258,13 @@ function render() {
   const current = links.some(([k]) => k === page) ? page : links[0][0];
   $("#nav").innerHTML = links.map(([k, v]) => `<a href="#${k}" ${k === current ? 'aria-current="page"' : ""}>${v}</a>`).join("") +
     `<button class="ghost" id="out">Sign out</button>`;
-  $("#out").onclick = () => { session.user = null; location.hash = ""; render(); };
+  $("#out").onclick = () => {
+    session.user = null;
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
+    location.hash = "";
+    render();
+  };
+  if (window.syncChatbotAuth) window.syncChatbotAuth();
   ({ home: dashView, file: fileView, mine: mineView, queue: queueView, "policy-admin": policyAdminView })[current]();
 }
 addEventListener("online", async () => {

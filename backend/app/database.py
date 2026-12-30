@@ -24,6 +24,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     text,
 )
@@ -620,10 +621,115 @@ class HotspotCluster(Base):
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
 
-# --- Extension 02: Security & Adversarial Input Audit Log ---
+# --- Extension 03: Department Dependencies & Hand-off Loops ---
+
+class DepartmentTask(Base):
+    """Multi-department linked task connected to a parent grievance."""
+
+    __tablename__ = "department_tasks"
+    task_id = Column(String(64), primary_key=True, index=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    data_scope = Column(String(24), nullable=False, default="PRODUCTION", index=True)  # PRODUCTION | DEMO_A | DEMO_B
+    title = Column(String(255), nullable=False)
+    description = Column(Text, default="")
+    department_id = Column(String(64), nullable=False, index=True)
+    department_name = Column(String(255), nullable=False)
+    assigned_officer_id = Column(Integer, nullable=True, index=True)
+    assigned_officer_name = Column(String(255), nullable=True)
+    priority = Column(String(20), nullable=False, default="MEDIUM")  # CRITICAL | HIGH | MEDIUM | LOW
+    is_mandatory = Column(Boolean, nullable=False, default=True)
+    status = Column(String(24), nullable=False, default="READY", index=True)  # PENDING | READY | IN_PROGRESS | BLOCKED | ON_HOLD | COMPLETED | REJECTED | ESCALATED
+    has_meaningful_progress = Column(Boolean, nullable=False, default=False)
+    progress_notes = Column(Text, default="")
+    transfer_blocked = Column(Boolean, nullable=False, default=False)
+    loop_flagged = Column(Boolean, nullable=False, default=False, index=True)
+    escalation_owner_id = Column(Integer, nullable=True, index=True)
+    escalation_owner_name = Column(String(255), nullable=True)
+    deadline = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    completion_remarks = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskDependency(Base):
+    """Directed edge: `task_id` (child) cannot start until `depends_on_task_id` (prerequisite) is COMPLETED."""
+
+    __tablename__ = "task_dependencies"
+    __table_args__ = (
+        UniqueConstraint("task_id", "depends_on_task_id", name="uq_task_dependency_edge"),
+    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    depends_on_task_id = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskTransferHistory(Base):
+    """Immutable department transfer & ownership history for loop detection."""
+
+    __tablename__ = "task_transfer_history"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    from_department_id = Column(String(64), nullable=False)
+    from_department_name = Column(String(255), nullable=False)
+    to_department_id = Column(String(64), nullable=False)
+    to_department_name = Column(String(255), nullable=False)
+    from_officer_id = Column(Integer, nullable=True)
+    from_officer_name = Column(String(255), nullable=True)
+    to_officer_id = Column(Integer, nullable=True)
+    to_officer_name = Column(String(255), nullable=True)
+    transferred_by_id = Column(Integer, nullable=True)
+    transferred_by_name = Column(String(255), nullable=False, default="Officer")
+    reason = Column(Text, nullable=False)
+    progress_notes = Column(Text, default="")
+    meaningful_progress = Column(Boolean, nullable=False, default=False)
+    contributed_to_loop = Column(Boolean, nullable=False, default=False)
+    senior_decision = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskStatusHistory(Base):
+    """Immutable task status transition audit trail."""
+
+    __tablename__ = "task_status_history"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    from_status = Column(String(24), nullable=True)
+    to_status = Column(String(24), nullable=False)
+    changed_by_id = Column(Integer, nullable=True)
+    changed_by_name = Column(String(255), nullable=False, default="SYSTEM")
+    reason = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskEscalation(Base):
+    """Senior-officer escalation record for unchanged-task hand-off loops."""
+
+    __tablename__ = "task_escalations"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    trigger_key = Column(String(160), unique=True, nullable=False, index=True)
+    reason_code = Column(String(48), nullable=False, default="HANDOFF_LOOP")
+    reason_detail = Column(Text, nullable=False)
+    departments_involved_json = Column(JSON, default=list)
+    transfer_count = Column(Integer, nullable=False, default=0)
+    escalation_owner_id = Column(Integer, nullable=True)
+    escalation_owner_name = Column(String(255), nullable=True)
+    status = Column(String(24), nullable=False, default="OPEN", index=True)  # OPEN | RESOLVED
+    resolution_decision = Column(Text, nullable=True)
+    assigned_department_id = Column(String(64), nullable=True)
+    assigned_officer_name = Column(String(255), nullable=True)
+    override_reason = Column(Text, nullable=True)
+    resolved_by_id = Column(Integer, nullable=True)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
 
 class SecurityEvent(Base):
-    """Append-only security & prompt-injection event audit log (never stores secrets/PII)."""
+    """Extension 02: Append-only security & prompt-injection event audit log (never stores secrets/PII)."""
 
     __tablename__ = "security_events"
     id = Column(Integer, primary_key=True, autoincrement=True)

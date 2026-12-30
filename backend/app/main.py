@@ -66,6 +66,7 @@ from app.database import (
     CitizenDraft,
     CitizenVerificationToken,
     DepartmentDirectory,
+    DepartmentTask,
     EscalationEvent,
     EvidenceReviewHistory,
     EvidenceSubmission,
@@ -85,6 +86,10 @@ from app.database import (
     SessionLocal,
     StaffInvitation,
     StaffInvitationInbox,
+    TaskDependency,
+    TaskEscalation,
+    TaskStatusHistory,
+    TaskTransferHistory,
     User,
     WebhookLog,
     engine,
@@ -105,12 +110,27 @@ from app.hotspot_service import (
     run_demo_hotspots,
     run_production_hotspot_analysis,
 )
+from app.task_service import (
+    _record_status_change,
+    add_dependency,
+    get_incomplete_mandatory_tasks,
+    get_incomplete_prerequisites,
+    get_loop_threshold,
+    resolve_department,
+    resolve_loop_escalation,
+    serialize_task,
+    setup_demo_ext03,
+    transfer_task,
+    unlock_dependent_tasks,
+)
+from app.evidence_verifier import AI_DISCLAIMER, verify_attachment_pair
 from app.manage import sync_hf_principal_if_present
 from app.media_service import (
     MAX_IMAGE_BYTES,
     MAX_ISSUE_IMAGES_PER_CASE,
     MediaValidationError,
     read_private_object,
+    scan_and_sanitize_attachment,
     store_private_object,
     strip_image_metadata,
     validate_and_inspect_image,
@@ -162,6 +182,7 @@ from app.schemas import (
     OfficerTicketUpdateResponse,
     PolicyDemoResetRequest,
     RemindRequest,
+    ResolveLoopRequest,
     SignupAcceptedResponse,
     SignupRequest,
     SimilarCaseSchema,
@@ -169,6 +190,12 @@ from app.schemas import (
     StaffInvitationRequest,
     StaffInvitationResponse,
     SweepRequest,
+    TaskAssignRequest,
+    TaskCreateRequest,
+    TaskDemoRequest,
+    TaskDependencyRequest,
+    TaskTransferRequest,
+    TaskUpdateRequest,
     WebhookLogItem,
 )
 from app.security import (
@@ -211,13 +238,58 @@ def _init_langfuse():
     return _langfuse_client
 
 
+async def _reminder_scheduler_loop(interval_seconds: int):
+    import asyncio
+    from starlette.concurrency import run_in_threadpool
+
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            def _run_once():
+                db = SessionLocal()
+                try:
+                    return run_reminder_and_escalation_sweep(db)
+                finally:
+                    db.close()
+
+            res = await run_in_threadpool(_run_once)
+            if res.get("reminders_sent_count") or res.get("escalated_count"):
+                logger.info(
+                    "Reminder scheduler sweep: reminders=%s escalated=%s",
+                    res.get("reminders_sent_count"),
+                    res.get("escalated_count"),
+                )
+        except Exception as exc:
+            logger.warning("Reminder scheduler sweep failed: %s", type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    import asyncio
+
     logger.info("Starting Runtime Terrors Grievance Redressal API...")
     init_db_and_load_csvs()
     index_historical_grievances()
     _init_langfuse()
+
+    scheduler_task = None
+    sched_enabled = os.getenv("ENABLE_REMINDER_SCHEDULER", "true").strip().lower() in ("1", "true", "yes")
+    if sched_enabled and not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            interval_sec = max(60, int(os.getenv("REMINDER_SWEEP_INTERVAL_SECONDS", "1800").strip()))
+        except ValueError:
+            interval_sec = 1800
+        scheduler_task = asyncio.create_task(_reminder_scheduler_loop(interval_sec))
+        logger.info("Reminder scheduler started (interval=%ss).", interval_sec)
+
     yield
+
+    if scheduler_task is not None:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
     if _langfuse_client is not None:
         try:
             _langfuse_client.flush()
@@ -458,6 +530,12 @@ def require_manager(user: User = Depends(get_current_user)) -> User:
 def require_policy_admin(user: User = Depends(get_current_user)) -> User:
     if _effective_role(user.role) != "POLICY_ADMIN":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Policy Admin access required.")
+    return user
+
+
+def require_senior_officer(user: User = Depends(get_current_user)) -> User:
+    if _effective_role(user.role) != "SENIOR_OFFICER":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Senior Officer access required.")
     return user
 
 
@@ -1601,6 +1679,15 @@ def submit_grievance(
         if existing:
             if existing.citizen_user_id != user.id:
                 raise HTTPException(status_code=409, detail="Idempotency key conflict.")
+            # Reject key reuse when core complaint payload differs.
+            same_text = (existing.raw_text or "").strip() == (req.raw_text or "").strip()
+            same_cat = (existing.category_id or "").strip() == (req.category_id or "").strip()
+            same_taluka = (existing.taluka or "").strip().lower() == (req.taluka or "").strip().lower()
+            if not (same_text and same_cat and same_taluka):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key conflict: key was already used with a different complaint payload.",
+                )
             response.status_code = status.HTTP_200_OK
             return GrievanceSubmitResponse(
                 grievance_id=existing.grievance_id,
@@ -1628,6 +1715,7 @@ def submit_grievance(
         if draft.status == "SUBMITTED" and draft.submitted_grievance_id:
             existing_t = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == draft.submitted_grievance_id).first()
             if existing_t:
+                response.status_code = status.HTTP_200_OK
                 return GrievanceSubmitResponse(
                     grievance_id=existing_t.grievance_id,
                     status=existing_t.status,
@@ -1637,6 +1725,9 @@ def submit_grievance(
                     sla_deadline=format_iso(existing_t.sla_deadline),
                     created_at=format_iso(existing_t.created_at) or "",
                     message="Grievance already submitted (idempotent retry).",
+                    idempotency_key=existing_t.idempotency_key,
+                    duplicate_prevented=True,
+                    last_synced_at=format_iso(existing_t.last_synced_at or existing_t.created_at),
                 )
 
     masked = req.masked_text or mask_pii(req.raw_text)
@@ -1996,7 +2087,11 @@ def get_grievance_detail(
                     ],
                 }
         raise HTTPException(status_code=404, detail="Grievance not found.")
-    if user.role != "OFFICER" and ticket.citizen_user_id != user.id:
+    eff_role = _effective_role(user.role)
+    if eff_role in _STAFF_ROLES:
+        if not _ticket_in_staff_scope(user, ticket):
+            raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
+    elif ticket.citizen_user_id != user.id:
         raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
 
     logs = (
@@ -2138,7 +2233,7 @@ def dispute_grievance(
         action_type="TICKET_DISPUTED",
         confidence=1.0,
         reasoning=f"Ticket reopened to HUMAN_REVIEW. Reason: {mask_pii(req.reason)}",
-        actor="HUMAN_OFFICER" if user.role == "OFFICER" else "CITIZEN_PORTAL",
+        actor="HUMAN_OFFICER" if _effective_role(user.role) in _STAFF_ROLES else "CITIZEN_PORTAL",
     )
     adv_disp = detect_adversarial_intent(req.reason)
     if adv_disp["detected"]:
@@ -2452,6 +2547,121 @@ def get_attachment_preview_content(
     )
 
 
+@app.post("/api/attachments/{attachment_id}/scan", response_model=AttachmentMetadataResponse, tags=["Drafts & Media"])
+def scan_attachment(
+    attachment_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run security scanning, EXIF hint extraction (pre-strip), and preview sanitization on a quarantined upload."""
+    att = db.query(Attachment).filter(Attachment.attachment_id == attachment_id).first()
+    if not att or not _can_view_attachment(user, att, db):
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    scan_and_sanitize_attachment(db, attachment_id)
+    db.refresh(att)
+    return _to_attachment_meta(att)
+
+
+@app.get("/api/grievances/{grievance_id}/evidence", tags=["Evidence & Review"])
+def list_grievance_evidence(
+    grievance_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return authorized attachments, evidence bundles, AI findings, and append-only review history."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    eff = _effective_role(user.role)
+    if eff == "CITIZEN":
+        if ticket.citizen_user_id != user.id:
+            raise HTTPException(status_code=404, detail="Grievance not found.")
+    elif eff in _STAFF_ROLES:
+        if not _ticket_in_staff_scope(user, ticket):
+            raise HTTPException(status_code=404, detail="Grievance not found.")
+    else:
+        raise HTTPException(status_code=403, detail="Role not permitted to view grievance evidence.")
+
+    atts = (
+        db.query(Attachment)
+        .filter(Attachment.grievance_id == grievance_id)
+        .order_by(Attachment.uploaded_at.asc())
+        .all()
+    )
+    evs = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.grievance_id == grievance_id)
+        .order_by(EvidenceSubmission.created_at.desc())
+        .all()
+    )
+    hist = (
+        db.query(EvidenceReviewHistory)
+        .filter(EvidenceReviewHistory.grievance_id == grievance_id)
+        .order_by(EvidenceReviewHistory.created_at.asc())
+        .all()
+    )
+    return {
+        "grievance_id": grievance_id,
+        "rev": int(ticket.rev or 1),
+        "repair_cycle": int(ticket.repair_cycle or 1),
+        "disclaimer": AI_DISCLAIMER,
+        "attachments": [
+            {
+                **_to_attachment_meta(a).model_dump(),
+                "uploader_role": a.uploader_role,
+                "uploader_user_id": a.uploader_user_id if eff in _STAFF_ROLES else None,
+                "metadata_status": {
+                    "has_capture_time": a.captured_at is not None,
+                    "has_gps": a.restricted_lat is not None and a.restricted_lon is not None,
+                    "note": "EXIF hints are unverified metadata, never definitive proof of location or time.",
+                },
+            }
+            for a in atts
+        ],
+        "evidence_submissions": [_to_evidence_response(ev).model_dump() for ev in evs],
+        "review_history": [
+            {
+                "id": h.id,
+                "evidence_id": h.evidence_id,
+                "reviewer_user_id": h.reviewer_user_id,
+                "decision": h.decision,
+                "reason": h.reason,
+                "created_at": format_iso(h.created_at),
+            }
+            for h in hist
+        ],
+    }
+
+
+@app.get("/api/officer/evidence/pending", tags=["Evidence & Review"])
+def list_pending_evidence_reviews(
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """List pending and NEEDS_MORE_EVIDENCE submissions in reviewer's scope awaiting independent review."""
+    evs = (
+        db.query(EvidenceSubmission)
+        .filter(EvidenceSubmission.review_decision.in_(["PENDING", "NEEDS_MORE_EVIDENCE"]))
+        .order_by(EvidenceSubmission.created_at.desc())
+        .all()
+    )
+    items = []
+    for ev in evs:
+        ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == ev.grievance_id).first()
+        if not ticket or not _ticket_in_staff_scope(user, ticket):
+            continue
+        items.append({
+            **_to_evidence_response(ev).model_dump(),
+            "grievance_status": ticket.status,
+            "priority": ticket.priority,
+            "department": ticket.department,
+            "taluka": ticket.taluka,
+            "ai_summary": ticket.ai_summary,
+            "self_review_blocked": ev.submitted_by_user_id == user.id,
+        })
+    return {"total": len(items), "disclaimer": AI_DISCLAIMER, "items": items}
+
+
 @app.post("/api/officer/tickets/{grievance_id}/evidence", response_model=EvidenceResponse, status_code=status.HTTP_201_CREATED, tags=["Evidence & Review"])
 def submit_ticket_evidence(
     grievance_id: str,
@@ -2471,6 +2681,7 @@ def submit_ticket_evidence(
     flags: List[str] = []
     evidence_ids: List[str] = []
     mode = "before_after" if (req.baseline_attachment_id or req.after_attachment_id) else "officer_note"
+    verification: Optional[Dict[str, Any]] = None
 
     if mode == "officer_note":
         if not req.work_note.strip():
@@ -2517,14 +2728,26 @@ def submit_ticket_evidence(
         if base_att.sha256 == after_att.sha256:
             raise HTTPException(status_code=422, detail="Identical baseline and after images are rejected.")
 
-        # Honest uncertainty signals — NEVER claim physical location equivalence or run visual AI!
-        if base_att.captured_at is None or after_att.captured_at is None:
-            flags.append("MISSING_CAPTURE_TIME")
-        if base_att.restricted_lat is None or after_att.restricted_lat is None:
-            flags.append("MISSING_GPS_HUMAN_CHECK")
-        if not req.landmark_confirmed:
-            flags.append("LANDMARK_UNCONFIRMED")
+        # Run unified Extension 04 anti-spoofing + optional Gemini Vision verification.
+        verification = verify_attachment_pair(
+            db=db,
+            ticket=ticket,
+            baseline_att=base_att,
+            after_att=after_att,
+            work_note=req.work_note.strip(),
+            landmark_confirmed=bool(req.landmark_confirmed),
+        )
+        flags = verification["uncertainty_flags"]
         evidence_ids = [base_att.attachment_id, after_att.attachment_id]
+
+    ai_status = verification["ai_assessment_status"] if verification else "NOT_RUN"
+    ai_uncertainty = (
+        verification["ai_uncertainty"]
+        if verification
+        else f"No photo pair submitted (officer note only); manual human review is required. {AI_DISCLAIMER}"
+    )
+    ai_model = verification["ai_model_version"] if verification else None
+    ai_findings = verification["ai_findings"] if verification else []
 
     ev = EvidenceSubmission(
         evidence_id=f"EVD-{uuid.uuid4().hex[:16]}",
@@ -2539,12 +2762,11 @@ def submit_ticket_evidence(
         landmark_confirmed=bool(req.landmark_confirmed),
         uncertainty_flags=flags,
         review_decision="PENDING",
-        # Reserved visual verification record — ALWAYS NOT_RUN in this pass; zero Gemini/AI calls!
-        ai_assessment_status="NOT_RUN",
+        ai_assessment_status=ai_status,
         ai_evidence_ids=evidence_ids,
-        ai_uncertainty="Automated visual verification is deferred; manual human review is required.",
-        ai_model_version=None,
-        ai_findings=[],
+        ai_uncertainty=ai_uncertainty,
+        ai_model_version=ai_model,
+        ai_findings=ai_findings,
     )
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = utcnow()
@@ -2552,12 +2774,13 @@ def submit_ticket_evidence(
     db.commit()
     db.refresh(ev)
 
+    verdict_label = verification["verdict"] if verification else "OFFICER_NOTE"
     log_ai_action(
         db=db,
         grievance_id=grievance_id,
         action_type="EVIDENCE_SUBMITTED",
-        confidence=0.0,
-        reasoning=f"Evidence {ev.evidence_id} submitted for manual review (cycle={current_cycle}, ai_assessment=NOT_RUN).",
+        confidence=0.0 if ai_status != "COMPLETED" else 0.75,
+        reasoning=f"Evidence {ev.evidence_id} submitted for independent review (cycle={current_cycle}, verdict={verdict_label}, ai_status={ai_status}).",
         actor="HUMAN_OFFICER",
     )
     return _to_evidence_response(ev)
@@ -2652,6 +2875,15 @@ def update_officer_ticket(
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
     if not ticket or not _ticket_in_staff_scope(user, ticket):
         raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    if req.status in ("RESOLVED", "CLOSED"):
+        incomplete_tasks = get_incomplete_mandatory_tasks(db, grievance_id)
+        if incomplete_tasks:
+            summary_list = ", ".join(f"{t.task_id} ({t.department_name}: {t.status})" for t in incomplete_tasks[:5])
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot close/resolve grievance while mandatory linked tasks are incomplete: {summary_list}",
+            )
 
     if req.status == "RESOLVED":
         pending_or_rejected = (
@@ -3238,8 +3470,12 @@ def _get_client_ip(request: Request) -> str:
 
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["Chatbot"])
-async def chat_with_gemini(request: Request, db: Session = Depends(get_db)):
-    """Handle multi-turn AI assistant chat requests securely via Google Gemini."""
+async def chat_with_gemini(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Handle multi-turn AI assistant chat requests securely via Google Gemini (authenticated users only)."""
     content_length = request.headers.get("content-length")
     if content_length:
         try:
@@ -3283,24 +3519,13 @@ async def chat_with_gemini(request: Request, db: Session = Depends(get_db)):
 
     adv_chat = detect_adversarial_intent(payload.message)
     if adv_chat["detected"]:
-        actor_uid = None
-        actor_role = "ANONYMOUS"
-        auth_hdr = request.headers.get("authorization") or ""
-        if auth_hdr.lower().startswith("bearer "):
-            try:
-                tok_data = decode_access_token(auth_hdr.split(" ", 1)[1].strip())
-                if tok_data and tok_data.get("sub"):
-                    actor_uid = int(tok_data["sub"])
-                    actor_role = str(tok_data.get("role") or "USER")
-            except Exception:
-                pass
         record_security_event(
             db=db,
             event_type="CHAT_PROMPT_INJECTION_BLOCKED",
             blocked_action="CHAT_UNTRUSTED_INSTRUCTIONS_BLOCKED",
-            reason=f"Chat message matched adversarial categories: {', '.join(adv_chat['categories'])}.",
-            actor_user_id=actor_uid,
-            actor_role=actor_role,
+            reason=f"Authenticated chat message matched adversarial categories: {', '.join(adv_chat['categories'])}.",
+            actor_user_id=user.id,
+            actor_role=user.role,
             categories=adv_chat["categories"],
             severity=adv_chat["severity"],
             outcome="BLOCKED",
@@ -3832,6 +4057,503 @@ def review_hotspot_recommendation(
             actor="HUMAN_OFFICER",
         )
     return _to_hotspot_dict(row)
+
+
+# --- Extension 03: Department Dependencies & Hand-off Loops ---
+
+@app.get("/api/officer/tasks", tags=["Department Tasks"])
+def list_department_tasks(
+    scope: str = Query(default="ALL"),
+    grievance_id: Optional[str] = Query(default=None),
+    department_id: Optional[str] = Query(default=None),
+    assigned_officer: Optional[str] = Query(default=None),
+    task_status: Optional[str] = Query(default=None, alias="status"),
+    priority: Optional[str] = Query(default=None),
+    overdue_only: bool = Query(default=False),
+    escalated_only: bool = Query(default=False),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    q = db.query(DepartmentTask)
+    sc = (scope or "ALL").strip().upper()
+    if sc != "ALL":
+        q = q.filter(DepartmentTask.data_scope == sc)
+    if grievance_id:
+        q = q.filter(DepartmentTask.grievance_id == grievance_id.strip())
+    if department_id:
+        q = q.filter(DepartmentTask.department_id == department_id.strip().upper())
+    if assigned_officer:
+        q = q.filter(func.lower(DepartmentTask.assigned_officer_name).contains(assigned_officer.strip().lower()))
+    if task_status:
+        q = q.filter(DepartmentTask.status == task_status.strip().upper())
+    if priority:
+        q = q.filter(DepartmentTask.priority == priority.strip().upper())
+    if escalated_only:
+        q = q.filter((DepartmentTask.status == "ESCALATED") | (DepartmentTask.loop_flagged == True))  # noqa: E712
+
+    rows = q.order_by(DepartmentTask.created_at.asc()).all()
+    items = [serialize_task(db, t) for t in rows]
+    if overdue_only:
+        items = [x for x in items if x["overdue"]]
+
+    grievances_waiting = sorted({
+        x["grievance_id"] for x in items if x["is_mandatory"] and x["status"] != "COMPLETED"
+    })
+    return {
+        "loop_threshold": get_loop_threshold(),
+        "summary": {
+            "total": len(items),
+            "ready": sum(1 for x in items if x["status"] == "READY"),
+            "in_progress": sum(1 for x in items if x["status"] == "IN_PROGRESS"),
+            "blocked": sum(1 for x in items if x["status"] == "BLOCKED"),
+            "overdue": sum(1 for x in items if x["overdue"]),
+            "escalated_loops": sum(1 for x in items if x["loop_flagged"] or x["status"] == "ESCALATED"),
+            "completed": sum(1 for x in items if x["status"] == "COMPLETED"),
+            "grievances_waiting": len(grievances_waiting),
+        },
+        "tasks": items,
+    }
+
+
+@app.post("/api/officer/grievances/{grievance_id}/tasks", status_code=status.HTTP_201_CREATED, tags=["Department Tasks"])
+def create_department_task(
+    grievance_id: str,
+    req: TaskCreateRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Parent grievance not found.")
+
+    try:
+        did, dname = resolve_department(db, req.department_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    tid = (req.task_id or "").strip() or f"TASK-{uuid.uuid4().hex[:8].upper()}"
+    if db.query(DepartmentTask).filter(DepartmentTask.task_id == tid).first():
+        raise HTTPException(status_code=409, detail=f"Task ID '{tid}' already exists.")
+
+    now = utcnow()
+    task = DepartmentTask(
+        task_id=tid,
+        grievance_id=grievance_id,
+        data_scope="PRODUCTION",
+        title=mask_pii(req.title.strip()),
+        description=mask_pii(req.description.strip()),
+        department_id=did,
+        department_name=dname,
+        assigned_officer_id=req.assigned_officer_id,
+        assigned_officer_name=mask_pii(req.assigned_officer_name.strip()) if req.assigned_officer_name else f"{dname} Duty Officer",
+        priority=req.priority,
+        is_mandatory=bool(req.is_mandatory),
+        status="READY",
+        deadline=now + timedelta(hours=int(req.deadline_hours)),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(task)
+    db.flush()
+
+    for dep_id in req.depends_on_task_ids:
+        try:
+            add_dependency(db, task, dep_id.strip(), user.id, user.name)
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    _record_status_change(db, task, None, task.status, user.id, user.name, f"Task created and assigned to {dname}.")
+    if ticket.status == "OPEN":
+        ticket.status = "IN_PROGRESS"
+        ticket.updated_at = now
+    db.commit()
+    db.refresh(task)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="TASK_CREATED",
+        confidence=1.0,
+        reasoning=f"Linked task {task.task_id} ({task.title}) assigned to {dname} with status={task.status}.",
+        actor="HUMAN_OFFICER",
+    )
+    return serialize_task(db, task)
+
+
+@app.post("/api/officer/tasks/demo", tags=["Department Tasks"])
+def run_ext03_demo(
+    req: TaskDemoRequest = TaskDemoRequest(),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Create clearly labelled synthetic DEMO A (dependencies) and DEMO B (A->B->A loop) records."""
+    res = setup_demo_ext03(db, scope=req.scope)
+    return {
+        **res,
+        "note": "Demo tasks are isolated under data_scope DEMO_A/DEMO_B and never modify production grievances.",
+    }
+
+
+@app.get("/api/officer/escalations", tags=["Department Tasks"])
+def list_task_escalations(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Escalated hand-off loops queue for Supervisors and Senior Officers."""
+    q = db.query(TaskEscalation)
+    if status_filter:
+        q = q.filter(TaskEscalation.status == status_filter.strip().upper())
+    rows = q.order_by(TaskEscalation.created_at.desc()).all()
+    out = []
+    for e in rows:
+        t = db.query(DepartmentTask).filter(DepartmentTask.task_id == e.task_id).first()
+        transfers = (
+            db.query(TaskTransferHistory)
+            .filter(TaskTransferHistory.task_id == e.task_id)
+            .order_by(TaskTransferHistory.id.asc())
+            .all()
+        )
+        out.append({
+            "id": e.id,
+            "task_id": e.task_id,
+            "grievance_id": e.grievance_id,
+            "reason_code": e.reason_code,
+            "reason_detail": e.reason_detail,
+            "departments_involved": e.departments_involved_json or [],
+            "transfer_count": e.transfer_count,
+            "escalation_owner_id": e.escalation_owner_id,
+            "escalation_owner_name": e.escalation_owner_name,
+            "status": e.status,
+            "resolution_decision": e.resolution_decision,
+            "assigned_department_id": e.assigned_department_id,
+            "assigned_officer_name": e.assigned_officer_name,
+            "override_reason": e.override_reason,
+            "task": serialize_task(db, t) if t else None,
+            "transfer_history": [
+                {
+                    "id": tr.id,
+                    "from_department_id": tr.from_department_id,
+                    "from_department_name": tr.from_department_name,
+                    "to_department_id": tr.to_department_id,
+                    "to_department_name": tr.to_department_name,
+                    "from_officer_name": tr.from_officer_name,
+                    "to_officer_name": tr.to_officer_name,
+                    "transferred_by_name": tr.transferred_by_name,
+                    "reason": tr.reason,
+                    "progress_notes": tr.progress_notes,
+                    "meaningful_progress": bool(tr.meaningful_progress),
+                    "contributed_to_loop": bool(tr.contributed_to_loop),
+                    "senior_decision": tr.senior_decision,
+                    "created_at": format_iso(tr.created_at),
+                }
+                for tr in transfers
+            ],
+            "created_at": format_iso(e.created_at),
+            "resolved_at": format_iso(e.resolved_at),
+        })
+    return {"total": len(out), "escalations": out}
+
+
+@app.get("/api/officer/tasks/{task_id}", tags=["Department Tasks"])
+def get_department_task_detail(
+    task_id: str,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return serialize_task(db, task)
+
+
+@app.patch("/api/officer/tasks/{task_id}", tags=["Department Tasks"])
+def update_department_task(
+    task_id: str,
+    req: TaskUpdateRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+
+    now = utcnow()
+    if req.progress_notes is not None:
+        task.progress_notes = mask_pii(req.progress_notes.strip())
+    if req.meaningful_progress is not None:
+        task.has_meaningful_progress = bool(req.meaningful_progress)
+    if req.completion_remarks is not None:
+        task.completion_remarks = mask_pii(req.completion_remarks.strip())
+
+    unlocked: List[str] = []
+    status_changed_to: Optional[str] = None
+    prev_status: Optional[str] = None
+    if req.status and req.status != task.status:
+        new_st = req.status.upper()
+        if task.transfer_blocked:
+            raise HTTPException(
+                status_code=409,
+                detail="Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first.",
+            )
+        if task.status == "COMPLETED" and new_st != "COMPLETED":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reopen a COMPLETED task directly.",
+            )
+        if new_st in ("IN_PROGRESS", "COMPLETED"):
+            blockers = get_incomplete_prerequisites(db, task.task_id)
+            if blockers:
+                names = ", ".join(f"{b['task_id']} ({b['department_name']}: {b['status']})" for b in blockers)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Task {task.task_id} is BLOCKED waiting for prerequisite task(s): {names}",
+                )
+
+        prev = task.status
+        prev_status = prev
+        status_changed_to = new_st
+        task.status = new_st
+        if new_st == "IN_PROGRESS":
+            task.has_meaningful_progress = True
+        if new_st == "COMPLETED":
+            task.completed_at = now
+            task.has_meaningful_progress = True
+            unlocked = unlock_dependent_tasks(db, task.task_id, user.id, user.name)
+
+        _record_status_change(
+            db, task, prev, new_st, user.id, user.name,
+            req.reason or req.completion_remarks or f"Status updated to {new_st}.",
+        )
+
+    task.updated_at = now
+    db.commit()
+    db.refresh(task)
+
+    if status_changed_to and task.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=task.grievance_id,
+            action_type="TASK_STATUS_UPDATED",
+            confidence=1.0,
+            reasoning=f"Task {task.task_id} status changed {prev_status} -> {status_changed_to} by {user.name}.",
+            actor="HUMAN_OFFICER",
+        )
+
+    incomplete = get_incomplete_mandatory_tasks(db, task.grievance_id)
+    out = serialize_task(db, task)
+    out["unlocked_tasks"] = unlocked
+    out["grievance_eligible_for_closure"] = len(incomplete) == 0
+    out["remaining_mandatory_tasks"] = [t.task_id for t in incomplete]
+    return out
+
+
+@app.post("/api/officer/tasks/{task_id}/assign", tags=["Department Tasks"])
+def assign_department_task(
+    task_id: str,
+    req: TaskAssignRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if task.transfer_blocked:
+        raise HTTPException(
+            status_code=409,
+            detail="Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first.",
+        )
+    if task.status == "COMPLETED":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot reassign a COMPLETED task.",
+        )
+    if req.department_id:
+        try:
+            did, dname = resolve_department(db, req.department_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        task.department_id = did
+        task.department_name = dname
+    prev_owner = task.assigned_officer_name or "Unassigned"
+    task.assigned_officer_id = req.assigned_officer_id
+    task.assigned_officer_name = mask_pii(req.assigned_officer_name.strip())
+    task.updated_at = utcnow()
+    _record_status_change(
+        db, task, task.status, task.status, user.id, user.name,
+        f"Reassigned from {prev_owner} to {task.assigned_officer_name} ({task.department_name}). Reason: {req.reason}",
+    )
+    db.commit()
+    db.refresh(task)
+    if task.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=task.grievance_id,
+            action_type="TASK_REASSIGNED",
+            confidence=1.0,
+            reasoning=f"Task {task.task_id} reassigned from {prev_owner} to {task.assigned_officer_name} ({task.department_name}).",
+            actor="HUMAN_OFFICER",
+        )
+    return serialize_task(db, task)
+
+
+@app.post("/api/officer/tasks/{task_id}/transfer", tags=["Department Tasks"])
+def transfer_department_task(
+    task_id: str,
+    req: TaskTransferRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    try:
+        result = transfer_task(
+            db=db,
+            task=task,
+            to_department_id=req.to_department_id,
+            reason=req.reason,
+            actor_id=user.id,
+            actor_name=user.name,
+            to_officer_id=req.to_officer_id,
+            to_officer_name=req.to_officer_name,
+            progress_notes=req.progress_notes,
+            meaningful_progress=req.meaningful_progress,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return result
+
+
+@app.get("/api/officer/tasks/{task_id}/history", tags=["Department Tasks"])
+def get_department_task_history(
+    task_id: str,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    transfers = (
+        db.query(TaskTransferHistory)
+        .filter(TaskTransferHistory.task_id == task_id)
+        .order_by(TaskTransferHistory.id.asc())
+        .all()
+    )
+    statuses = (
+        db.query(TaskStatusHistory)
+        .filter(TaskStatusHistory.task_id == task_id)
+        .order_by(TaskStatusHistory.id.asc())
+        .all()
+    )
+    escs = (
+        db.query(TaskEscalation)
+        .filter(TaskEscalation.task_id == task_id)
+        .order_by(TaskEscalation.id.asc())
+        .all()
+    )
+    return {
+        "task": serialize_task(db, task),
+        "transfer_history": [
+            {
+                "id": tr.id,
+                "from_department_id": tr.from_department_id,
+                "from_department_name": tr.from_department_name,
+                "to_department_id": tr.to_department_id,
+                "to_department_name": tr.to_department_name,
+                "from_officer_name": tr.from_officer_name,
+                "to_officer_name": tr.to_officer_name,
+                "transferred_by_name": tr.transferred_by_name,
+                "reason": tr.reason,
+                "progress_notes": tr.progress_notes,
+                "meaningful_progress": bool(tr.meaningful_progress),
+                "contributed_to_loop": bool(tr.contributed_to_loop),
+                "senior_decision": tr.senior_decision,
+                "created_at": format_iso(tr.created_at),
+            }
+            for tr in transfers
+        ],
+        "status_history": [
+            {
+                "id": sh.id,
+                "from_status": sh.from_status,
+                "to_status": sh.to_status,
+                "changed_by_name": sh.changed_by_name,
+                "reason": sh.reason,
+                "created_at": format_iso(sh.created_at),
+            }
+            for sh in statuses
+        ],
+        "escalations": [
+            {
+                "id": e.id,
+                "reason_code": e.reason_code,
+                "reason_detail": e.reason_detail,
+                "departments_involved": e.departments_involved_json or [],
+                "transfer_count": e.transfer_count,
+                "escalation_owner_name": e.escalation_owner_name,
+                "status": e.status,
+                "resolution_decision": e.resolution_decision,
+                "assigned_department_id": e.assigned_department_id,
+                "assigned_officer_name": e.assigned_officer_name,
+                "override_reason": e.override_reason,
+                "created_at": format_iso(e.created_at),
+                "resolved_at": format_iso(e.resolved_at),
+            }
+            for e in escs
+        ],
+    }
+
+
+@app.post("/api/officer/tasks/{task_id}/dependencies", tags=["Department Tasks"])
+def add_department_task_dependency(
+    task_id: str,
+    req: TaskDependencyRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    try:
+        add_dependency(db, task, req.depends_on_task_id.strip(), user.id, user.name)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    db.commit()
+    db.refresh(task)
+    return serialize_task(db, task)
+
+
+@app.post("/api/officer/tasks/{task_id}/resolve-loop", tags=["Department Tasks"])
+def resolve_department_task_loop(
+    task_id: str,
+    req: ResolveLoopRequest,
+    user: User = Depends(require_senior_officer),
+    db: Session = Depends(get_db),
+):
+    """Senior Officer only: assign accountable owner, document override, and resume task."""
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    try:
+        updated = resolve_loop_escalation(
+            db=db,
+            task=task,
+            assigned_department_id=req.assigned_department_id,
+            assigned_officer_name=req.assigned_officer_name,
+            decision=req.decision,
+            override_reason=req.override_reason,
+            senior_user=user,
+            assigned_officer_id=req.assigned_officer_id,
+            resume_status=req.resume_status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return serialize_task(db, updated)
 
 
 # --- Extension 02: Adversarial Inputs & Security Audit Events ---
