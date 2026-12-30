@@ -904,11 +904,51 @@
           <a href="#senior-complaints" class="muted" style="font-size:.88rem;font-weight:600">View all →</a>
         </div>
         <div id="so-urgent"></div>
+      </section>
+      <section class="panel" style="margin:1rem 0">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:.4rem">
+          <h2 style="font-size:1.15rem;margin:0">Security &amp; Prompt-Injection Audit Events (Ext 02)</h2>
+          <button type="button" class="ghost off-sm-btn" id="so-sec-demo">Run Ext 02 Demo Check</button>
+        </div>
+        <div id="so-sec-demo-out" style="margin-bottom:.5rem"></div>
+        <div id="so-security-events"><p class="muted">Loading security events…</p></div>
       </section>`;
 
     renderEscalationAlert($("#so-esc-alert"), () => { location.hash = "senior-tasks"; });
     renderConnectivityBox($("#so-conn"), seniorOverviewView);
     if (window.renderPendingEvidenceBanner) window.renderPendingEvidenceBanner($("#so-ev-pending"));
+
+    const loadSoSecurity = async () => {
+      const secBox = $("#so-security-events");
+      if (!secBox) return;
+      try {
+        const se = await api.securityEvents();
+        if (!secBox.isConnected) return;
+        const evs = se.events || [];
+        secBox.innerHTML = evs.length
+          ? `<div class="pa-table-wrap"><table class="pa-table">
+              <thead><tr><th>When</th><th>Event</th><th>Outcome</th><th>Categories</th><th>Case</th><th>Reason</th></tr></thead>
+              <tbody>${evs.slice(0, 15).map(e => `<tr>
+                <td class="pa-num">${esc(date(e.created_at))}</td>
+                <td><b>${esc(e.event_type)}</b></td>
+                <td><span class="pa-chip">${esc(e.outcome)}</span></td>
+                <td>${(e.detection_categories || []).map(c => `<span class="pa-chip">${esc(c)}</span>`).join("") || "—"}</td>
+                <td><code>${esc(e.grievance_id || "—")}</code></td>
+                <td>${esc(e.reason)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>`
+          : `<p class="pa-empty">No adversarial prompt-injection attempts recorded yet.</p>`;
+      } catch (err) {
+        if (secBox.isConnected) secBox.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
+      }
+    };
+    loadSoSecurity();
+    const soSecBtn = $("#so-sec-demo");
+    if (soSecBtn) soSecBtn.onclick = () => busy(soSecBtn, async () => {
+      const res = await api.runSecurityDemo();
+      $("#so-sec-demo-out").innerHTML = `<div class="box"><strong>${esc(res.summary_message)}</strong><br><span class="muted">Detected: ${esc((res.detected_categories || []).join(", "))} · Synthetic demo only (no production data modified).</span></div>`;
+      loadSoSecurity();
+    });
 
     load($("#so-urgent"), async () => {
       const tickets = (await api.queue()).tickets || [];
