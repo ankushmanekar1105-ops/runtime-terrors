@@ -77,6 +77,7 @@ from app.database import (
     IS_SQLITE,
     InAppNotification,
     ManagerAssignment,
+    PasswordResetToken,
     PolicyImpactLog,
     PolicyRejectionLog,
     PolicySnapshot,
@@ -153,6 +154,10 @@ from app.schemas import (
     AttachmentMetadataResponse,
     AudioDraftResponse,
     AuthResponse,
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
+    ResetPasswordRequest,
     CategoryItem,
     ChatRequest,
     ChatResponse,
@@ -1141,6 +1146,77 @@ def accept_staff_invitation(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@app.get("/api/staff/invitations", tags=["Staff Management"])
+def list_staff_invitations(
+    manager: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+):
+    """Live invitations and subordinate officers for the signed-in manager."""
+    manager_role = _effective_role(manager.role)
+    target_role = _INVITE_TARGET_BY_ROLE[manager_role]
+    inv_district = manager.district or "Nanded"
+
+    inv_q = db.query(StaffInvitation).filter(StaffInvitation.target_role == target_role)
+    if manager_role == "POLICY_ADMIN":
+        inv_q = inv_q.filter(StaffInvitation.district == inv_district)
+    else:
+        inv_q = inv_q.filter(StaffInvitation.inviter_user_id == manager.id)
+    invs = inv_q.order_by(StaffInvitation.created_at.desc()).limit(100).all()
+
+    now_aware = _utc_aware(utcnow())
+    inv_items = []
+    for inv in invs:
+        eff_status = inv.status
+        if eff_status == "PENDING" and _utc_aware(inv.expires_at) and _utc_aware(inv.expires_at) < now_aware:
+            eff_status = "EXPIRED"
+        inv_items.append(
+            {
+                "invitation_id": inv.invitation_id,
+                "email": inv.contact_normalized,
+                "target_role": inv.target_role,
+                "district": inv.district,
+                "department_id": inv.department_id,
+                "taluka": inv.taluka,
+                "status": eff_status,
+                "expires_at": format_iso(inv.expires_at),
+                "accepted_at": format_iso(inv.accepted_at),
+                "accepted_user_id": inv.accepted_user_id,
+                "created_at": format_iso(inv.created_at),
+            }
+        )
+
+    if target_role == "DUTY_OFFICER":
+        off_q = db.query(User).filter(User.role.in_(["DUTY_OFFICER", "OFFICER"]))
+        if manager.department_id:
+            off_q = off_q.filter(User.department_id == manager.department_id)
+        if manager.taluka:
+            off_q = off_q.filter(func.lower(User.taluka) == manager.taluka.lower())
+    else:
+        off_q = db.query(User).filter(User.role == target_role, User.district == inv_district)
+    officers = off_q.order_by(User.id.desc()).all()
+
+    return {
+        "target_role": target_role,
+        "officers": [
+            {
+                "user_id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "role": u.role,
+                "district": u.district,
+                "department_id": u.department_id,
+                "taluka": u.taluka,
+                "is_active": bool(u.is_active),
+                "is_verified": bool(u.is_verified),
+                "mfa_enabled": bool(u.mfa_enabled),
+                "created_at": format_iso(u.created_at),
+            }
+            for u in officers
+        ],
+        "invitations": inv_items,
+    }
+
+
 @app.post("/api/staff/invitations/{invitation_id}/revoke", tags=["Staff Management"])
 def revoke_staff_invitation(
     invitation_id: str,
@@ -1566,6 +1642,193 @@ def invite_senior_officer_admin(
         email_sent=email_sent,
         email_note=email_note,
     )
+
+
+def _validate_new_secret_for_role(role: str, new_secret: str) -> str:
+    cleaned = (new_secret or "").strip()
+    if _effective_role(role) == "CITIZEN":
+        if not re.fullmatch(r"\d{4}", cleaned):
+            raise HTTPException(status_code=422, detail="Citizen PIN must be exactly 4 digits.")
+    else:
+        if len(cleaned) < 10:
+            raise HTTPException(status_code=422, detail="Password must be at least 10 characters.")
+    return cleaned
+
+
+@app.post("/api/auth/change-password", response_model=AuthResponse, tags=["Auth"])
+def change_password(
+    req: ChangePasswordRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"chgpw:ip:{_client_ip(request)}", 20)
+    _check_rate_limit(db, f"chgpw:user:{user.id}", 10)
+
+    if not verify_secret(req.current_secret.strip(), user.salt, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Current password / PIN is incorrect.")
+
+    new_secret = _validate_new_secret_for_role(user.role, req.new_secret)
+    if new_secret == req.current_secret.strip():
+        raise HTTPException(status_code=422, detail="New password / PIN must be different from the current one.")
+
+    new_salt = generate_salt()
+    user.salt = new_salt
+    user.password_hash = hash_secret(new_secret, new_salt)
+    user.session_version = int(user.session_version or 1) + 1
+
+    _record_account_audit(
+        db,
+        "PASSWORD_CHANGED",
+        actor_user_id=user.id,
+        actor_label=_effective_role(user.role),
+        target_user_id=user.id,
+        detail="User changed password/PIN and rotated session_version.",
+    )
+    db.commit()
+    db.refresh(user)
+
+    identifier_out = user.email if user.email else (user.mobile_number or "")
+    token = create_access_token(
+        user_id=user.id,
+        role=user.role,
+        identifier=identifier_out,
+        name=user.name,
+        taluka=user.taluka,
+        session_version=int(user.session_version or 1),
+        district=user.district or "Nanded",
+        department_id=user.department_id,
+    )
+    return AuthResponse(
+        access_token=token,
+        token_type="bearer",
+        role=user.role,
+        identifier=identifier_out,
+        name=user.name,
+        taluka=user.taluka,
+        district=user.district or "Nanded",
+        department_id=user.department_id,
+    )
+
+
+@app.post("/api/auth/forgot-password", response_model=ForgotPasswordResponse, tags=["Auth"])
+def forgot_password(
+    req: ForgotPasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    from urllib.parse import quote
+
+    ident = req.identifier.strip()
+    _check_rate_limit(db, f"forgot:ip:{_client_ip(request)}", 20)
+    _check_rate_limit(db, f"forgot:id:{ident.lower()}", 8)
+
+    if "@" in ident:
+        user = db.query(User).filter(func.lower(User.email) == ident.lower()).first()
+    else:
+        mobile = re.sub(r"\D", "", ident)
+        user = db.query(User).filter(User.mobile_number == mobile).first() if mobile else None
+
+    if not user or not user.is_active:
+        return ForgotPasswordResponse(
+            status="ok",
+            message="If an active account matches that email / mobile number, a reset link has been generated.",
+        )
+
+    now = utcnow()
+    # Invalidate older unused tokens for this user
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.used_at.is_(None),
+    ).update({"used_at": now})
+
+    raw_tok, tok_digest = generate_opaque_token()
+    expires_at = now + timedelta(minutes=15)
+    db.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_digest=tok_digest,
+            expires_at=expires_at,
+        )
+    )
+    _record_account_audit(
+        db,
+        "PASSWORD_RESET_REQUESTED",
+        target_user_id=user.id,
+        actor_label=_effective_role(user.role),
+        detail="Single-use password/PIN reset token issued (15 min TTL).",
+    )
+    db.commit()
+
+    base_url = _resolve_frontend_base(req.frontend_origin, request)
+    reset_url = f"{base_url}/#reset-password?token={quote(raw_tok, safe='')}"
+    email_sent, email_note = False, ""
+    if user.email:
+        subject = "Sukrut Grievance Portal — Password Reset Request"
+        body = (
+            f"Hello {user.name},\n\n"
+            f"A password reset was requested for your Sukrut account ({user.email}).\n"
+            f"Reset link (valid for 15 minutes):\n{reset_url}\n\n"
+            f"If you did not request this, you can safely ignore this message."
+        )
+        email_sent, email_note = _try_send_smtp_email(user.email, subject, body)
+
+    expose_demo_token = os.getenv("RESET_RETURN_TOKEN_FOR_DEMO", "1").strip() == "1"
+    acct_type = "CITIZEN" if _effective_role(user.role) == "CITIZEN" else "OFFICER"
+    return ForgotPasswordResponse(
+        status="ok",
+        message="Password / PIN reset token generated. It expires in 15 minutes.",
+        account_type=acct_type,
+        mfa_required=bool(user.mfa_enabled),
+        expires_at=format_iso(expires_at),
+        reset_token=raw_tok if expose_demo_token else None,
+        reset_url=reset_url if expose_demo_token else None,
+        email_sent=email_sent,
+        email_note=email_note,
+    )
+
+
+@app.post("/api/auth/reset-password", tags=["Auth"])
+def reset_password(
+    req: ResetPasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(db, f"resetpw:ip:{_client_ip(request)}", 20)
+    tok_digest = digest_token(req.token.strip())
+    rec = db.query(PasswordResetToken).filter(PasswordResetToken.token_digest == tok_digest).first()
+    now = utcnow()
+    if not rec or rec.used_at is not None or (_utc_aware(rec.expires_at) and _utc_aware(rec.expires_at) < _utc_aware(now)):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
+
+    user = db.query(User).filter(User.id == rec.user_id).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
+
+    if user.mfa_enabled:
+        if not req.totp_code or not verify_totp(user.mfa_secret or "", req.totp_code):
+            raise HTTPException(status_code=422, detail="Valid 6-digit MFA authenticator code is required for this account.")
+
+    new_secret = _validate_new_secret_for_role(user.role, req.new_secret)
+    new_salt = generate_salt()
+    user.salt = new_salt
+    user.password_hash = hash_secret(new_secret, new_salt)
+    user.session_version = int(user.session_version or 1) + 1
+    rec.used_at = now
+
+    _record_account_audit(
+        db,
+        "PASSWORD_RESET_COMPLETED",
+        actor_user_id=user.id,
+        actor_label=_effective_role(user.role),
+        target_user_id=user.id,
+        detail="User reset password/PIN via single-use token and rotated session_version.",
+    )
+    db.commit()
+    return {
+        "status": "ok",
+        "message": "Your password / PIN has been reset. You can now sign in with the new one.",
+    }
 
 
 @app.post("/api/auth/logout", tags=["Auth"])

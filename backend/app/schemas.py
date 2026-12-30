@@ -121,6 +121,37 @@ class SeniorOfficerInviteResponse(BaseModel):
     email_note: str = ""
 
 
+class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_secret: str = Field(..., min_length=1, max_length=128)
+    new_secret: str = Field(..., min_length=4, max_length=128)
+
+
+class ForgotPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identifier: str = Field(..., min_length=3, max_length=255)
+    frontend_origin: Optional[str] = Field(default=None, max_length=255)
+
+
+class ForgotPasswordResponse(BaseModel):
+    status: str = "ok"
+    message: str
+    account_type: Optional[str] = None
+    mfa_required: bool = False
+    expires_at: Optional[str] = None
+    reset_token: Optional[str] = None
+    reset_url: Optional[str] = None
+    email_sent: bool = False
+    email_note: str = ""
+
+
+class ResetPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(..., min_length=16, max_length=256)
+    new_secret: str = Field(..., min_length=4, max_length=128)
+    totp_code: Optional[str] = Field(default=None, min_length=6, max_length=6)
+
+
 # --- Citizen Draft & Submit ---
 
 class SimilarCaseSchema(BaseModel):

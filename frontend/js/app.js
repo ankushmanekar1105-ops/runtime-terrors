@@ -113,7 +113,10 @@ function home(role = "CITIZEN", signup = false) {
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
     </form>
-    ${officer ? `<p class="muted" style="margin:1rem 0 0">Have an invitation token? <a href="#accept-invite">Activate your staff account</a></p>` : `<p class="muted" style="margin:1rem 0 0">${signup ? "Already registered?" : "New here?"} <button type="button" class="link" id="swap">${signup ? "Sign in" : "Create an account"}</button></p>`}`;
+    ${officer
+      ? `<p class="muted" style="margin:1rem 0 0"><a href="#forgot-password">Forgot password?</a></p>
+         <p class="muted" style="margin:.4rem 0 0">Have an invitation token? <a href="#accept-invite">Activate your staff account</a></p>`
+      : `<p class="muted" style="margin:1rem 0 0">${signup ? "Already registered?" : "New here?"} <button type="button" class="link" id="swap">${signup ? "Sign in" : "Create an account"}</button>${signup ? "" : ` · <a href="#forgot-password">Forgot PIN?</a>`}</p>`}`;
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
   if (officer) {
     const roleEl = $("#officerRole"), deptWrap = $("#officerDepartmentWrap"), deptEl = $("#officerDepartment");
@@ -1469,11 +1472,201 @@ function acceptInviteView(token) {
   });
 }
 
+/* Password / PIN visibility toggle (auto-applied to every password input) */
+const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
+const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20"/><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/></svg>`;
+
+function attachPasswordToggles(root = document) {
+  root.querySelectorAll('input[type="password"]').forEach(input => {
+    if (input.dataset.pwReady === "1") return;
+    input.dataset.pwReady = "1";
+    const wrap = document.createElement("div");
+    wrap.className = "pw-wrap";
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pw-toggle";
+    btn.setAttribute("aria-label", "Show password");
+    btn.setAttribute("title", "Show password");
+    btn.setAttribute("aria-pressed", "false");
+    btn.innerHTML = EYE_OPEN_SVG;
+    btn.addEventListener("click", () => {
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.setAttribute("aria-pressed", String(!showing));
+      btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+      btn.setAttribute("title", showing ? "Show password" : "Hide password");
+      btn.innerHTML = showing ? EYE_OPEN_SVG : EYE_OFF_SVG;
+      input.focus();
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+if (typeof MutationObserver !== "undefined") {
+  new MutationObserver(() => attachPasswordToggles(document)).observe(document.documentElement, { childList: true, subtree: true });
+}
+
+/* Forgot & Reset Password / PIN */
+function forgotPasswordView(prefillToken = "") {
+  app.innerHTML = `<div class="off-accept-wrap">
+    <section class="panel">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <h1 style="font-size:1.75rem;margin-bottom:.25rem">Forgot / Reset Password or PIN</h1>
+        <a href="#" class="muted" style="font-size:.88rem">← Back to Sign in</a>
+      </div>
+      <p class="muted">Enter your <b>10-digit mobile number</b> (Citizen) or <b>official email</b> (Officer) to get a single-use reset token (valid for 15 minutes).</p>
+
+      <form id="forgotForm" ${prefillToken ? "hidden" : ""}>
+        <label>Mobile number (Citizen) or Official email (Officer)
+          <input name="identifier" required placeholder="e.g. 9876543210 or officer@nanded.gov.in" autocomplete="username">
+        </label>
+        <button type="submit">Generate Reset Token</button>
+      </form>
+      <div id="forgotResult" style="margin-top:1rem"></div>
+
+      <hr style="border:0;border-top:1px solid var(--line);margin:1.25rem 0">
+      <h2 style="font-size:1.15rem">Set New Password / PIN</h2>
+      <form id="resetForm">
+        <label>Reset token<input name="token" id="resetTokenInput" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled above, or paste reset token" autocomplete="off"></label>
+        <label id="resetMfaWrap" hidden>6-digit Authenticator Code (MFA, required for your account)
+          <input name="totp_code" id="resetTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" placeholder="Enter 6-digit code" autocomplete="one-time-code">
+        </label>
+        <div class="row">
+          <label>New Password / 4-digit PIN<input name="new_secret" id="resetNewSecret" type="password" required minlength="4" maxlength="128" autocomplete="new-password" placeholder="4-digit PIN (Citizen) or 10+ chars (Officer)"></label>
+          <label>Confirm New Password / PIN<input name="confirm_secret" type="password" required minlength="4" maxlength="128" autocomplete="new-password"></label>
+        </div>
+        <p class="muted" id="resetHint" style="font-size:.84rem;margin:-.3rem 0 .85rem">Citizens: exactly 4 digits. Officers / Admins: minimum 10 characters.</p>
+        <button type="submit">Reset Password / PIN</button>
+      </form>
+      <div id="resetResult" style="margin-top:1rem"></div>
+    </section>
+  </div>`;
+
+  const tokInput = $("#resetTokenInput");
+  const mfaWrap = $("#resetMfaWrap");
+  const totpInput = $("#resetTotpInput");
+
+  onSubmit($("#forgotForm"), async data => {
+    const frontendOrigin = location.origin && location.origin.startsWith("http")
+      ? `${location.origin}${location.pathname.replace(/\/index\.html$/i, "").replace(/\/$/, "")}`
+      : "";
+    const res = await api.forgotPassword({
+      identifier: String(data.identifier || "").trim(),
+      frontend_origin: frontendOrigin || undefined
+    });
+    if (res.reset_token) {
+      tokInput.value = res.reset_token;
+    }
+    const needsMfa = Boolean(res.mfa_required);
+    mfaWrap.hidden = !needsMfa;
+    totpInput.required = needsMfa;
+    $("#resetHint").textContent = res.account_type === "CITIZEN"
+      ? "Citizen account detected — enter a new 4-digit PIN."
+      : res.account_type === "OFFICER"
+        ? "Officer account detected — enter a new password (minimum 10 characters)."
+        : "Citizens: exactly 4 digits. Officers / Admins: minimum 10 characters.";
+    $("#forgotResult").innerHTML = `<div class="conn-banner ok">
+      <strong>${esc(res.message)}</strong>
+      ${res.email_note ? `<div class="muted" style="font-size:.84rem;margin-top:.25rem">${esc(res.email_note)}</div>` : ""}
+      ${res.reset_token ? `<div style="font-size:.84rem;margin-top:.4rem">The reset token has been auto-filled in the form below. Expires: ${esc(date(res.expires_at))}.</div>` : ""}
+    </div>`;
+    toast("Reset request processed.");
+  });
+
+  onSubmit($("#resetForm"), async data => {
+    if (data.new_secret !== data.confirm_secret) {
+      throw new Error("New password / PIN and confirmation do not match.");
+    }
+    const payload = {
+      token: String(data.token || "").trim(),
+      new_secret: String(data.new_secret || "").trim()
+    };
+    if (data.totp_code) payload.totp_code = String(data.totp_code).trim();
+    const res = await api.resetPassword(payload);
+    $("#resetForm").hidden = true;
+    $("#forgotForm").hidden = true;
+    $("#resetResult").innerHTML = `<div class="conn-banner ok">
+      <strong>${esc(res.message)}</strong>
+      <div style="margin-top:.65rem"><a class="off-btn-link off-sm-btn" href="#">Go to Sign in</a></div>
+    </div>`;
+    toast("Password / PIN reset successfully!");
+  });
+
+  attachPasswordToggles(app);
+}
+
+/* Authenticated Change Password / PIN */
+function changePasswordView() {
+  const u = session.user || {};
+  const isCitizen = (u.role || "") === "CITIZEN";
+  app.innerHTML = `<div class="off-accept-wrap">
+    <section class="panel">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <h1 style="font-size:1.75rem;margin-bottom:.25rem">Change ${isCitizen ? "4-digit PIN" : "Password"}</h1>
+        <a href="#${isCitizen ? "home" : (u.role === "POLICY_ADMIN" ? "policy-admin" : "officer-profile")}" class="muted" style="font-size:.88rem">← Back</a>
+      </div>
+      <p class="muted">Account: <b>${esc(u.name || "—")}</b> (<code>${esc(u.identifier || "—")}</code>). Changing your ${isCitizen ? "PIN" : "password"} signs out other devices and keeps this session active.</p>
+      <form id="changePwForm">
+        <label>Current ${isCitizen ? "4-digit PIN" : "Password"}
+          <input name="current_secret" type="password" required ${isCitizen ? 'inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits"' : ""} autocomplete="current-password">
+        </label>
+        <div class="row">
+          <label>New ${isCitizen ? "4-digit PIN" : "Password (min 10 characters)"}
+            <input name="new_secret" type="password" required ${isCitizen ? 'inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits"' : 'minlength="10"'} autocomplete="new-password">
+          </label>
+          <label>Confirm New ${isCitizen ? "4-digit PIN" : "Password"}
+            <input name="confirm_secret" type="password" required ${isCitizen ? 'inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits"' : 'minlength="10"'} autocomplete="new-password">
+          </label>
+        </div>
+        <button type="submit">Update ${isCitizen ? "PIN" : "Password"}</button>
+      </form>
+      <div id="changePwResult" style="margin-top:1rem"></div>
+    </section>
+  </div>`;
+
+  onSubmit($("#changePwForm"), async data => {
+    if (data.new_secret !== data.confirm_secret) {
+      throw new Error(`New ${isCitizen ? "PIN" : "password"} and confirmation do not match.`);
+    }
+    const res = await api.changePassword({
+      current_secret: String(data.current_secret || "").trim(),
+      new_secret: String(data.new_secret || "").trim()
+    });
+    // Keep any frontend role metadata while rotating the access token
+    session.user = { ...session.user, ...res };
+    $("#changePwForm").reset();
+    $("#changePwResult").innerHTML = `<div class="conn-banner ok">
+      <strong>${isCitizen ? "PIN" : "Password"} updated successfully!</strong>
+      Your session has been refreshed and other devices have been signed out.
+    </div>`;
+    toast(`${isCitizen ? "PIN" : "Password"} changed successfully.`);
+  });
+
+  attachPasswordToggles(app);
+}
+
 /* Routing */
 function render() {
   const user = session.user, rawHash = location.hash.slice(1);
   const [page, queryStr = ""] = rawHash.split("?");
   if (dialog.open) dialog.close();
+  if (page === "forgot-password" || page === "reset-password") {
+    $("#nav").innerHTML = user
+      ? `<a href="#">Portal Home</a><button class="ghost" id="out">Sign out</button>`
+      : `<a href="#">Sign in</a>`;
+    const outBtn = $("#out");
+    if (outBtn) outBtn.onclick = () => {
+      session.user = null;
+      if (window.syncChatbotAuth) window.syncChatbotAuth();
+      location.hash = "";
+      render();
+    };
+    if (window.syncChatbotAuth) window.syncChatbotAuth();
+    const params = new URLSearchParams(queryStr);
+    return forgotPasswordView(params.get("token") || "");
+  }
   if (page === "accept-invite") {
     $("#nav").innerHTML = user
       ? `<a href="#">Portal Home</a><button class="ghost" id="out">Sign out</button>`
@@ -1499,7 +1692,7 @@ function render() {
   }
   const roleKey = user.role === "OFFICER" ? "DUTY_OFFICER" : user.role;
   const links = roleKey === "POLICY_ADMIN"
-    ? [["policy-admin", "Policy Versions"]]
+    ? [["policy-admin", "Policy Versions"], ["change-password", "Change Password"]]
     : roleKey === "SENIOR_OFFICER"
       ? [
           ["senior-overview", "Overview"],
@@ -1525,8 +1718,10 @@ function render() {
               ["duty-tasks", "Tasks"],
               ["officer-profile", "Profile"]
             ]
-          : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"]];
-  const current = links.some(([k]) => k === page) ? page : links[0][0];
+          : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"], ["change-password", "Change PIN"]];
+  const current = page === "change-password"
+    ? "change-password"
+    : (links.some(([k]) => k === page) ? page : links[0][0]);
   $("#nav").innerHTML = links.map(([k, v]) => `<a href="#${k}" ${k === current ? 'aria-current="page"' : ""}>${v}</a>`).join("") +
     `<button class="ghost" id="out">Sign out</button>`;
   $("#out").onclick = () => {
@@ -1555,9 +1750,11 @@ function render() {
     "duty-overview": () => window.dutyOverviewView ? window.dutyOverviewView() : queueView(),
     "duty-complaints": () => window.dutyComplaintsView ? window.dutyComplaintsView() : queueView(),
     "duty-tasks": () => window.dutyTasksView ? window.dutyTasksView() : queueView(),
-    "officer-profile": () => window.officerProfileView ? window.officerProfileView() : queueView()
+    "officer-profile": () => window.officerProfileView ? window.officerProfileView() : queueView(),
+    "change-password": changePasswordView
   };
   (routes[current] || dashView)();
+  attachPasswordToggles(app);
 }
 addEventListener("online", async () => {
   if (window.SukrutOffline && session.user?.role === "CITIZEN") {

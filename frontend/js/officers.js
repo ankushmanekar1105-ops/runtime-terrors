@@ -372,26 +372,44 @@
     const inviterEmail = u.identifier || "";
 
     const savedOriginKey = "sukrut_invite_frontend_origin";
-    const defaultOrigin = `${location.origin}${location.pathname}`.replace(/\/$/, "");
-    const initialOrigin = (localStorage.getItem(savedOriginKey) || defaultOrigin).replace(/\/$/, "");
-    const isLocalHost = ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].includes(location.hostname);
+    const isFileProto = location.protocol === "file:" || location.origin === "null";
+    const defaultOrigin = isFileProto
+      ? "http://127.0.0.1:5500"
+      : `${location.origin}${location.pathname}`.replace(/\/+$/, "");
+    const storedOrigin = (localStorage.getItem(savedOriginKey) || "").trim().replace(/\/+$/, "");
+    const initialOrigin = (storedOrigin && /^https?:\/\//i.test(storedOrigin)) ? storedOrigin : defaultOrigin;
+    const isLocalHost = isFileProto || ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].includes(location.hostname);
+
+    const buildAcceptUrl = (base, tokenPart = "") => {
+      const cleaned = String(base || defaultOrigin).trim().replace(/\/+$/, "");
+      const sep = /\.html?$/i.test(cleaned) ? "" : "/";
+      return `${cleaned}${sep}#accept-invite${tokenPart ? `?token=${tokenPart}` : ""}`;
+    };
 
     const getShareOrigin = () => {
       const el = $("#inviteShareOrigin");
-      const raw = (el ? el.value : initialOrigin).trim().replace(/\/$/, "");
-      return raw || defaultOrigin;
+      const raw = (el ? el.value : initialOrigin).trim().replace(/\/+$/, "");
+      return /^https?:\/\//i.test(raw) ? raw : defaultOrigin;
     };
 
     const showShareCard = (res, record) => {
-      const activationUrl = res.activation_url || `${getShareOrigin()}/#accept-invite`;
+      const tokenMatch = String(res.activation_url || "").match(/[?&]token=([^&#]+)/);
+      const activationUrl = tokenMatch
+        ? buildAcceptUrl(getShareOrigin(), tokenMatch[1])
+        : (res.activation_url || buildAcceptUrl(getShareOrigin()));
       const waDigits = String(record.phone || "").replace(/\D/g, "");
       const waNum = waDigits.length === 10 ? "91" + waDigits : waDigits;
-      const summary = res.message_text || buildHandoffText(record, activationUrl);
+      const summary = res.message_text
+        ? res.message_text.replace(/https?:\/\/\S+#accept-invite\S*/i, activationUrl)
+        : buildHandoffText(record, activationUrl);
       const waUrl = `https://wa.me/${waNum}?text=${encodeURIComponent(summary)}`;
-      const mailUrl = res.mailto_url || `mailto:${encodeURIComponent(record.contact)}?subject=${encodeURIComponent(`Sukrut Portal — ${targetLabel} Invitation`)}&body=${encodeURIComponent(summary)}`;
-      const localWarn = /127\.0\.0\.1|localhost/.test(activationUrl)
-        ? `<div class="conn-banner" style="margin:.5rem 0"><strong>Heads up:</strong> This link uses <code>localhost / 127.0.0.1</code> — it will only open on <b>this computer</b>. To open it on a phone via WhatsApp, paste your deployed website URL (or same-Wi-Fi LAN URL) into <b>Shareable Portal URL</b> above, then click <b>Resend</b>.</div>`
-        : "";
+      const mailUrl = `mailto:${encodeURIComponent(record.contact)}?subject=${encodeURIComponent(`Sukrut Portal — ${targetLabel} Invitation`)}&body=${encodeURIComponent(summary)}`;
+      const localWarn = isFileProto
+        ? `<div class="conn-banner" style="margin:.5rem 0"><strong>Important:</strong> You opened <code>index.html</code> as a local file (<code>file://</code>). Use <b>http://127.0.0.1:5500</b> in your browser (or your deployed public URL) so activation links work properly.</div>`
+        : /127\.0\.0\.1|localhost/.test(activationUrl)
+          ? `<div class="conn-banner" style="margin:.5rem 0"><strong>Heads up:</strong> This link uses <code>localhost / 127.0.0.1</code> — it will only open on <b>this computer</b>. To open it on a phone via WhatsApp, paste your deployed website URL (or same-Wi-Fi LAN URL) into <b>Shareable Portal URL</b> above, then click <b>Resend</b>.</div>`
+          : "";
+      const openHereHref = tokenMatch ? `#accept-invite?token=${tokenMatch[1]}` : "#accept-invite";
       $("#staffInviteResult").innerHTML = `<div class="conn-banner ok">
         <strong>Invitation Ready: <code>${esc(res.invitation_id)}</code></strong>
         <p style="margin:.3rem 0 .45rem;font-size:.88rem">
@@ -407,7 +425,7 @@
           <button type="button" class="ghost off-sm-btn" id="copyLatestInv">Copy Full Message</button>
           <a class="off-btn-link off-sm-btn" href="${esc(waUrl)}" target="_blank" rel="noopener">Share on WhatsApp</a>
           <a class="off-btn-link off-sm-btn" href="${esc(mailUrl)}">Open Email app</a>
-          <a class="off-btn-link off-btn-ghost off-sm-btn" href="${esc(activationUrl)}">Open Here</a>
+          <a class="off-btn-link off-btn-ghost off-sm-btn" href="${esc(openHereHref)}">Open Here</a>
         </div>
       </div>`;
       $("#copyLatestLink").onclick = () => copyText(activationUrl, "Activation link copied.");
@@ -502,10 +520,21 @@
 
       <section class="panel" style="margin-top:1.25rem">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:.5rem">
-          <h2 style="margin:0">Issued ${esc(targetLabel)} Invitations (This Browser)</h2>
+          <h2 style="margin:0">Active ${esc(targetLabelPlural)} (Accepted)</h2>
+          <div class="row" style="gap:.5rem;align-items:center">
+            <span class="muted" id="offCountBadge" style="font-size:.86rem"></span>
+            <button type="button" class="ghost off-sm-btn" id="refreshStaffLive">Refresh</button>
+          </div>
+        </div>
+        <div id="staffActiveList"><p class="muted">Loading active ${esc(targetLabelPlural.toLowerCase())}…</p></div>
+      </section>
+
+      <section class="panel" style="margin-top:1.25rem">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:.5rem">
+          <h2 style="margin:0">Invitations Tracker (Live Status)</h2>
           <span class="muted" id="invCountBadge" style="font-size:.86rem"></span>
         </div>
-        <div id="staffInviteList"></div>
+        <div id="staffInviteList"><p class="muted">Loading invitations…</p></div>
       </section>`;
 
     let currentIdem = makeUuidV4();
@@ -521,7 +550,7 @@
       });
     }
 
-    const buildHandoffText = (rec, activationUrl = `${getShareOrigin()}/#accept-invite`) => [
+    const buildHandoffText = (rec, activationUrl = buildAcceptUrl(getShareOrigin())) => [
       `Sukrut Grievance Portal — ${roleDisplayName(rec.target_role)} Invitation`,
       `Name: ${rec.full_name}`,
       `Official Email (Login ID): ${rec.contact}`,
@@ -542,19 +571,74 @@
       `Set your password (min 10 characters) and link your 6-digit authenticator app (MFA).`
     ].filter(x => x !== null).join("\n");
 
-    const drawInvites = () => {
-      const list = readLocalInvites(inviterEmail).filter(x => x.target_role === targetRole);
-      $("#invCountBadge").textContent = `${list.length} record(s)`;
+    const drawInvites = async () => {
+      const activeBox = $("#staffActiveList");
       const box = $("#staffInviteList");
-      if (!list.length) {
-        box.innerHTML = `<p class="pa-empty">No ${esc(targetLabel.toLowerCase())} invitations created from this browser yet.</p>`;
+      const localMap = new Map(readLocalInvites(inviterEmail).filter(x => x.target_role === targetRole).map(x => [x.invitation_id, x]));
+      let serverData = null;
+      try {
+        serverData = await api.listStaffInvitations();
+      } catch (e) {
+        if (activeBox.isConnected) activeBox.innerHTML = `<p class="muted">${esc(e.message)}</p>`;
+      }
+      if (!box.isConnected) return;
+
+      // 1) Active / Accepted Officers table (live from backend DB)
+      const officers = serverData?.officers || [];
+      $("#offCountBadge").textContent = `${officers.length} officer(s)`;
+      if (activeBox.isConnected) {
+        if (!officers.length) {
+          activeBox.innerHTML = `<p class="pa-empty">No ${esc(targetLabelPlural.toLowerCase())} have accepted an invitation yet.</p>`;
+        } else {
+          activeBox.innerHTML = `<div class="pa-table-wrap"><table class="pa-table">
+            <thead><tr><th>User ID</th><th>Officer</th><th>Scope</th><th>Status</th><th>MFA</th><th>Joined</th></tr></thead>
+            <tbody>${officers.map(o => `<tr>
+              <td><code>#${esc(o.user_id)}</code></td>
+              <td><b>${esc(o.name)}</b><br><span class="muted" style="font-size:.84rem">${esc(o.email || "—")}</span></td>
+              <td>${esc(o.department_id ? getDepartmentPostLabel(o.department_id) : "All Departments")}<br><span class="muted" style="font-size:.82rem">${esc(o.taluka || "—")}, ${esc(o.district || dist)}</span></td>
+              <td><span class="pa-chip ${o.is_active ? "pa-chip-add" : "pa-chip-rem"}">${o.is_active ? "ACTIVE" : "DISABLED"}</span></td>
+              <td><span class="pa-chip ${o.mfa_enabled ? "pa-chip-std" : "pa-chip-chg"}">${o.mfa_enabled ? "MFA ON" : "MFA OFF"}</span></td>
+              <td class="pa-num">${esc(date(o.created_at))}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>`;
+        }
+      }
+
+      // 2) Live invitations merged with any extra browser metadata (designation, phone, notes)
+      const mergedList = serverData?.invitations
+        ? serverData.invitations.map(sInv => {
+            const loc = localMap.get(sInv.invitation_id) || {};
+            return {
+              ...loc,
+              invitation_id: sInv.invitation_id,
+              target_role: sInv.target_role,
+              full_name: loc.full_name || sInv.email,
+              contact: sInv.email,
+              district: sInv.district,
+              department_id: sInv.department_id,
+              taluka: sInv.taluka,
+              status: sInv.status,
+              expires_at: sInv.expires_at,
+              accepted_at: sInv.accepted_at,
+              accepted_user_id: sInv.accepted_user_id,
+              created_at: sInv.created_at || loc.created_at
+            };
+          })
+        : [...localMap.values()];
+
+      $("#invCountBadge").textContent = `${mergedList.length} record(s)`;
+      if (!mergedList.length) {
+        box.innerHTML = `<p class="pa-empty">No ${esc(targetLabel.toLowerCase())} invitations created yet.</p>`;
         return;
       }
       box.innerHTML = `<div class="pa-table-wrap"><table class="pa-table">
-        <thead><tr><th>Invitation ID</th><th>Officer Profile</th><th>Scope</th><th>Status</th><th>Expires</th><th>Actions</th></tr></thead>
-        <tbody>${list.map(rec => {
+        <thead><tr><th>Invitation ID</th><th>Officer Profile</th><th>Scope</th><th>Status</th><th>Expires / Accepted</th><th>Actions</th></tr></thead>
+        <tbody>${mergedList.map(rec => {
           const effStatus = rec.status === "PENDING" && rec.expires_at && Date.parse(rec.expires_at) < Date.now() ? "EXPIRED" : rec.status;
-          const badgeCls = effStatus === "PENDING" ? "pa-chip-chg" : effStatus === "REVOKED" || effStatus === "EXPIRED" ? "pa-chip-rem" : "pa-chip-add";
+          const badgeCls = effStatus === "ACCEPTED" ? "pa-chip-add" : effStatus === "PENDING" ? "pa-chip-chg" : "pa-chip-rem";
+          const timeInfo = effStatus === "ACCEPTED"
+            ? `<span class="LOW"><b>Accepted</b></span><br><span class="muted" style="font-size:.78rem">${esc(date(rec.accepted_at))}${rec.accepted_user_id ? ` · User #${esc(rec.accepted_user_id)}` : ""}</span>`
+            : `${esc(date(rec.expires_at))}`;
           return `<tr>
             <td><code>${esc(rec.invitation_id)}</code><br><span class="muted" style="font-size:.78rem">${esc(date(rec.created_at))}</span></td>
             <td>
@@ -566,11 +650,11 @@
             </td>
             <td>${esc(rec.department_id ? getDepartmentPostLabel(rec.department_id) : "—")}<br><span class="muted" style="font-size:.82rem">${esc(rec.taluka)}, ${esc(rec.district)}</span></td>
             <td><span class="pa-chip ${badgeCls}">${esc(effStatus)}</span></td>
-            <td class="pa-num">${esc(date(rec.expires_at))}</td>
+            <td class="pa-num">${timeInfo}</td>
             <td>
               <div class="row" style="gap:.35rem">
                 <button type="button" class="ghost off-sm-btn" data-copy-inv="${esc(rec.invitation_id)}">Copy summary</button>
-                ${rec.status === "PENDING" ? `<button type="button" class="ghost off-sm-btn" data-resend-inv="${esc(rec.invitation_id)}">Resend</button>
+                ${effStatus === "PENDING" ? `<button type="button" class="ghost off-sm-btn" data-resend-inv="${esc(rec.invitation_id)}">Resend</button>
                 <button type="button" class="ghost off-sm-btn" style="color:var(--bad)" data-revoke-inv="${esc(rec.invitation_id)}">Revoke</button>` : ""}
               </div>
             </td>
@@ -580,7 +664,7 @@
 
       box.querySelectorAll("[data-copy-inv]").forEach(btn => {
         btn.onclick = () => {
-          const rec = list.find(x => x.invitation_id === btn.dataset.copyInv);
+          const rec = mergedList.find(x => x.invitation_id === btn.dataset.copyInv);
           if (rec) copyText(buildHandoffText(rec), "Invitation summary copied.");
         };
       });
@@ -600,7 +684,7 @@
             // Re-point host if the manager configured a custom Shareable Portal URL
             const tokenMatch = res.activation_url.match(/[?&]token=([^&#]+)/);
             if (tokenMatch) {
-              res.activation_url = `${getShareOrigin()}/#accept-invite?token=${tokenMatch[1]}`;
+              res.activation_url = buildAcceptUrl(getShareOrigin(), tokenMatch[1]);
               res.message_text = buildHandoffText(rec, res.activation_url);
             }
           }
@@ -691,6 +775,9 @@
       $("#staffDisableForm").reset();
       toast(`Staff user #${res.user_id} disabled.`);
     });
+
+    const refreshLiveBtn = $("#refreshStaffLive");
+    if (refreshLiveBtn) refreshLiveBtn.onclick = () => drawInvites();
 
     drawInvites();
   }
@@ -1060,6 +1147,7 @@
             <dt>Access Scope</dt><dd>${esc(roleScopeSummary(u))}</dd>
           </dl>
           <div class="row" style="margin-top:1rem">
+            <a href="#change-password" class="off-btn-link">Change Password</a>
             <a href="#accept-invite" class="off-btn-link off-btn-ghost">Activate Another Invite</a>
             <button type="button" class="ghost" id="profileSignOut" style="color:var(--bad);border-color:#e3b3ae">Sign out</button>
           </div>
