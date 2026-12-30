@@ -41,7 +41,7 @@ from app.database import (
 logger = logging.getLogger(__name__)
 
 VALID_TASK_STATUSES = {
-    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "COMPLETED", "REJECTED", "ESCALATED"
+    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "PENDING_VERIFICATION", "COMPLETED", "REJECTED", "ESCALATED"
 }
 TERMINAL_OR_DONE = {"COMPLETED"}
 
@@ -81,10 +81,13 @@ def _record_status_change(
     actor_id: Optional[int],
     actor_name: str,
     reason: str = "",
+    event_type: str = "STATUS_CHANGED",
 ) -> None:
     db.add(
         TaskStatusHistory(
             task_id=task.task_id,
+            grievance_id=task.grievance_id,
+            event_type=event_type[:48],
             from_status=from_status,
             to_status=to_status,
             changed_by_id=actor_id,
@@ -93,6 +96,11 @@ def _record_status_change(
             created_at=utcnow(),
         )
     )
+
+
+def is_task_verified_complete(task: DepartmentTask) -> bool:
+    """Return True strictly when a task is BOTH COMPLETED and verification_status == VERIFIED."""
+    return (task.status == "COMPLETED") and ((task.verification_status or "UNVERIFIED") == "VERIFIED")
 
 
 def get_incomplete_prerequisites(db: Session, task_id: str) -> List[Dict[str, Any]]:
@@ -105,13 +113,14 @@ def get_incomplete_prerequisites(db: Session, task_id: str) -> List[Dict[str, An
     blockers: List[Dict[str, Any]] = []
     for pid in parent_ids:
         p = parent_map.get(pid)
-        if p and p.status not in TERMINAL_OR_DONE:
+        if p and not is_task_verified_complete(p):
             blockers.append({
                 "task_id": p.task_id,
                 "title": p.title,
                 "department_id": p.department_id,
                 "department_name": p.department_name,
                 "status": p.status,
+                "verification_status": p.verification_status or "UNVERIFIED",
                 "assigned_officer_name": p.assigned_officer_name,
             })
     return blockers
@@ -130,6 +139,7 @@ def get_all_prerequisites(db: Session, task_id: str) -> List[Dict[str, Any]]:
             "department_id": p.department_id,
             "department_name": p.department_name,
             "status": p.status,
+            "verification_status": p.verification_status or "UNVERIFIED",
         }
         for p in parents
     ]
@@ -181,13 +191,14 @@ def add_dependency(
     db.add(edge)
     db.flush()
 
-    if prereq.status not in TERMINAL_OR_DONE and task.status in ("PENDING", "READY"):
+    if not is_task_verified_complete(prereq) and task.status in ("PENDING", "READY"):
         prev = task.status
         task.status = "BLOCKED"
         task.updated_at = utcnow()
         _record_status_change(
             db, task, prev, "BLOCKED", actor_id, actor_name,
-            f"Blocked waiting for prerequisite {prereq.task_id} ({prereq.department_name}).",
+            f"Blocked waiting for prerequisite {prereq.task_id} ({prereq.department_name}) to be completed and verified.",
+            event_type="DEPENDENCY_BLOCKED",
         )
     return edge
 
@@ -198,9 +209,10 @@ def unlock_dependent_tasks(
     actor_id: Optional[int],
     actor_name: str,
 ) -> List[str]:
-    """Check all child tasks depending on `completed_task_id`; mark READY if all prerequisites are COMPLETED."""
+    """Check all child tasks depending on `completed_task_id`; mark READY if all prerequisites are COMPLETED and VERIFIED."""
     child_edges = db.query(TaskDependency).filter(TaskDependency.depends_on_task_id == completed_task_id).all()
     unlocked: List[str] = []
+    now = utcnow()
     for edge in child_edges:
         child = db.query(DepartmentTask).filter(DepartmentTask.task_id == edge.task_id).first()
         if not child or child.status not in ("BLOCKED", "PENDING"):
@@ -208,12 +220,39 @@ def unlock_dependent_tasks(
         remaining = get_incomplete_prerequisites(db, child.task_id)
         if not remaining:
             prev = child.status
+            prior_dl = format_iso(child.deadline) if child.deadline else "unset"
             child.status = "READY"
-            child.updated_at = utcnow()
+            child.updated_at = now
             _record_status_change(
                 db, child, prev, "READY", actor_id, actor_name,
-                f"All prerequisites completed (unlocked by {completed_task_id}).",
+                f"All prerequisites completed and verified (unlocked by {completed_task_id}).",
+                event_type="TASK_UNLOCKED",
             )
+            if child.data_scope == "PRODUCTION":
+                log_ai_action(
+                    db=db,
+                    grievance_id=child.grievance_id,
+                    action_type="TASK_UNLOCKED",
+                    confidence=1.0,
+                    reasoning=f"Task {child.task_id} automatically unlocked (BLOCKED -> READY) after verification of {completed_task_id}.",
+                    actor="AI_SYSTEM",
+                )
+            if child.relative_deadline_hours:
+                child.deadline = now + timedelta(hours=int(child.relative_deadline_hours))
+                _record_status_change(
+                    db, child, "READY", "READY", actor_id, actor_name,
+                    f"Relative SLA deadline recalculated ({child.relative_deadline_hours}h from verification; prior={prior_dl}, new={format_iso(child.deadline)}).",
+                    event_type="DEADLINE_RECALCULATED",
+                )
+                if child.data_scope == "PRODUCTION":
+                    log_ai_action(
+                        db=db,
+                        grievance_id=child.grievance_id,
+                        action_type="TASK_DEADLINE_RECALCULATED",
+                        confidence=1.0,
+                        reasoning=f"Task {child.task_id} relative deadline set to {child.relative_deadline_hours}h from verification ({format_iso(child.deadline)}; prior={prior_dl}).",
+                        actor="AI_SYSTEM",
+                    )
             unlocked.append(child.task_id)
     return unlocked
 
@@ -224,19 +263,19 @@ def get_incomplete_mandatory_tasks(db: Session, grievance_id: str) -> List[Depar
         .filter(
             DepartmentTask.grievance_id == grievance_id,
             DepartmentTask.is_mandatory == True,  # noqa: E712
-            DepartmentTask.status != "COMPLETED",
+            (DepartmentTask.status != "COMPLETED") | (DepartmentTask.verification_status != "VERIFIED"),
         )
         .all()
     )
 
 
-def _find_senior_officer(db: Session) -> Tuple[Optional[int], str]:
-    senior = (
-        db.query(User)
-        .filter(User.role == "SENIOR_OFFICER", User.is_active == True)  # noqa: E712
-        .order_by(User.id.asc())
-        .first()
-    )
+def _find_senior_officer(db: Session, district: Optional[str] = None) -> Tuple[Optional[int], str]:
+    q = db.query(User).filter(User.role == "SENIOR_OFFICER", User.is_active == True, User.is_verified == True)  # noqa: E712
+    if district:
+        matched = q.filter(User.district.ilike(district.strip())).order_by(User.id.asc()).first()
+        if matched:
+            return matched.id, matched.name
+    senior = q.order_by(User.id.asc()).first()
     if senior:
         return senior.id, senior.name
     return None, "Senior Officer (Escalation Desk)"
@@ -356,7 +395,13 @@ def transfer_task(
         for prev_row in prior_chain:
             prev_row.contributed_to_loop = True
 
-        senior_id, senior_name = _find_senior_officer(db)
+        ticket_row = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == task.grievance_id).first()
+        district = "Nanded"
+        if ticket_row and ticket_row.citizen_user_id:
+            cit_u = db.query(User).filter(User.id == ticket_row.citizen_user_id).first()
+            if cit_u and cit_u.district:
+                district = cit_u.district
+        senior_id, senior_name = _find_senior_officer(db, district=district)
         prev_status = task.status
         task.status = "ESCALATED"
         task.loop_flagged = True
@@ -372,6 +417,7 @@ def transfer_task(
         _record_status_change(
             db, task, prev_status, "ESCALATED", actor_id, actor_name,
             f"Unchanged A->B->A hand-off loop detected across {', '.join(depts_involved)} ({unchanged_count} transfers). Transfers locked; assigned to {senior_name}.",
+            event_type="HANDOFF_LOOP_DETECTED",
         )
         escalation_row = TaskEscalation(
             task_id=task.task_id,
@@ -402,6 +448,19 @@ def transfer_task(
             )
 
         if task.data_scope == "PRODUCTION":
+            parent_ticket = (
+                db.query(GrievanceTicket)
+                .filter(GrievanceTicket.grievance_id == task.grievance_id)
+                .first()
+            )
+            if parent_ticket:
+                parent_ticket.has_conflict = True
+                loop_msg = f"Hand-off loop detected on task {task.task_id} ({' -> '.join(depts_involved)})"
+                parts = [p.strip() for p in (parent_ticket.conflict_reason or "").split(";") if p.strip()]
+                if loop_msg.lower() not in {p.lower() for p in parts}:
+                    parts.append(loop_msg)
+                parent_ticket.conflict_reason = "; ".join(parts)
+                parent_ticket.updated_at = now
             log_ai_action(
                 db=db,
                 grievance_id=task.grievance_id,
@@ -419,6 +478,11 @@ def transfer_task(
         if safe_notes:
             task.progress_notes = safe_notes
         task.updated_at = now
+        _record_status_change(
+            db, task, from_did, to_did, actor_id, actor_name,
+            f"Transferred {from_did} -> {to_did} (meaningful_progress={has_prog}). Reason: {safe_reason}",
+            event_type="TASK_TRANSFERRED",
+        )
         if task.data_scope == "PRODUCTION":
             log_ai_action(
                 db=db,
@@ -488,6 +552,7 @@ def resolve_loop_escalation(
     _record_status_change(
         db, task, prev_status, target_status, senior_user.id, senior_user.name,
         f"Senior officer resolved loop & assigned {dname} ({task.assigned_officer_name}). Decision: {safe_decision}. Override: {safe_override}",
+        event_type="SENIOR_INTERVENTION",
     )
 
     open_escs = (
@@ -528,6 +593,137 @@ def resolve_loop_escalation(
     return task
 
 
+def verify_department_task(
+    db: Session,
+    task: DepartmentTask,
+    reviewer: User,
+    verified: bool = True,
+    verification_notes: str = "",
+) -> Tuple[DepartmentTask, List[str]]:
+    """
+    Concurrency-safe, authorized verification step confirming task completion and unlocking blocked dependents.
+    Enforces atomic state transition (PENDING_VERIFICATION / COMPLETED-unverified -> VERIFIED or REJECTED).
+    """
+    dialect_name = getattr(getattr(db, "bind", None), "dialect", None)
+    if getattr(dialect_name, "name", "") == "postgresql":
+        task = (
+            db.query(DepartmentTask)
+            .filter(DepartmentTask.task_id == task.task_id)
+            .with_for_update()
+            .first()
+        ) or task
+
+    if task.transfer_blocked:
+        raise RuntimeError(
+            "Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first."
+        )
+    if is_task_verified_complete(task):
+        raise RuntimeError("Task is already verified and completed.")
+    if task.submitted_for_verification_by_id and task.submitted_for_verification_by_id == reviewer.id and reviewer.role != "SENIOR_OFFICER":
+        raise PermissionError("Submitting officer cannot self-verify their own work; independent verifier required.")
+    if (task.verification_status or "UNVERIFIED") not in ("PENDING_VERIFICATION", "UNVERIFIED", "REJECTED") and task.status not in ("PENDING_VERIFICATION", "COMPLETED", "IN_PROGRESS", "READY"):
+        raise RuntimeError(f"Task cannot be verified from state {task.status}/{task.verification_status}.")
+    if not verified and not (verification_notes or "").strip():
+        raise ValueError("A rejection reason is required when rejecting task verification.")
+
+    blockers = get_incomplete_prerequisites(db, task.task_id)
+    if blockers:
+        names = ", ".join(f"{b['task_id']} ({b['department_name']}: {b['status']}/{b['verification_status']})" for b in blockers)
+        raise RuntimeError(f"Task {task.task_id} is BLOCKED waiting for prerequisite task(s): {names}")
+
+    now = utcnow()
+    prev_status = task.status
+    safe_notes = mask_pii((verification_notes or "").strip())
+    unlocked: List[str] = []
+
+    if verified:
+        # Atomic compare-and-swap prevents concurrent double-verification races
+        updated_rows = (
+            db.query(DepartmentTask)
+            .filter(
+                DepartmentTask.task_id == task.task_id,
+                DepartmentTask.verification_status != "VERIFIED",
+            )
+            .update(
+                {
+                    "status": "COMPLETED",
+                    "verification_status": "VERIFIED",
+                    "verification_reason": safe_notes or "Verified complete.",
+                    "verified_by_id": reviewer.id,
+                    "verified_by_name": reviewer.name,
+                    "verified_at": now,
+                    "completed_at": task.completed_at or now,
+                    "has_meaningful_progress": True,
+                    "completion_remarks": safe_notes or task.completion_remarks or "",
+                    "updated_at": now,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.rollback()
+            raise RuntimeError("Task is already verified and completed (concurrent update detected).")
+        db.expire(task)
+        task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task.task_id).first()
+        unlocked = unlock_dependent_tasks(db, task.task_id, reviewer.id, reviewer.name)
+        _record_status_change(
+            db, task, prev_status, "COMPLETED", reviewer.id, reviewer.name,
+            safe_notes or f"Repair verified by {reviewer.name}; marked COMPLETED & VERIFIED.",
+            event_type="VERIFICATION_APPROVED",
+        )
+        if task.data_scope == "PRODUCTION":
+            log_ai_action(
+                db=db,
+                grievance_id=task.grievance_id,
+                action_type="TASK_VERIFIED_COMPLETED",
+                confidence=1.0,
+                reasoning=f"Task {task.task_id} verified COMPLETED by {reviewer.name}. Unlocked: {unlocked or 'none'}.",
+                actor="HUMAN_OFFICER",
+            )
+    else:
+        task.status = "IN_PROGRESS"
+        task.verification_status = "REJECTED"
+        task.verification_reason = safe_notes
+        task.verified_by_id = reviewer.id
+        task.verified_by_name = reviewer.name
+        task.verified_at = now
+        task.updated_at = now
+        _record_status_change(
+            db, task, prev_status, "IN_PROGRESS", reviewer.id, reviewer.name,
+            f"Verification rejected by {reviewer.name}: {safe_notes}",
+            event_type="VERIFICATION_REJECTED",
+        )
+        if task.data_scope == "PRODUCTION":
+            log_ai_action(
+                db=db,
+                grievance_id=task.grievance_id,
+                action_type="TASK_VERIFICATION_REJECTED",
+                confidence=1.0,
+                reasoning=f"Verification rejected on {task.task_id} by {reviewer.name}: {safe_notes}",
+                actor="HUMAN_OFFICER",
+            )
+
+    db.commit()
+    db.refresh(task)
+    return task, unlocked
+
+
+def _remaining_info(dl: Optional[datetime], rel_hours: Optional[int], status: str, now: datetime) -> Tuple[Optional[int], str]:
+    if dl is None:
+        if rel_hours and status == "BLOCKED":
+            return None, f"Starts on dependency verification ({rel_hours}h SLA)"
+        return None, "Not scheduled"
+    dl_cmp = dl.replace(tzinfo=None)
+    now_cmp = now.replace(tzinfo=None)
+    diff = int((dl_cmp - now_cmp).total_seconds())
+    if status == "COMPLETED":
+        return 0, "Completed"
+    if diff < 0:
+        over = abs(diff)
+        return 0, f"Overdue by {over // 3600}h {(over % 3600) // 60}m"
+    return diff, f"{diff // 3600}h {(diff % 3600) // 60}m left"
+
+
 def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
     blockers = get_incomplete_prerequisites(db, task.task_id)
     prereqs = get_all_prerequisites(db, task.task_id)
@@ -540,11 +736,13 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
     now = utcnow()
     dl = task.deadline
     overdue = False
-    if dl is not None and task.status != "COMPLETED":
+    if dl is not None and not is_task_verified_complete(task):
         dl_cmp = dl.replace(tzinfo=None)
         now_cmp = now.replace(tzinfo=None)
         overdue = dl_cmp < now_cmp
+    rem_sec, rem_label = _remaining_info(dl, task.relative_deadline_hours, task.status, now)
 
+    is_loop = bool(task.loop_flagged or task.status == "ESCALATED")
     return {
         "task_id": task.task_id,
         "grievance_id": task.grievance_id,
@@ -558,6 +756,12 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         "priority": task.priority,
         "is_mandatory": bool(task.is_mandatory),
         "status": task.status,
+        "loop_status": "HANDOFF_LOOP_DETECTED" if is_loop else None,
+        "verification_status": task.verification_status or "UNVERIFIED",
+        "verification_reason": task.verification_reason or "",
+        "verified_by_id": task.verified_by_id,
+        "verified_by_name": task.verified_by_name,
+        "verified_at": format_iso(task.verified_at),
         "has_meaningful_progress": bool(task.has_meaningful_progress),
         "progress_notes": task.progress_notes or "",
         "transfer_blocked": bool(task.transfer_blocked),
@@ -565,6 +769,9 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         "escalation_owner_id": task.escalation_owner_id,
         "escalation_owner_name": task.escalation_owner_name,
         "deadline": format_iso(task.deadline),
+        "relative_deadline_hours": task.relative_deadline_hours,
+        "remaining_seconds": rem_sec,
+        "remaining_time_label": rem_label,
         "overdue": overdue,
         "completed_at": format_iso(task.completed_at),
         "completion_remarks": task.completion_remarks or "",
@@ -573,6 +780,189 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         "transfer_count": len(transfers),
         "created_at": format_iso(task.created_at),
         "updated_at": format_iso(task.updated_at),
+    }
+
+
+def serialize_citizen_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
+    """Citizen-safe coordination summary without exposing internal officer personal contacts."""
+    full = serialize_task(db, task)
+    if full["status"] == "COMPLETED" and full["verification_status"] == "VERIFIED":
+        progress = "Work completed and verified."
+    elif full["status"] == "COMPLETED" or full["status"] == "PENDING_VERIFICATION":
+        progress = "Repair work completed; waiting for verification."
+    elif full["verification_status"] == "REJECTED":
+        progress = "Verification returned for rework by department."
+    elif full["status"] == "BLOCKED":
+        wait_names = ", ".join(b["department_name"] for b in full["blocked_by"]) or "prerequisite task"
+        progress = f"Waiting for {wait_names} completion and verification before starting."
+    elif full["loop_status"] == "HANDOFF_LOOP_DETECTED":
+        progress = "Escalated to Senior Officer for department coordination review."
+    elif full["status"] == "IN_PROGRESS":
+        progress = "Department team is actively working on this task."
+    else:
+        progress = "Ready for department action."
+
+    return {
+        "task_id": full["task_id"],
+        "grievance_id": full["grievance_id"],
+        "title": full["title"],
+        "description": full["description"],
+        "department_id": full["department_id"],
+        "department_name": full["department_name"],
+        "assigned_officer": f"{full['department_name']} Team",
+        "priority": full["priority"],
+        "is_mandatory": full["is_mandatory"],
+        "status": full["status"],
+        "loop_status": full["loop_status"],
+        "verification_status": full["verification_status"],
+        "deadline": full["deadline"],
+        "relative_deadline_hours": full["relative_deadline_hours"],
+        "remaining_time_label": full["remaining_time_label"],
+        "completed_at": full["completed_at"],
+        "dependencies": [{"task_id": d["task_id"], "title": d["title"], "department_name": d["department_name"], "status": d["status"], "verification_status": d["verification_status"]} for d in full["dependencies"]],
+        "blocked_by": [{"task_id": b["task_id"], "department_name": b["department_name"], "status": b["status"], "verification_status": b["verification_status"]} for b in full["blocked_by"]],
+        "progress": progress,
+    }
+
+
+def seed_grv_2026_0006_demo(db: Session, reset_if_exists: bool = True) -> Dict[str, Any]:
+    """
+    Create or reset the canonical HackFusion Extension 03 demonstration grievance
+    `GRV-2026-0006` with its 3 linked departmental tasks (Task A parallel w/ Task B; Task C blocked by A).
+    """
+    gid = "GRV-2026-0006"
+    now = utcnow()
+    existing_g = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid).first()
+    cit = db.query(User).filter(User.role == "CITIZEN").order_by(User.id.asc()).first()
+
+    if existing_g and not reset_if_exists:
+        rows = db.query(DepartmentTask).filter(DepartmentTask.grievance_id == gid).order_by(DepartmentTask.task_id.asc()).all()
+        return {"grievance_id": gid, "tasks": [serialize_task(db, r) for r in rows]}
+
+    # Clean previous tasks for GRV-2026-0006 so demo reset is deterministic
+    old_tasks = db.query(DepartmentTask).filter(DepartmentTask.grievance_id == gid).all()
+    old_ids = [t.task_id for t in old_tasks]
+    if old_ids:
+        db.query(TaskDependency).filter(
+            (TaskDependency.task_id.in_(old_ids)) | (TaskDependency.depends_on_task_id.in_(old_ids))
+        ).delete(synchronize_session=False)
+        db.query(TaskTransferHistory).filter(TaskTransferHistory.task_id.in_(old_ids)).delete(synchronize_session=False)
+        db.query(TaskStatusHistory).filter(TaskStatusHistory.task_id.in_(old_ids)).delete(synchronize_session=False)
+        db.query(TaskEscalation).filter(TaskEscalation.task_id.in_(old_ids)).delete(synchronize_session=False)
+        db.query(DepartmentTask).filter(DepartmentTask.grievance_id == gid).delete(synchronize_session=False)
+        db.commit()
+
+    desc = (
+        "A major water pipeline has burst near Parvenu Nagar, causing continuous water leakage and "
+        "waterlogging. The flowing water has damaged the road surface and created potholes. "
+        "A nearby streetlight has also stopped functioning."
+    )
+    if existing_g:
+        existing_g.status = "IN_PROGRESS"
+        existing_g.priority = "HIGH"
+        existing_g.taluka = "Nanded"
+        existing_g.locality = "Parvenu Nagar, Nanded, Maharashtra"
+        existing_g.ai_summary = "Burst water pipeline causing road damage and streetlight malfunction."
+        existing_g.raw_text = desc
+        existing_g.masked_text = desc
+        if cit and not existing_g.citizen_user_id:
+            existing_g.citizen_user_id = cit.id
+            existing_g.citizen_name = cit.name
+        existing_g.updated_at = now
+    else:
+        db.add(
+            GrievanceTicket(
+                grievance_id=gid,
+                citizen_user_id=cit.id if cit else None,
+                citizen_name=cit.name if cit else "Citizen (Parvenu Nagar)",
+                citizen_contact=cit.mobile_number if cit else None,
+                language="English",
+                raw_text=desc,
+                masked_text=desc,
+                ai_summary="Burst water pipeline causing road damage and streetlight malfunction.",
+                category_id="C003",
+                department_id="D002",
+                department="Water Supply Department",
+                assigned_officer="Water Operations Cell Duty Officer",
+                taluka="Nanded",
+                locality="Parvenu Nagar, Nanded, Maharashtra",
+                priority="HIGH",
+                status="IN_PROGRESS",
+                sla_deadline=now + timedelta(hours=72),
+                policy_gate_reason="Multi-department coordination required across Water, Electricity, and Road Maintenance.",
+                suggested_sop="Coordinate burst pipeline repair in parallel with streetlight safety inspection, then restore road surface.",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    db.flush()
+
+    t_a = DepartmentTask(
+        task_id="TASK-2026-0006-A",
+        grievance_id=gid,
+        data_scope="PRODUCTION",
+        title="Water Operations Cell – Repair the burst pipeline",
+        description="Stop water leakage and verify the pipeline repair at Parvenu Nagar.",
+        department_id="D002",
+        department_name="Water Operations Cell (Water Supply Department)",
+        assigned_officer_name="Water Operations Officer",
+        priority="HIGH",
+        is_mandatory=True,
+        status="READY",
+        verification_status="UNVERIFIED",
+        deadline=now + timedelta(hours=24),
+        relative_deadline_hours=24,
+        created_at=now,
+        updated_at=now,
+    )
+    t_b = DepartmentTask(
+        task_id="TASK-2026-0006-B",
+        grievance_id=gid,
+        data_scope="PRODUCTION",
+        title="Electricity Department – Inspect and restore the damaged streetlight",
+        description="Inspect electrical safety and repair the damaged streetlight in parallel with pipeline work.",
+        department_id="D005",
+        department_name="Electricity Distribution Department",
+        assigned_officer_name="Electricity Duty Officer",
+        priority="HIGH",
+        is_mandatory=True,
+        status="READY",
+        verification_status="UNVERIFIED",
+        deadline=now + timedelta(hours=24),
+        relative_deadline_hours=24,
+        created_at=now,
+        updated_at=now,
+    )
+    t_c = DepartmentTask(
+        task_id="TASK-2026-0006-C",
+        grievance_id=gid,
+        data_scope="PRODUCTION",
+        title="Road Maintenance Department – Repair the damaged road and potholes",
+        description="Restore the damaged road surface and potholes once Water Operations pipeline repair is completed and verified.",
+        department_id="D001",
+        department_name="Road Maintenance Department (PWD)",
+        assigned_officer_name="Road Maintenance Officer",
+        priority="HIGH",
+        is_mandatory=True,
+        status="BLOCKED",
+        verification_status="UNVERIFIED",
+        deadline=None,
+        relative_deadline_hours=48,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add_all([t_a, t_b, t_c])
+    db.flush()
+    db.add(TaskDependency(task_id=t_c.task_id, depends_on_task_id=t_a.task_id, created_at=now))
+    _record_status_change(db, t_a, None, "READY", None, "SYSTEM", "Task A (Water Operations Cell) created READY (24h deadline).")
+    _record_status_change(db, t_b, None, "READY", None, "SYSTEM", "Task B (Electricity Department) created READY in parallel (24h deadline).")
+    _record_status_change(db, t_c, None, "BLOCKED", None, "SYSTEM", "Task C (Road Maintenance) BLOCKED until TASK-2026-0006-A is completed and verified (48h deadline starts on unlock).")
+    db.commit()
+
+    return {
+        "grievance_id": gid,
+        "location": "Parvenu Nagar, Nanded, Maharashtra",
+        "tasks": [serialize_task(db, t_a), serialize_task(db, t_b), serialize_task(db, t_c)],
     }
 
 
@@ -697,6 +1087,10 @@ def setup_demo_ext03(db: Session, scope: str = "BOTH") -> Dict[str, Any]:
                 progress_notes="", meaningful_progress=False,
             )
             created_ids.append("TASK-LOOP-001")
+
+        elif sc == "GRV_2026_0006":
+            res_6 = seed_grv_2026_0006_demo(db, reset_if_exists=True)
+            created_ids.extend([t["task_id"] for t in res_6["tasks"]])
 
     return {"scope": scope, "synthetic_demo": True, "created_task_ids": created_ids}
 

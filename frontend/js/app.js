@@ -400,7 +400,7 @@ function fileView() {
       <label>Area type<select name="area" required><option value="">Choose one</option><option>Urban</option><option>Rural</option></select></label>
       <label>Area or ward<input name="locality" placeholder="For example, Ward 4, near the bus stand"></label>
       <label>Your complaint<textarea name="raw_text" required></textarea></label>
-      <label>Optional photo note/attachment (saved in draft)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
+      <label>Optional photo attachment (uploaded to storage on submit)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
       <div class="draft-bar">
         <span id="draftStatus">Auto-save ready</span>
         <button type="button" class="ghost" id="saveDraftNow" style="padding:.35rem .85rem;min-height:0">Save draft</button>
@@ -426,6 +426,7 @@ function fileView() {
   const attachInput = $("#draftAttachment");
   const attachInfo = $("#draftAttachInfo");
   let draftAttachmentMeta = {};
+  let selectedAttachmentFile = null;
   let currentDraftId = activeDraftId;
   activeDraftId = null;
 
@@ -441,8 +442,9 @@ function fileView() {
     attachInput.addEventListener("change", () => {
       const f = attachInput.files?.[0];
       if (!f) return;
+      selectedAttachmentFile = f;
       draftAttachmentMeta = { name: f.name, size: f.size, type: f.type };
-      attachInfo.textContent = `Attached for draft: ${f.name} (${Math.round(f.size / 1024)} KB)`;
+      attachInfo.textContent = `Ready to upload on submit: ${f.name} (${Math.round(f.size / 1024)} KB)`;
       if (f.size <= 350 * 1024) {
         const reader = new FileReader();
         reader.onload = () => {
@@ -505,7 +507,9 @@ function fileView() {
     if (d.raw_text) form.raw_text.value = d.raw_text;
     if (d.attachment_meta?.name) {
       draftAttachmentMeta = d.attachment_meta;
-      attachInfo.textContent = `Restored attachment: ${d.attachment_meta.name}`;
+      attachInfo.textContent = d.attachment_meta.data_url
+        ? `Restored attachment: ${d.attachment_meta.name}`
+        : `Draft referenced "${d.attachment_meta.name}" — please re-select the photo file before submitting (files over 350 KB aren't cached offline).`;
     }
     draftStatus.textContent = `Resumed draft • saved ${date(d.last_saved_at)}`;
     choose("type");
@@ -589,6 +593,44 @@ function fileView() {
     });
   };
 
+  const uploadSelectedIssuePhoto = async (grievanceId) => {
+    let photoToUpload = selectedAttachmentFile || attachInput?.files?.[0] || null;
+    if (!photoToUpload && draftAttachmentMeta?.data_url) {
+      try {
+        const blob = await (await fetch(draftAttachmentMeta.data_url)).blob();
+        photoToUpload = new File(
+          [blob],
+          draftAttachmentMeta.name || "issue.jpg",
+          { type: draftAttachmentMeta.type || blob.type || "image/jpeg" }
+        );
+      } catch (e) {
+        console.warn("[Sukrut Upload] Could not restore draft photo:", e);
+      }
+    }
+    if (!photoToUpload) {
+      console.info("[Sukrut Upload] No photo attached for", grievanceId);
+      return "";
+    }
+    console.info("[Sukrut Upload] Uploading", photoToUpload.name, photoToUpload.size, "bytes for", grievanceId);
+    try {
+      const det = await api.detail(grievanceId).catch(() => null);
+      const fd = new FormData();
+      fd.append("file", photoToUpload, photoToUpload.name || "issue.jpg");
+      fd.append("purpose", "ISSUE");
+      fd.append("rev", String(det?.rev ?? 1));
+      const idem = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `issue-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const up = await api.uploadCaseImage(grievanceId, fd, idem);
+      console.info("[Sukrut Upload] Stored attachment:", up?.attachment_id, up?.scan_status);
+      if (up?.attachment_id) await api.scanAttachment(up.attachment_id);
+      return " Photo uploaded & scanned.";
+    } catch (upErr) {
+      console.error("[Sukrut Upload] Failed:", upErr);
+      return ` (Photo upload failed: ${upErr.message})`;
+    }
+  };
+
   $("#queueDirect").onclick = () => {
     if (!form.raw_text.value.trim()) return toast("Please enter your complaint first.");
     const idemKey = SukrutOffline.generateKey("idem");
@@ -620,9 +662,10 @@ function fileView() {
           draft_id: currentDraftId || undefined
         };
         const r = await api.submit(finalPayload, idemKey);
+        const photoNote = await uploadSelectedIssuePhoto(r.grievance_id);
         if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
         SukrutOffline.setLastSyncedAt(r.last_synced_at);
-        toast(`Complaint ${r.grievance_id} submitted successfully.`);
+        toast(`Complaint ${r.grievance_id} submitted successfully.${photoNote}`);
         location.hash = "mine";
       } catch (err) {
         if (isNetworkFailure(err)) {
@@ -704,15 +747,20 @@ function fileView() {
          }).join("")}</div>`
       : "";
 
+    const pendingPhoto = selectedAttachmentFile || attachInput?.files?.[0] || (draftAttachmentMeta?.data_url ? draftAttachmentMeta : null);
+    const photoPreviewHtml = pendingPhoto
+      ? `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <strong>${esc(pendingPhoto.name || "issue.jpg")}</strong> (${Math.round((pendingPhoto.size || 0) / 1024)} KB)</p>`
+      : `<p class="muted" style="font-size:.86rem">Photo to upload on submit: <em>None attached</em></p>`;
+
     $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to${plannedTasks.length >= 2 ? ` (${plannedTasks.length} departments)` : ""}<b>${esc(routedDisplay)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
       ${d.duplicate_count ? `<p class="same">${esc(d.duplicate_count)} earlier report(s) of this type in your taluka.</p>` : ""}
       <dl><dt>Category</dt><dd>${esc(categoryDisplay)}</dd>
       <dt>Policy</dt><dd>${esc(d.policy_version || "V1")}</dd>
       <dt>Priority</dt><dd class="${esc(d.priority)}">${label(d.priority)}</dd>
       <dt>Target time</dt><dd>${esc(d.estimated_sla_hours)} hours</dd></dl>
+      ${photoPreviewHtml}
       ${plannedTasksHtml}
       <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
-      ${d.similar_cases.length ? `<h3>How similar cases were resolved</h3>${d.similar_cases.slice(0, 3).map(c => `<div class="box">${esc(c.resolution_text)}<br><span class="muted">${esc(c.resolution_days)} days</span></div>`).join("")}` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
       const { duplicate_count, similar_cases, planned_tasks, policy_version, ...fields } = d;
@@ -724,13 +772,17 @@ function fileView() {
         raw_text: rawTextForApi,
         language: data.language,
         locality: `${data.area}: ${data.locality || "Not given"}`,
-        draft_id: currentDraftId || undefined
+        draft_id: currentDraftId || undefined,
+        confidence: typeof d.confidence === "number" ? d.confidence : undefined,
+        draft_source: d.draft_source || undefined,
+        secondary_category_id: d.secondary_category_id || undefined
       };
       try {
         const r = await api.submit(submitBody, submissionIdemKey);
+        const photoNote = await uploadSelectedIssuePhoto(r.grievance_id);
         if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
         SukrutOffline.setLastSyncedAt(r.last_synced_at);
-        toast(`Complaint ${r.grievance_id} submitted.`);
+        toast(`Complaint ${r.grievance_id} submitted.${photoNote}`);
         location.hash = "mine";
       } catch (err) {
         if (isNetworkFailure(err)) {
@@ -756,11 +808,28 @@ function deadline(t) {
   const hours = Math.ceil(Math.abs(left) / 36e5);
   return `<span class="muted">${left < 0 ? `Overdue by ${hours} h` : `${hours} h left`}</span><span class="sla ${left < 0 ? "late" : ""}"><i style="width:${used}%"></i></span>`;
 }
-const row = t => `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
-  <strong>${esc(t.summary)}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
-  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
+const row = t => {
+  const isStaff = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
+  const conflictBadge = isStaff && t.has_conflict
+    ? ` <span class="pa-chip pa-chip-rem" title="${esc(t.conflict_reason || "Conflict review required")}">Conflict</span>`
+    : "";
+  const assignMeta = isStaff
+    ? (t.assigned_role === "DUTY_OFFICER" && t.assigned_officer
+      ? ` · <span class="LOW">Assigned: ${esc(t.assigned_officer)}</span>`
+      : t.assigned_role === "SUPERVISOR"
+        ? ` · <span class="MEDIUM">Awaiting supervisor assignment</span>`
+        : ` · <span class="muted">Unassigned</span>`)
+    : "";
+  const reasonLine = isStaff && t.has_conflict && t.conflict_reason
+    ? `<span class="muted" style="font-size:.82rem;color:#8a2c24"><b>Reason:</b> ${esc(t.conflict_reason)}</span>`
+    : "";
+  return `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
+  <strong>${esc(t.summary)}${conflictBadge}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
+  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${assignMeta}${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
+  ${reasonLine}
   ${t.others ? `<span class="same">${t.others} other report(s) of this type in your taluka</span>` : ""}
   ${deadline(t)}</button>${session.user.role === "CITIZEN" && ["OPEN", "HUMAN_REVIEW"].includes(t.status) ? `<button type="button" class="del" data-del="${esc(t.grievance_id)}">Delete</button>` : ""}</li>`;
+};
 function drawList(box, tickets, empty, shown = 25) {
   box.innerHTML = tickets.length ? `<ul class="tickets">${tickets.slice(0, shown).map(row).join("")}</ul>${tickets.length > shown ? `<button type="button" class="ghost" data-more>Show more (${tickets.length - shown} left)</button>` : ""}` : `<p class="panel">${empty}</p>`;
   const more = $("[data-more]", box);
@@ -870,13 +939,18 @@ async function showDetail(t) {
     <dt>Policy Version</dt><dd><span id="detPolicyVer">${esc(t.policy_version || "V1")}</span></dd>
     <dt>Escalation</dt><dd id="detEscLevel">Level ${esc(t.escalation_level ?? 0)} (${esc(label(t.escalation_owner_role || "DUTY_OFFICER"))})</dd>
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
+    ${officer ? `<dt>Assigned To</dt><dd id="detAssigned">${esc(t.assigned_officer || "Unassigned")} ${t.assigned_role ? `<span class="pa-chip">${esc(t.assigned_role)}</span>` : ""}</dd>` : ""}
+    ${officer && t.has_conflict ? `<dt>Conflict</dt><dd><span class="pa-chip pa-chip-rem">Conflict</span> ${esc(t.conflict_reason || "Supervisor review required")}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
+    <div id="supervisorAssignBox"></div>
     <div id="missingFieldsBox"></div>
     <div id="linkedTasksBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
     : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
+    <h3 style="margin-top:1.5rem">Department Task Coordination</h3>
+    <div id="grievanceTasks"></div>
     <h3 style="margin-top:1.5rem">Follow-ups &amp; Reminders</h3>
     <div id="followups"></div>
     <h3 style="margin-top:1.5rem">Field Verification (Before / After Photos)</h3>
@@ -890,12 +964,42 @@ async function showDetail(t) {
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
   const history = $("#history");
   const followupsBox = $("#followups");
+  const tasksBox = $("#grievanceTasks");
   const evidenceBox = $("#evidence");
   if (evidenceBox && window.renderEvidencePanel) {
-    window.renderEvidencePanel(evidenceBox, t.grievance_id);
+    window.renderEvidencePanel(evidenceBox, t.grievance_id, () => showDetail(t));
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
+    const supAssignBox = $("#supervisorAssignBox");
+    const isReviewer = ["SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
+    if (supAssignBox && isReviewer) {
+      try {
+        const doRes = await api.supervisorDutyOfficers(session.user?.role === "SENIOR_OFFICER" ? (d.department_id || t.department_id || "") : "");
+        const officers = doRes.duty_officers || [];
+        if (officers.length) {
+          supAssignBox.innerHTML = `<form id="supAssignForm" class="ev-card" style="margin:.75rem 0">
+            <strong>Assign to Duty Officer (${esc(d.department || t.department)})</strong>
+            <div class="row" style="align-items:end;margin-top:.35rem">
+              <label style="flex:1;margin:0">Duty Officer<select name="duty_officer_user_id" required>
+                <option value="">Select duty officer…</option>
+                ${officers.map(o => `<option value="${esc(o.user_id)}" ${Number(o.user_id) === Number(d.assigned_to_user_id) ? "selected" : ""}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)</option>`).join("")}
+              </select></label>
+              <button type="submit">Assign to Duty Officer</button>
+            </div>
+          </form>`;
+          const saf = $("#supAssignForm", supAssignBox);
+          if (saf) onSubmit(saf, async fd => {
+            await api.assignTicketToDutyOfficer(t.grievance_id, fd.duty_officer_user_id);
+            saved("Complaint assigned to Duty Officer.");
+          });
+        } else {
+          supAssignBox.innerHTML = `<p class="muted" style="font-size:.86rem">No active Duty Officers found in this department yet.</p>`;
+        }
+      } catch {
+        supAssignBox.innerHTML = "";
+      }
+    }
     const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox"), ltBox = $("#linkedTasksBox");
     if (ltBox) {
       const lTasks = d.linked_tasks || [];
@@ -916,8 +1020,11 @@ async function showDetail(t) {
         ltBox.innerHTML = "";
       }
     }
+    if (tasksBox && window.renderGrievanceTasks) {
+      window.renderGrievanceTasks(tasksBox, d, officer, () => showDetail(t));
+    }
     if (pvEl) pvEl.textContent = d.policy_version || "V1";
-    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
+    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${d.human_intervention_required ? "HUMAN_INTERVENTION_REQUIRED" : label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
     if (mfBox) {
       const mList = d.missing_fields || [];
       const specs = d.missing_field_specs || {};
@@ -961,7 +1068,7 @@ async function showDetail(t) {
       const rList = d.reminders || [];
       followupsBox.innerHTML = `
         ${d.awaiting_citizen_reply ? `<div class="conn-banner"><strong>Awaiting citizen response</strong> (Reminders sent: ${esc(d.reminder_count || 0)})</div>` : ""}
-        ${d.needs_human_attention ? `<div class="conn-banner"><strong>Requires human attention:</strong> ${esc(d.escalation_reason || "Flagged for human review")}</div>` : ""}
+        ${d.needs_human_attention ? `<div class="conn-banner"><strong>${d.human_intervention_required ? "HUMAN_INTERVENTION_REQUIRED" : "Requires human attention"}:</strong> ${esc(d.escalation_reason || "Flagged for human review")}</div>` : ""}
         ${fList.length ? fList.map(f => `<div class="box"><b>${esc(f.sender_role)} (${esc(label(f.message_type))})</b> · <span class="muted">${esc(date(f.created_at))}</span><br>${esc(f.message_text)}</div>`).join("") : `<p class="muted">No follow-up messages yet.</p>`}
         ${rList.length ? `<p class="muted">Reminders sent: ${rList.map(r => `#${r.reminder_number} (${date(r.sent_at)})`).join(", ")}</p>` : ""}
         ${officer ? `<form id="followupForm" class="ev-card">

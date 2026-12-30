@@ -214,6 +214,9 @@ class GrievanceSubmitRequest(BaseModel):
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
     draft_id: Optional[str] = Field(default=None, max_length=64)
     answers: Dict[str, Any] = Field(default_factory=dict)
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    draft_source: Optional[str] = Field(default=None, max_length=64)
+    secondary_category_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class CitizenAnswersRequest(BaseModel):
@@ -274,7 +277,14 @@ class OfficerTicketItem(BaseModel):
     summary: str
     masked_text: str
     category_id: str
+    department_id: str = ""
     department: str
+    assigned_to_user_id: Optional[int] = None
+    assigned_officer: Optional[str] = None
+    assigned_role: Optional[str] = None
+    assigned_at: Optional[str] = None
+    has_conflict: bool = False
+    conflict_reason: Optional[str] = None
     taluka: str
     locality: str = "Unspecified"
     priority: str
@@ -320,6 +330,38 @@ class OfficerTicketUpdateResponse(BaseModel):
     resolution_notes: str
     updated_at: str
     rag_indexed: bool
+
+
+class SupervisorDutyOfficerItem(BaseModel):
+    user_id: int
+    name: str
+    email: Optional[str] = None
+    department_id: str
+    taluka: Optional[str] = None
+    district: str = "Nanded"
+    active_ticket_count: int = 0
+
+
+class SupervisorDutyOfficerListResponse(BaseModel):
+    department_id: Optional[str] = None
+    total: int
+    duty_officers: List[SupervisorDutyOfficerItem]
+
+
+class SupervisorAssignRequest(BaseModel):
+    duty_officer_user_id: int
+    note: str = Field(default="", max_length=500)
+
+
+class SupervisorAssignResponse(BaseModel):
+    grievance_id: str
+    department_id: str
+    assigned_to_user_id: int
+    assigned_officer: str
+    assigned_role: str
+    assigned_at: str
+    has_conflict: bool
+    conflict_reason: Optional[str] = None
 
 
 # --- Aux ---
@@ -567,11 +609,12 @@ class HotspotReviewRequest(BaseModel):
 # --- Extension 03: Department Dependencies & Hand-off Loops ---
 
 TaskStatusValue = Literal[
-    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "COMPLETED", "REJECTED", "ESCALATED"
+    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "PENDING_VERIFICATION", "COMPLETED", "REJECTED", "ESCALATED"
 ]
 
 
 class TaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     task_id: Optional[str] = Field(default=None, max_length=64)
     title: str = Field(..., min_length=2, max_length=255)
     description: str = Field(default="", max_length=2000)
@@ -581,10 +624,18 @@ class TaskCreateRequest(BaseModel):
     priority: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] = "MEDIUM"
     is_mandatory: bool = True
     deadline_hours: int = Field(default=48, ge=1, le=2400)
+    relative_deadline_hours: Optional[int] = Field(default=None, ge=1, le=2400)
     depends_on_task_ids: List[str] = Field(default_factory=list)
 
 
+class TaskVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verified: bool = True
+    verification_notes: str = Field(default="", max_length=2000)
+
+
 class TaskUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: Optional[TaskStatusValue] = None
     completion_remarks: Optional[str] = Field(default=None, max_length=2000)
     progress_notes: Optional[str] = Field(default=None, max_length=2000)
@@ -622,4 +673,4 @@ class ResolveLoopRequest(BaseModel):
 
 
 class TaskDemoRequest(BaseModel):
-    scope: Literal["DEMO_A", "DEMO_B", "BOTH"] = "BOTH"
+    scope: Literal["DEMO_A", "DEMO_B", "BOTH", "GRV_2026_0006"] = "BOTH"

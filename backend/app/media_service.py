@@ -272,10 +272,9 @@ def validate_and_inspect_image(data: bytes) -> dict:
     if len(data) > MAX_IMAGE_BYTES:
         raise MediaValidationError("Image exceeds 5 MiB limit.", 413)
 
-    danger = _detect_dangerous_payload(data)
-    if danger:
-        raise MediaValidationError(danger, 415)
-
+    # Check real raster magic bytes FIRST so legitimate PNG/JPEG/WebP photos carrying
+    # XMP/XML metadata chunks (e.g. from Windows, macOS, phones, Canva) are not
+    # falsely rejected as SVG/XML. Structural parsers still validate every chunk.
     if data[:2] == b"\xff\xd8":
         fmt = "jpeg"
         w, h, frames = _parse_jpeg(data)
@@ -286,6 +285,9 @@ def validate_and_inspect_image(data: bytes) -> dict:
         fmt = "webp"
         w, h, frames = _parse_webp(data)
     else:
+        danger = _detect_dangerous_payload(data)
+        if danger:
+            raise MediaValidationError(danger, 415)
         raise MediaValidationError("Unsupported image format. Allowed: JPEG, PNG, static WebP.", 415)
 
     if frames != 1:

@@ -946,22 +946,131 @@
     if (window.renderHotspotsPanel) window.renderHotspotsPanel($("#so-hotspots-panel"));
   };
 
+  function renderSupervisorConflictQueue(container, { title, subtitle }) {
+    container.innerHTML = `
+      <div class="row" style="justify-content:space-between;align-items:end;margin-bottom:.75rem">
+        <div>
+          <h1 style="margin-bottom:.25rem">${esc(title)}</h1>
+          <p class="muted" style="margin:0">${esc(subtitle)}</p>
+        </div>
+        <button type="button" class="ghost" id="supRefreshQueue" style="min-height:38px;padding:.35rem .9rem">Refresh</button>
+      </div>
+      <div id="sup-q-kpi"></div>
+      <section class="panel" style="margin:1rem 0">
+        <div class="row">
+          <label>Search<input id="supSearch" type="search" placeholder="ID, summary, conflict reason or locality"></label>
+          <label>Assignment<select id="supAssignFilter">
+            <option value="">All conflicted / escalated</option>
+            <option value="unassigned">Awaiting Duty Officer assignment</option>
+            <option value="assigned">Already assigned to Duty Officer</option>
+          </select></label>
+        </div>
+        <span class="muted" id="supMatchCount" style="font-size:.86rem"></span>
+      </section>
+      <div id="sup-q-list"></div>`;
+
+    const listBox = $("#sup-q-list", container);
+    const kpiBox = $("#sup-q-kpi", container);
+    const matchCount = $("#supMatchCount", container);
+    let tickets = [];
+    let dutyOfficers = [];
+
+    const drawCards = () => {
+      const q = ($("#supSearch", container)?.value || "").trim().toLowerCase();
+      const af = $("#supAssignFilter", container)?.value || "";
+      const filtered = tickets.filter(t => {
+        if (af === "unassigned" && t.assigned_role === "DUTY_OFFICER" && t.assigned_to_user_id) return false;
+        if (af === "assigned" && !(t.assigned_role === "DUTY_OFFICER" && t.assigned_to_user_id)) return false;
+        if (!q) return true;
+        return `${t.grievance_id} ${t.summary} ${t.conflict_reason || ""} ${t.locality || ""} ${t.assigned_officer || ""}`.toLowerCase().includes(q);
+      });
+      if (matchCount) matchCount.textContent = `Showing ${filtered.length} of ${tickets.length} conflicted/escalated complaint(s) in your department`;
+      if (!filtered.length) {
+        listBox.innerHTML = `<p class="panel">No conflicted complaints need supervisor action right now. Clean complaints are auto-assigned directly to Duty Officers.</p>`;
+        return;
+      }
+      listBox.innerHTML = `<div class="hs-cards">${filtered.map(t => {
+        const officerOpts = dutyOfficers.length
+          ? `<option value="">Select Duty Officer…</option>` + dutyOfficers.map(o =>
+              `<option value="${esc(o.user_id)}" ${Number(o.user_id) === Number(t.assigned_to_user_id) ? "selected" : ""}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)</option>`
+            ).join("")
+          : `<option value="">No active Duty Officers in department</option>`;
+        const assignedChip = t.assigned_role === "DUTY_OFFICER" && t.assigned_officer
+          ? `<span class="pa-chip pa-chip-add">Assigned: ${esc(t.assigned_officer)}</span>`
+          : `<span class="pa-chip pa-chip-chg">Needs Assignment</span>`;
+        return `<article class="panel" style="padding:1rem" data-sup-card="${esc(t.grievance_id)}">
+          <div class="row" style="justify-content:space-between;align-items:baseline;gap:.5rem">
+            <div>
+              <strong>${esc(t.grievance_id)}</strong> · <b>${esc(t.summary)}</b>
+              <div class="row" style="gap:.4rem;margin-top:.35rem">
+                <span class="tag ${esc(t.status)}">${label(t.status)}</span>
+                <span class="pa-chip pa-chip-rem">${esc(t.conflict_reason || "Conflict review required")}</span>
+                ${assignedChip}
+              </div>
+            </div>
+            <button type="button" class="ghost off-sm-btn" data-sup-detail="${esc(t.grievance_id)}">Open details</button>
+          </div>
+          <p class="muted" style="font-size:.86rem;margin:.45rem 0">
+            ${esc(t.department)} (${esc(t.department_id || "")}) · ${esc(t.taluka)} · <span class="${esc(t.priority)}">${label(t.priority)} priority</span> · Due ${esc(date(t.sla_deadline))}
+          </p>
+          <div class="row" style="align-items:end;gap:.5rem;margin-top:.5rem">
+            <label style="flex:1;min-width:220px;margin:0">Assign to Duty Officer (${esc(t.department_id || "Department")})
+              <select data-sup-select="${esc(t.grievance_id)}" ${dutyOfficers.length ? "" : "disabled"}>${officerOpts}</select>
+            </label>
+            <button type="button" data-sup-assign="${esc(t.grievance_id)}" ${dutyOfficers.length ? "" : "disabled"}>Assign to Duty Officer</button>
+          </div>
+        </article>`;
+      }).join("")}</div>`;
+
+      listBox.querySelectorAll("[data-sup-detail]").forEach(btn => {
+        btn.onclick = () => showDetail(tickets.find(x => x.grievance_id === btn.dataset.supDetail));
+      });
+      listBox.querySelectorAll("[data-sup-assign]").forEach(btn => {
+        btn.onclick = () => busy(btn, async () => {
+          const gid = btn.dataset.supAssign;
+          const sel = listBox.querySelector(`[data-sup-select="${gid}"]`);
+          const uid = Number(sel?.value || 0);
+          if (!uid) throw new Error("Please select a Duty Officer first.");
+          const res = await api.assignTicketToDutyOfficer(gid, uid);
+          toast(`Assigned ${gid} to ${res.assigned_officer}.`);
+          loadAll();
+        });
+      });
+    };
+
+    const loadAll = () => load(listBox, async () => {
+      const [qRes, doRes] = await Promise.all([
+        api.queue(),
+        api.supervisorDutyOfficers().catch(() => ({ duty_officers: [] }))
+      ]);
+      tickets = qRes.tickets || [];
+      dutyOfficers = doRes.duty_officers || [];
+      if (kpiBox.isConnected) kpiBox.innerHTML = renderKpiStrip(tickets);
+      drawCards();
+    });
+
+    $("#supRefreshQueue", container).onclick = loadAll;
+    $("#supSearch", container).addEventListener("input", drawCards);
+    $("#supAssignFilter", container).addEventListener("input", drawCards);
+    loadAll();
+  }
+
   /* 2) SUPERVISOR CONSOLE */
   window.supervisorOverviewView = function supervisorOverviewView() {
     const u = session.user || {};
     app.innerHTML = `
       ${renderIdentityHero(
         u,
-        "Department oversight, complaint status tracking, independent evidence review, escalations, and duty officer onboarding.",
+        "Department conflict review queue, independent evidence review, escalations, and duty officer assignment. Clean complaints go directly to Duty Officers.",
         `<a class="off-btn-link" href="#supervisor-officers">+ Invite Duty Officer</a>
-         <a class="off-btn-link off-btn-ghost" href="#supervisor-complaints">Dept Complaints</a>`
+         <a class="off-btn-link off-btn-ghost" href="#supervisor-complaints">Conflict Queue</a>`
       )}
       <div id="sup-esc-alert"></div>
       <div id="sup-kpi"></div>
       <div id="sup-ev-pending"></div>
       <div class="off-split" style="margin:1rem 0">
         <section class="panel">
-          <h2 style="font-size:1.15rem">Department Status Summary</h2>
+          <h2 style="font-size:1.15rem">Department Conflict Summary</h2>
           <div id="sup-chart"></div>
         </section>
         <div id="sup-by-locality"></div>
@@ -969,8 +1078,8 @@
       <div id="sup-conn" class="panel" style="margin:1rem 0"></div>
       <section class="panel" style="margin:1rem 0">
         <div class="row" style="justify-content:space-between;align-items:baseline;margin-bottom:.4rem">
-          <h2 style="font-size:1.15rem;margin:0">Attention Required &amp; Overdue Cases</h2>
-          <a href="#supervisor-complaints" class="muted" style="font-size:.88rem;font-weight:600">View all →</a>
+          <h2 style="font-size:1.15rem;margin:0">Department Conflict Queue</h2>
+          <a href="#supervisor-complaints" class="muted" style="font-size:.88rem;font-weight:600">Assign officers →</a>
         </div>
         <div id="sup-urgent"></div>
       </section>`;
@@ -983,20 +1092,15 @@
       const tickets = (await api.queue()).tickets || [];
       $("#sup-kpi").innerHTML = renderKpiStrip(tickets);
       $("#sup-chart").innerHTML = donut(tickets);
-      $("#sup-by-locality").innerHTML = renderBreakdownTable("Complaints by Locality / Ward", tickets, t => t.locality || "Unspecified", "No complaints in your scope yet.");
-      const urgent = tickets
-        .filter(t => !done(t) && (isOverdue(t) || t.needs_human_attention || t.status === "HUMAN_REVIEW" || ["CRITICAL", "HIGH"].includes(t.priority)))
-        .slice(0, 8);
-      drawList($("#sup-urgent"), urgent, "No urgent or overdue complaints in your department right now.");
+      $("#sup-by-locality").innerHTML = renderBreakdownTable("Conflicts by Locality / Ward", tickets, t => t.locality || "Unspecified", "No conflicted complaints in your department right now.");
+      drawList($("#sup-urgent"), tickets.slice(0, 8), "No conflicted complaints in your department right now. Clean tickets route straight to Duty Officers.");
     });
   };
 
   window.supervisorComplaintsView = function supervisorComplaintsView() {
-    renderComplaintsExplorer(app, {
-      title: "Department Complaints",
-      subtitle: "All complaints assigned to your department and taluka, with SLA alerts, citizen contact details, evidence review, and follow-up tools.",
-      showDeptFilter: false,
-      showTalukaFilter: false
+    renderSupervisorConflictQueue(app, {
+      title: "Department Conflict Queue",
+      subtitle: "Only conflicted, escalated, human-review, or unassigned complaints in your department appear here. Assign each case to a Duty Officer in your department."
     });
   };
 
@@ -1084,8 +1188,8 @@
 
   window.dutyComplaintsView = function dutyComplaintsView() {
     renderComplaintsExplorer(app, {
-      title: "My Complaint Queue",
-      subtitle: "Open any complaint to view citizen details, suggested SOP, upload field photos, send follow-ups, escalate, or mark resolved.",
+      title: "My Assigned Queue",
+      subtitle: "Complaints auto-assigned to you directly or assigned by your department supervisor, with department, status, SOP, and field evidence tools.",
       showDeptFilter: false,
       showTalukaFilter: false
     });

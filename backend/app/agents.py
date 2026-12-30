@@ -716,11 +716,22 @@ def run_intake_agent(
 # --- Stage 2: Case Memory RAG Agent ---
 
 @_safe_observe("02_Case_Memory_RAG_Agent")
-def run_rag_agent(complaint_text: str) -> Dict[str, Any]:
+def run_rag_agent(
+    complaint_text: str,
+    category_id: Optional[str] = None,
+    related_category_ids: Optional[List[str]] = None,
+    taluka: Optional[str] = None,
+) -> Dict[str, Any]:
     from app.rag_store import retrieve_similar_cases
     from app.security_guard import sanitize_retrieved_case
 
-    raw_cases = retrieve_similar_cases(complaint_text, top_k=3)
+    raw_cases = retrieve_similar_cases(
+        complaint_text,
+        top_k=3,
+        category_id=category_id,
+        related_category_ids=related_category_ids,
+        taluka=taluka,
+    )
     cases = [sanitize_retrieved_case(c) for c in raw_cases]
     tainted_count = sum(1 for c in cases if c.get("injection_tainted"))
     if cases:

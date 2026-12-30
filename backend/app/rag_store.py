@@ -10,7 +10,7 @@ import math
 import re
 import threading
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,11 @@ _STOPWORDS = {
     "has", "have", "had", "not", "been", "but", "near", "our", "your", "their",
     "there", "here", "into", "about", "after", "before", "over", "under", "very",
     "please", "issue", "problem", "reported", "area", "ward", "days", "day",
+    "in", "my", "of", "me", "to", "is", "it", "on", "at", "by", "an", "or",
+    "as", "be", "no", "so", "up", "if", "do", "we", "he", "she", "they", "them",
+    "you", "can", "will", "just", "more", "too", "much", "many", "some", "any",
+    "all", "give", "want", "need", "get", "make", "also", "even", "still", "since",
+    "only", "like",
 }
 
 _lock = threading.RLock()
@@ -30,11 +35,28 @@ _doc_vectors: List[Dict[str, float]] = []
 _doc_norms: List[float] = []
 
 
+def _stem_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 5 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
 def _tokenize(text: str) -> List[str]:
     if not text:
         return []
     tokens = _TOKEN_RE.findall(text.lower())
-    return [t for t in tokens if len(t) >= 2 and t not in _STOPWORDS]
+    out: List[str] = []
+    for t in tokens:
+        if len(t) < 2 or t in _STOPWORDS:
+            continue
+        stemmed = _stem_token(t)
+        if len(stemmed) >= 2 and stemmed not in _STOPWORDS:
+            out.append(stemmed)
+    return out
 
 
 def _normalize_case(case: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -72,7 +94,7 @@ def _rebuild_index_locked() -> None:
     doc_tokens: List[List[str]] = []
     df: Counter[str] = Counter()
     for c in _cases:
-        combined = f"{c['complaint_text']} {c['category_id']} {c['taluka']}"
+        combined = c["complaint_text"]
         toks = _tokenize(combined)
         doc_tokens.append(toks)
         for tok in set(toks):
@@ -157,11 +179,30 @@ def persist_and_index_rag_case(db, case: Dict[str, Any]) -> bool:
         return False
 
 
-def retrieve_similar_cases(query_text: str, top_k: int = 3) -> List[Dict[str, Any]]:
-    """Return top-k cosine-similar precedents (similarity > 0.05, capped at 0.99)."""
+def retrieve_similar_cases(
+    query_text: str,
+    top_k: int = 3,
+    category_id: Optional[str] = None,
+    related_category_ids: Optional[Sequence[str]] = None,
+    taluka: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Return top-k cosine-similar precedents scoped to the target (and genuinely related) categories.
+
+    When `category_id` is provided, unrelated categories (e.g., Welfare vs Roads) are strictly excluded.
+    Same-taluka precedents receive a bounded ranking boost.
+    """
     toks = _tokenize(query_text or "")
     if not toks:
         return []
+
+    target_cat = (category_id or "").strip().upper()
+    related_cats = {
+        str(c).strip().upper()
+        for c in (related_category_ids or [])
+        if str(c).strip()
+    } - ({target_cat} if target_cat else set())
+    target_taluka = (taluka or "").strip().lower()
 
     with _lock:
         if not _cases:
@@ -181,22 +222,48 @@ def retrieve_similar_cases(query_text: str, top_k: int = 3) -> List[Dict[str, An
             return []
         q_norm = math.sqrt(q_sq)
 
-        scored: List[tuple[float, int]] = []
+        primary_scored: List[tuple[float, float, int]] = []
+        related_scored: List[tuple[float, float, int]] = []
+        unfiltered_scored: List[tuple[float, float, int]] = []
+
         for idx, (d_vec, d_norm) in enumerate(zip(_doc_vectors, _doc_norms)):
             if d_norm <= 0.0:
                 continue
-            # Iterate over the smaller dict for speed.
+            case_cat = str(_cases[idx].get("category_id") or "").strip().upper()
+            if target_cat and case_cat != target_cat and case_cat not in related_cats:
+                continue
+
             if len(q_vec) <= len(d_vec):
                 dot = sum(w * d_vec.get(tok, 0.0) for tok, w in q_vec.items())
             else:
                 dot = sum(w * q_vec.get(tok, 0.0) for tok, w in d_vec.items())
             sim = dot / (q_norm * d_norm)
-            if sim > 0.05:
-                scored.append((sim, idx))
+            if sim <= 0.05:
+                continue
 
-        scored.sort(key=lambda pair: pair[0], reverse=True)
+            taluka_boost = 0.25 if (target_taluka and str(_cases[idx].get("taluka") or "").strip().lower() == target_taluka) else 0.0
+            rank_score = min(sim + taluka_boost, 0.99)
+            entry = (rank_score, sim, idx)
+            if not target_cat:
+                unfiltered_scored.append(entry)
+            elif case_cat == target_cat:
+                primary_scored.append(entry)
+            else:
+                related_scored.append(entry)
+
+        limit = max(1, top_k)
+        if target_cat:
+            primary_scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            chosen = primary_scored[:limit]
+            if len(chosen) < limit and related_scored:
+                related_scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+                chosen.extend(related_scored[: limit - len(chosen)])
+        else:
+            unfiltered_scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            chosen = unfiltered_scored[:limit]
+
         results: List[Dict[str, Any]] = []
-        for sim, idx in scored[: max(1, top_k)]:
+        for _rank, sim, idx in chosen:
             c = _cases[idx]
             results.append(
                 {

@@ -35,7 +35,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response as RawResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -120,14 +120,25 @@ from app.task_service import (
     get_incomplete_mandatory_tasks,
     get_incomplete_prerequisites,
     get_loop_threshold,
+    is_task_verified_complete,
     resolve_department,
     resolve_loop_escalation,
+    seed_grv_2026_0006_demo,
+    serialize_citizen_task,
     serialize_task,
     setup_demo_ext03,
     transfer_task,
     unlock_dependent_tasks,
+    verify_department_task,
 )
 from app.evidence_verifier import AI_DISCLAIMER, verify_attachment_pair
+from app.routing_service import (
+    assign_ticket_on_submit,
+    departments_match,
+    flag_ticket_conflict,
+    list_active_department_duty_officers,
+    supervisor_assign_ticket,
+)
 from app.manage import sync_hf_principal_if_present
 from app.media_service import (
     MAX_IMAGE_BYTES,
@@ -146,6 +157,7 @@ from app.security_guard import (
     detect_adversarial_intent,
     record_security_event,
     run_ext02_demo_check,
+    strip_adversarial_clauses,
 )
 from app.rag_store import index_historical_grievances, persist_and_index_rag_case
 from app.schemas import (
@@ -201,6 +213,10 @@ from app.schemas import (
     StaffDisableRequest,
     StaffInvitationRequest,
     StaffInvitationResponse,
+    SupervisorAssignRequest,
+    SupervisorAssignResponse,
+    SupervisorDutyOfficerItem,
+    SupervisorDutyOfficerListResponse,
     SweepRequest,
     TaskAssignRequest,
     TaskCreateRequest,
@@ -208,6 +224,7 @@ from app.schemas import (
     TaskDependencyRequest,
     TaskTransferRequest,
     TaskUpdateRequest,
+    TaskVerifyRequest,
     WebhookLogItem,
 )
 from app.security import (
@@ -437,17 +454,45 @@ def _record_account_audit(
     )
 
 
-def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket) -> bool:
+def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket, db: Optional[Session] = None) -> bool:
     role = _effective_role(user.role)
     if role == "SENIOR_OFFICER":
+        return True
+    if role == "DUTY_OFFICER" and ticket.assigned_to_user_id is not None and ticket.assigned_to_user_id == user.id:
         return True
     if role in ("DUTY_OFFICER", "SUPERVISOR"):
         if user.taluka and ticket.taluka and user.taluka.lower() != ticket.taluka.lower():
             return False
-        if user.department_id and ticket.department_id and user.department_id != ticket.department_id:
+        if user.department_id and ticket.department_id and not departments_match(user.department_id, ticket.department_id):
+            if db is not None:
+                has_linked = (
+                    db.query(DepartmentTask.task_id)
+                    .filter(
+                        DepartmentTask.grievance_id == ticket.grievance_id,
+                        DepartmentTask.department_id == user.department_id,
+                    )
+                    .first()
+                    is not None
+                )
+                if has_linked:
+                    return True
             return False
         return True
     return False
+
+
+def _assert_task_department_access(user: User, task: DepartmentTask) -> None:
+    """Enforce department task ownership: Senior Officers can intervene across depts; dept officers own their dept."""
+    eff = _effective_role(user.role)
+    if eff == "SENIOR_OFFICER":
+        return
+    if user.role == "OFFICER" and not user.department_id:
+        return
+    if user.department_id and task.department_id != user.department_id:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only officers assigned to {task.department_name} ({task.department_id}) or a Senior Officer can modify this task.",
+        )
 
 
 def _utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
@@ -636,7 +681,14 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         summary=t.ai_summary or "",
         masked_text=t.masked_text or "",
         category_id=t.category_id or "",
+        department_id=t.department_id or "",
         department=t.department or "",
+        assigned_to_user_id=t.assigned_to_user_id,
+        assigned_officer=t.assigned_officer,
+        assigned_role=t.assigned_role,
+        assigned_at=format_iso(t.assigned_at),
+        has_conflict=bool(t.has_conflict),
+        conflict_reason=t.conflict_reason,
         taluka=t.taluka or "",
         locality=t.locality or "Unspecified",
         priority=t.priority or "MEDIUM",
@@ -1373,23 +1425,33 @@ def disable_staff_account(
 
     # Reassign open tickets assigned to departing user (never orphan work!).
     replacement_label = "Senior Escalation Queue"
+    replacement_uid = None
+    replacement_role = "SENIOR_OFFICER"
     if req.reassign_to_user_id is not None:
         rep = db.query(User).filter(User.id == req.reassign_to_user_id, User.is_active == True).first()  # noqa: E712
         if not rep or _effective_role(rep.role) not in _STAFF_ROLES:
             raise HTTPException(status_code=400, detail="Invalid replacement staff account.")
         replacement_label = rep.email or rep.name
-    if target.name or target.email:
-        open_tickets = (
-            db.query(GrievanceTicket)
-            .filter(
-                GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
-                GrievanceTicket.assigned_officer.in_([x for x in (target.email, target.name) if x]),
-            )
-            .all()
+        replacement_uid = rep.id
+        replacement_role = _effective_role(rep.role)
+    match_clauses = [GrievanceTicket.assigned_to_user_id == target.id]
+    text_labels = [x for x in (target.email, target.name) if x]
+    if text_labels:
+        match_clauses.append(GrievanceTicket.assigned_officer.in_(text_labels))
+    open_tickets = (
+        db.query(GrievanceTicket)
+        .filter(
+            GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
+            or_(*match_clauses),
         )
-        for tk in open_tickets:
-            tk.assigned_officer = replacement_label
-            tk.updated_at = now
+        .all()
+    )
+    for tk in open_tickets:
+        tk.assigned_officer = replacement_label
+        tk.assigned_to_user_id = replacement_uid
+        tk.assigned_role = replacement_role
+        tk.assigned_at = now
+        tk.updated_at = now
 
     _record_account_audit(
         db,
@@ -1864,8 +1926,22 @@ def list_categories(user: User = Depends(get_current_user), db: Session = Depend
 def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) -> GrievanceDraftResponse:
     cat_by_id = {c.category_id: c for c in categories}
     category = cat_by_id.get(intake["category_id"]) or categories[0]
-    rag_query = f"{intake['masked_text']} {intake.get('english_summary', '')}".strip()
-    rag_out = run_rag_agent(rag_query)
+    related_category_ids = [
+        c.category_id
+        for c in categories
+        if c.department_id == category.department_id and c.category_id != category.category_id
+    ]
+    if intake.get("secondary_category_id") and intake["secondary_category_id"] not in related_category_ids:
+        related_category_ids.append(intake["secondary_category_id"])
+    clean_query = strip_adversarial_clauses(f"{intake['masked_text']} {intake.get('english_summary', '')}").strip()
+    rag_query = clean_query or f"{intake['masked_text']} {intake.get('english_summary', '')}".strip()
+    is_generic_fallback = category.category_id == "C028"
+    rag_out = run_rag_agent(
+        rag_query,
+        category_id=None if is_generic_fallback else category.category_id,
+        related_category_ids=[] if is_generic_fallback else related_category_ids,
+        taluka=intake.get("taluka"),
+    )
     if rag_out.get("tainted_cases_neutralized"):
         record_security_event(
             db=db,
@@ -2218,6 +2294,7 @@ def submit_grievance(
         taluka=req.taluka.strip(),
         locality=(req.locality or "Unspecified").strip() or "Unspecified",
         priority=req_pri,
+        confidence=float(req.confidence) if req.confidence is not None else 0.0,
         status=initial_status,
         policy_gate_reason="Mandatory human review (sensitive/protected category)" if is_protected else "Routed via AI draft confirmation",
         suggested_sop=req.suggested_sop or "",
@@ -2315,6 +2392,19 @@ def submit_grievance(
         )
 
     linked_tasks = auto_create_multi_dept_tasks(db, ticket)
+    assign_ticket_on_submit(
+        db=db,
+        ticket=ticket,
+        linked_tasks=linked_tasks,
+        confidence=req.confidence,
+        draft_source=req.draft_source,
+        secondary_category_id=req.secondary_category_id,
+        is_protected=is_protected,
+        missing_owner=(not bool(ticket.department_id)),
+        now=now,
+    )
+    db.commit()
+    db.refresh(ticket)
     submit_msg = "Grievance submitted and routed successfully."
     if linked_tasks:
         dept_names = ", ".join(t.department_name for t in linked_tasks)
@@ -2504,6 +2594,82 @@ def delete_guest_draft(client_token: str, draft_id: str, db: Session = Depends(g
     return {"deleted": True, "draft_id": draft_id}
 
 
+@app.get("/api/grievances/similar", tags=["Grievances"])
+def similar_grievance_counts(
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Return count of other grievances sharing the same incident cluster for each of the citizen's tickets."""
+    my_tickets = (
+        db.query(GrievanceTicket.grievance_id, GrievanceTicket.incident_cluster_id)
+        .filter(GrievanceTicket.citizen_user_id == user.id)
+        .all()
+    )
+    cluster_ids = sorted({cid for _, cid in my_tickets if cid})
+    if not cluster_ids:
+        return {}
+    rows = (
+        db.query(GrievanceTicket.incident_cluster_id, func.count(GrievanceTicket.grievance_id))
+        .filter(GrievanceTicket.incident_cluster_id.in_(cluster_ids))
+        .group_by(GrievanceTicket.incident_cluster_id)
+        .all()
+    )
+    counts = {cid: int(cnt) for cid, cnt in rows}
+    result: Dict[str, int] = {}
+    for gid, cid in my_tickets:
+        if cid and counts.get(cid, 0) > 1:
+            result[gid] = counts[cid] - 1
+    return result
+
+
+@app.delete("/api/grievances/{grievance_id}", tags=["Grievances"])
+def delete_citizen_grievance(
+    grievance_id: str,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Allow a citizen to delete their own open/waiting grievance and clean up linked records & objects."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket or ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.status in ("RESOLVED", "AUTO_RESOLVED", "CLOSED"):
+        raise HTTPException(status_code=409, detail="Resolved or closed grievances cannot be deleted.")
+
+    # Collect object keys before deleting DB rows
+    atts = db.query(Attachment).filter(Attachment.grievance_id == grievance_id).all()
+    obj_keys = [k for a in atts for k in (a.object_key, a.preview_object_key) if k]
+
+    # Clean up linked child records cleanly
+    ev_ids = [r[0] for r in db.query(EvidenceSubmission.evidence_id).filter(EvidenceSubmission.grievance_id == grievance_id).all()]
+    if ev_ids:
+        db.query(EvidenceReviewHistory).filter(EvidenceReviewHistory.evidence_id.in_(ev_ids)).delete(synchronize_session=False)
+    db.query(EvidenceSubmission).filter(EvidenceSubmission.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(Attachment).filter(Attachment.grievance_id == grievance_id).delete(synchronize_session=False)
+
+    t_ids = [r[0] for r in db.query(DepartmentTask.task_id).filter(DepartmentTask.grievance_id == grievance_id).all()]
+    if t_ids:
+        db.query(TaskDependency).filter((TaskDependency.task_id.in_(t_ids)) | (TaskDependency.depends_on_task_id.in_(t_ids))).delete(synchronize_session=False)
+        db.query(TaskStatusHistory).filter(TaskStatusHistory.task_id.in_(t_ids)).delete(synchronize_session=False)
+        db.query(TaskTransferHistory).filter(TaskTransferHistory.task_id.in_(t_ids)).delete(synchronize_session=False)
+        db.query(TaskEscalation).filter(TaskEscalation.task_id.in_(t_ids)).delete(synchronize_session=False)
+    db.query(DepartmentTask).filter(DepartmentTask.grievance_id == grievance_id).delete(synchronize_session=False)
+
+    db.query(FollowUpMessage).filter(FollowUpMessage.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(AuditLog).filter(AuditLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(WebhookLog).filter(WebhookLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(PolicyImpactLog).filter(PolicyImpactLog.grievance_id == grievance_id).delete(synchronize_session=False)
+    db.query(CitizenDraft).filter(CitizenDraft.submitted_grievance_id == grievance_id).update(
+        {"submitted_grievance_id": None}, synchronize_session=False
+    )
+    db.delete(ticket)
+    db.commit()
+
+    for key in obj_keys:
+        delete_private_object(key)
+
+    return {"deleted": True, "grievance_id": grievance_id}
+
+
 @app.get("/api/grievances/{grievance_id}", tags=["Grievances"])
 def get_grievance_detail(
     grievance_id: str,
@@ -2558,7 +2724,7 @@ def get_grievance_detail(
         raise HTTPException(status_code=404, detail="Grievance not found.")
     eff_role = _effective_role(user.role)
     if eff_role in _STAFF_ROLES:
-        if not _ticket_in_staff_scope(user, ticket):
+        if not _ticket_in_staff_scope(user, ticket, db=db):
             raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
     elif ticket.citizen_user_id != user.id:
         raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
@@ -2603,12 +2769,18 @@ def get_grievance_detail(
             if fk in active_tables[1]:
                 field_specs[fk] = active_tables[1][fk]
 
-    linked_task_rows = (
+    dept_task_rows = (
         db.query(DepartmentTask)
         .filter(DepartmentTask.grievance_id == ticket.grievance_id)
-        .order_by(DepartmentTask.created_at.asc())
+        .order_by(DepartmentTask.created_at.asc(), DepartmentTask.task_id.asc())
         .all()
     )
+    linked_task_rows = dept_task_rows
+    incomplete_mandatory = [t.task_id for t in dept_task_rows if t.is_mandatory and not is_task_verified_complete(t)]
+    serialized_dept_tasks = [
+        serialize_task(db, t) if _effective_role(user.role) in _STAFF_ROLES else serialize_citizen_task(db, t)
+        for t in dept_task_rows
+    ]
 
     return {
         "grievance_id": ticket.grievance_id,
@@ -2618,7 +2790,14 @@ def get_grievance_detail(
         "summary": ticket.ai_summary or "",
         "masked_text": ticket.masked_text or "",
         "category_id": ticket.category_id,
+        "department_id": ticket.department_id or "",
         "department": ticket.department,
+        "assigned_to_user_id": ticket.assigned_to_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
+        "assigned_officer": ticket.assigned_officer if _effective_role(user.role) in _STAFF_ROLES else None,
+        "assigned_role": ticket.assigned_role,
+        "assigned_at": format_iso(ticket.assigned_at),
+        "has_conflict": bool(ticket.has_conflict) if _effective_role(user.role) in _STAFF_ROLES else False,
+        "conflict_reason": ticket.conflict_reason if _effective_role(user.role) in _STAFF_ROLES else None,
         "taluka": ticket.taluka,
         "locality": ticket.locality or "Unspecified",
         "priority": ticket.priority,
@@ -2631,6 +2810,10 @@ def get_grievance_detail(
         "repair_cycle": int(ticket.repair_cycle or 1),
         "escalation_level": int(ticket.escalation_level or 0),
         "escalation_owner_role": ticket.escalation_owner_role or "DUTY_OFFICER",
+        "human_intervention_required": (
+            (ticket.escalation_owner_role == "HUMAN_INTERVENTION")
+            or int(ticket.escalation_level or 0) >= 3
+        ),
         "prior_sla_deadline": format_iso(ticket.prior_sla_deadline),
         "suggested_sop": ticket.suggested_sop or "",
         "policy_gate_reason": ticket.policy_gate_reason,
@@ -2650,6 +2833,9 @@ def get_grievance_detail(
         "last_synced_at": format_iso(ticket.last_synced_at or ticket.created_at),
         "created_at": format_iso(ticket.created_at),
         "updated_at": format_iso(ticket.updated_at),
+        "department_tasks": serialized_dept_tasks,
+        "mandatory_tasks_remaining": incomplete_mandatory,
+        "grievance_eligible_for_closure": len(incomplete_mandatory) == 0,
         "follow_ups": [
             {
                 "id": f.id,
@@ -2762,16 +2948,25 @@ def submit_missing_policy_answers(
         reasoning=f"Citizen supplied {len(req.answers)} policy field answer(s) for {vid or ticket.policy_version}; remaining missing={ev['missing']}.",
         actor="CITIZEN_PORTAL",
     )
-    linked_task_rows = (
+    dept_task_rows = (
         db.query(DepartmentTask)
         .filter(DepartmentTask.grievance_id == ticket.grievance_id)
-        .order_by(DepartmentTask.created_at.asc())
+        .order_by(DepartmentTask.created_at.asc(), DepartmentTask.task_id.asc())
         .all()
     )
+    linked_task_rows = dept_task_rows
+    incomplete_mandatory = [t.task_id for t in dept_task_rows if t.is_mandatory and not is_task_verified_complete(t)]
+    serialized_dept_tasks = [
+        serialize_task(db, t) if _effective_role(user.role) in _STAFF_ROLES else serialize_citizen_task(db, t)
+        for t in dept_task_rows
+    ]
 
     return {
         "grievance_id": ticket.grievance_id,
         "linked_tasks": [serialize_task(db, lt) for lt in linked_task_rows],
+        "department_tasks": serialized_dept_tasks,
+        "mandatory_tasks_remaining": incomplete_mandatory,
+        "grievance_eligible_for_closure": len(incomplete_mandatory) == 0,
         "policy_version": ticket.policy_version or vid or "V1",
         "missing_fields": list(ticket.missing_fields_json or []),
         "answers": dict(ticket.answers_json or {}),
@@ -2818,6 +3013,14 @@ def dispute_grievance(
     )
     ticket.policy_gate_reason = f"Disputed: {safe_reason}"
     ticket.updated_at = now
+    flag_ticket_conflict(
+        db=db,
+        ticket=ticket,
+        reason=f"Citizen disputed resolution: {safe_reason}",
+        actor=actor_label,
+        route_to_supervisor=True,
+        now=now,
+    )
     db.commit()
     db.refresh(ticket)
 
@@ -3134,6 +3337,14 @@ def upload_case_image(
         db.rollback()
         delete_private_object(obj_key)
         raise HTTPException(status_code=503, detail="Failed to record attachment metadata; upload rolled back.")
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="ATTACHMENT_UPLOADED",
+        confidence=1.0,
+        reasoning=f"Uploaded {att.purpose} photograph {att.attachment_id} ({att.width}x{att.height}, {att.validated_mime}); quarantined pending scan. Photo upload alone does not resolve the grievance.",
+        actor="CITIZEN_PORTAL" if eff_role == "CITIZEN" else "HUMAN_OFFICER",
+    )
     return AttachmentAcceptedResponse(
         attachment_id=att.attachment_id,
         purpose=att.purpose,
@@ -3199,6 +3410,17 @@ def scan_attachment(
         raise HTTPException(status_code=404, detail="Attachment not found.")
     scan_and_sanitize_attachment(db, attachment_id)
     db.refresh(att)
+    if att.grievance_id:
+        has_time = att.captured_at is not None
+        has_gps = att.restricted_lat is not None and att.restricted_lon is not None
+        log_ai_action(
+            db=db,
+            grievance_id=att.grievance_id,
+            action_type="ATTACHMENT_SCANNED",
+            confidence=1.0,
+            reasoning=f"Scanned {att.purpose} attachment {att.attachment_id}: status={att.scan_status}, exif_time={'present' if has_time else 'missing'}, exif_gps={'present' if has_gps else 'missing'}.",
+            actor="SYSTEM_SCANNER",
+        )
     return _to_attachment_meta(att)
 
 
@@ -3253,6 +3475,12 @@ def list_grievance_evidence(
                 "metadata_status": {
                     "has_capture_time": a.captured_at is not None,
                     "has_gps": a.restricted_lat is not None and a.restricted_lon is not None,
+                    "timestamp_status": "EXIF_UNVERIFIED" if a.captured_at is not None else "MISSING",
+                    "gps_status": "EXIF_UNVERIFIED" if (a.restricted_lat is not None and a.restricted_lon is not None) else "MISSING",
+                    "missing_metadata_reasons": [
+                        *(["Capture timestamp absent in uploaded file EXIF (never fabricated; treated as uncertain, not fraud)."] if a.captured_at is None else []),
+                        *(["GPS coordinates absent in uploaded file EXIF (never fabricated; treated as uncertain, not fraud)."] if (a.restricted_lat is None or a.restricted_lon is None) else []),
+                    ],
                     "note": "EXIF hints are unverified metadata, never definitive proof of location or time.",
                 },
             }
@@ -3346,8 +3574,8 @@ def submit_ticket_evidence(
             if base_att.uploader_role != "CITIZEN":
                 raise HTTPException(status_code=409, detail="Invalid ISSUE baseline uploader.")
         elif base_att.purpose == "BEFORE":
-            if base_att.uploader_user_id != user.id:
-                raise HTTPException(status_code=403, detail="Officer BEFORE image must come from the assigned submission.")
+            if base_att.uploader_role not in _STAFF_ROLES:
+                raise HTTPException(status_code=403, detail="Officer BEFORE image must originate from authorized staff.")
             if base_att.repair_cycle != current_cycle:
                 raise HTTPException(status_code=409, detail="Baseline attachment belongs to a stale repair cycle.")
         else:
@@ -3411,6 +3639,14 @@ def submit_ticket_evidence(
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = utcnow()
     db.add(ev)
+    if verification and verification.get("verdict") in ("SUSPICIOUS", "NEEDS_MORE_EVIDENCE"):
+        flag_ticket_conflict(
+            db=db,
+            ticket=ticket,
+            reason=f"E4 repair evidence flagged ({verification.get('verdict')})",
+            actor="EVIDENCE_VERIFIER",
+            route_to_supervisor=True,
+        )
     db.commit()
     db.refresh(ev)
 
@@ -3461,6 +3697,15 @@ def review_ticket_evidence(
     )
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = now
+    if req.decision in ("REJECTED", "NEEDS_MORE_EVIDENCE"):
+        flag_ticket_conflict(
+            db=db,
+            ticket=ticket,
+            reason=f"E4 evidence review marked {req.decision}",
+            actor="HUMAN_OFFICER",
+            route_to_supervisor=True,
+            now=now,
+        )
     db.commit()
     db.refresh(ev)
 
@@ -3483,6 +3728,7 @@ def list_officer_tickets(
     taluka: Optional[str] = Query(default=None),
     priority: Optional[str] = Query(default=None),
     department: Optional[str] = Query(default=None),
+    conflict_only: Optional[bool] = Query(default=None),
     user: User = Depends(require_officer),
     db: Session = Depends(get_db),
 ):
@@ -3495,13 +3741,163 @@ def list_officer_tickets(
         query = query.filter(GrievanceTicket.priority == priority.upper())
     if department:
         query = query.filter(func.lower(GrievanceTicket.department) == department.strip().lower())
+    if conflict_only is True:
+        query = query.filter(GrievanceTicket.has_conflict == True)  # noqa: E712
+    elif conflict_only is False:
+        query = query.filter(GrievanceTicket.has_conflict == False)  # noqa: E712
+
     tickets = query.order_by(GrievanceTicket.created_at.desc()).all()
-    if _effective_role(user.role) != "SENIOR_OFFICER":
-        tickets = [t for t in tickets if _ticket_in_staff_scope(user, t)]
+    role = _effective_role(user.role)
+    if role == "SENIOR_OFFICER":
+        scoped = tickets
+    elif role == "SUPERVISOR":
+        # Strictly same department (alias-aware) OR linked task in scope, AND only conflicted/escalated/unassigned tickets.
+        scoped = [
+            t for t in tickets
+            if _ticket_in_staff_scope(user, t, db=db)
+            and (
+                bool(t.has_conflict)
+                or t.status == "HUMAN_REVIEW"
+                or int(t.escalation_level or 0) >= 1
+                or bool(t.needs_human_attention)
+                or t.assigned_to_user_id is None
+            )
+        ]
+    else:
+        # DUTY_OFFICER: tickets assigned directly to this officer, or unassigned non-conflict in their department.
+        # Legacy OFFICER accounts without department_id retain taluka-wide visibility for backward compatibility.
+        if user.role == "OFFICER" and not user.department_id:
+            scoped = [t for t in tickets if _ticket_in_staff_scope(user, t, db=db)]
+        else:
+            scoped = [
+                t for t in tickets
+                if (
+                    t.assigned_to_user_id == user.id
+                    or (
+                        t.assigned_to_user_id is None
+                        and not bool(t.has_conflict)
+                        and t.status != "HUMAN_REVIEW"
+                        and _ticket_in_staff_scope(user, t, db=db)
+                    )
+                )
+            ]
     return OfficerTicketListResponse(
-        total=len(tickets),
-        tickets=[_to_officer_item(t) for t in tickets],
+        total=len(scoped),
+        tickets=[_to_officer_item(t) for t in scoped],
     )
+
+
+@app.get("/api/supervisor/duty-officers", response_model=SupervisorDutyOfficerListResponse, tags=["Supervisor"])
+def list_supervisor_duty_officers(
+    department_id: Optional[str] = Query(default=None),
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Return active DUTY_OFFICER accounts strictly scoped to the supervisor's department."""
+    role = _effective_role(user.role)
+    if role == "SUPERVISOR":
+        if not user.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Supervisor account has no department assigned.",
+            )
+        target_dept = user.department_id
+        officers = list_active_department_duty_officers(
+            db, target_dept, taluka=user.taluka, strict_taluka=False
+        )
+    else:
+        target_dept = (department_id or "").strip().upper() or None
+        if target_dept:
+            officers = list_active_department_duty_officers(db, target_dept, strict_taluka=False)
+        else:
+            officers = (
+                db.query(User)
+                .filter(
+                    User.role.in_(("DUTY_OFFICER", "OFFICER")),
+                    User.is_active == True,  # noqa: E712
+                    User.is_verified == True,  # noqa: E712
+                    User.department_id.isnot(None),
+                )
+                .order_by(User.department_id.asc(), User.id.asc())
+                .all()
+            )
+
+    ids = [o.id for o in officers]
+    load_map: Dict[int, int] = {}
+    if ids:
+        rows = (
+            db.query(GrievanceTicket.assigned_to_user_id, func.count(GrievanceTicket.grievance_id))
+            .filter(
+                GrievanceTicket.assigned_to_user_id.in_(ids),
+                GrievanceTicket.status.in_(("OPEN", "IN_PROGRESS", "HUMAN_REVIEW")),
+            )
+            .group_by(GrievanceTicket.assigned_to_user_id)
+            .all()
+        )
+        load_map = {int(uid): int(cnt) for uid, cnt in rows if uid is not None}
+
+    items = [
+        SupervisorDutyOfficerItem(
+            user_id=o.id,
+            name=o.name,
+            email=o.email,
+            department_id=o.department_id or "",
+            taluka=o.taluka,
+            district=o.district or "Nanded",
+            active_ticket_count=load_map.get(o.id, 0),
+        )
+        for o in officers
+    ]
+    return SupervisorDutyOfficerListResponse(
+        department_id=target_dept,
+        total=len(items),
+        duty_officers=items,
+    )
+
+
+@app.post("/api/supervisor/tickets/{grievance_id}/assign", response_model=SupervisorAssignResponse, tags=["Supervisor"])
+def assign_ticket_as_supervisor(
+    grievance_id: str,
+    req: SupervisorAssignRequest,
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Assign a conflicted (or department) complaint to an active DUTY_OFFICER in the same department."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    role = _effective_role(user.role)
+    if role == "SUPERVISOR":
+        if not user.department_id or not departments_match(user.department_id, ticket.department_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot assign a complaint outside your department.",
+            )
+
+    target = db.query(User).filter(User.id == req.duty_officer_user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="Duty officer not found.")
+    if not target.is_active or not target.is_verified:
+        raise HTTPException(status_code=400, detail="Target duty officer account is inactive or unverified.")
+    if _effective_role(target.role) != "DUTY_OFFICER":
+        raise HTTPException(status_code=400, detail="Target account must have the DUTY_OFFICER role.")
+    if not target.department_id or not departments_match(target.department_id, ticket.department_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Cross-department assignment blocked: officer belongs to {target.department_id or 'none'}, complaint belongs to {ticket.department_id}.",
+        )
+    if role == "SUPERVISOR" and not departments_match(user.department_id, target.department_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-department assignment blocked: officer is outside your department.",
+        )
+
+    result = supervisor_assign_ticket(db, ticket, target, user, note=req.note)
+    db.commit()
+    db.refresh(ticket)
+    result["assigned_at"] = format_iso(ticket.assigned_at) or ""
+    return SupervisorAssignResponse(**result)
 
 
 @app.patch("/api/officer/tickets/{grievance_id}", response_model=OfficerTicketUpdateResponse, tags=["Officer"])
@@ -3525,20 +3921,37 @@ def update_officer_ticket(
                 detail=f"Cannot close/resolve grievance while mandatory linked tasks are incomplete: {summary_list}",
             )
 
-    if req.status == "RESOLVED":
+    if req.status in ("RESOLVED", "CLOSED"):
+        current_cycle = int(ticket.repair_cycle or 1)
         pending_or_rejected = (
             db.query(EvidenceSubmission)
             .filter(
                 EvidenceSubmission.grievance_id == grievance_id,
-                EvidenceSubmission.repair_cycle == int(ticket.repair_cycle or 1),
+                EvidenceSubmission.repair_cycle == current_cycle,
             )
             .order_by(EvidenceSubmission.created_at.desc())
             .first()
+        )
+        has_repair_photo = (
+            db.query(Attachment.attachment_id)
+            .filter(
+                Attachment.grievance_id == grievance_id,
+                Attachment.repair_cycle == current_cycle,
+                Attachment.purpose.in_(["BEFORE", "AFTER"]),
+                Attachment.scan_status != "REJECTED",
+            )
+            .first()
+            is not None
         )
         if pending_or_rejected is not None and pending_or_rejected.review_decision != "APPROVED":
             raise HTTPException(
                 status_code=409,
                 detail="Latest repair evidence must be independently APPROVED before resolving.",
+            )
+        if has_repair_photo and pending_or_rejected is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Uploaded repair photograph(s) cannot resolve a grievance directly; submit an evidence bundle and obtain independent human approval first.",
             )
 
     ticket.status = req.status
@@ -3552,7 +3965,7 @@ def update_officer_ticket(
     db.commit()
     db.refresh(ticket)
 
-    if req.status == "RESOLVED":
+    if req.status in ("RESOLVED", "CLOSED"):
         res_days = 1.0
         if ticket.created_at:
             created = ticket.created_at
@@ -4392,6 +4805,13 @@ def officer_escalate_ticket(
         escalated_by="HUMAN_OFFICER",
         move_to_human_review=True,
     )
+    flag_ticket_conflict(
+        db=db,
+        ticket=ticket,
+        reason=f"Escalated ({(req.reason_code or 'MANUAL').upper()}): {req.reason.strip()}",
+        actor="HUMAN_OFFICER",
+        route_to_supervisor=True,
+    )
     db.commit()
     db.refresh(ticket)
     return {
@@ -4410,6 +4830,10 @@ def trigger_followup_and_escalation_sweep(
     db: Session = Depends(get_db),
 ):
     """Run configurable reminder & urgent/silent escalation sweep (supports simulated hours for demo)."""
+    if req.simulate_hours_forward and req.simulate_hours_forward > 0:
+        allow_sim = os.getenv("ALLOW_SIMULATED_CLOCK", "true").strip().lower() not in ("0", "false", "no")
+        if not allow_sim:
+            raise HTTPException(status_code=403, detail="Simulated clock is disabled in this environment.")
     return run_reminder_and_escalation_sweep(
         db=db,
         simulate_hours_forward=req.simulate_hours_forward,
@@ -4424,6 +4848,10 @@ def run_sla_escalations_sweep(
     db: Session = Depends(get_db),
 ):
     """Advance missed-deadline SLA escalation ladder (Duty -> Supervisor -> Senior -> Human Intervention)."""
+    if req.simulate_hours_forward and req.simulate_hours_forward > 0:
+        allow_sim = os.getenv("ALLOW_SIMULATED_CLOCK", "true").strip().lower() not in ("0", "false", "no")
+        if not allow_sim:
+            raise HTTPException(status_code=403, detail="Simulated clock is disabled in this environment.")
     return run_reminder_and_escalation_sweep(
         db=db,
         simulate_hours_forward=req.simulate_hours_forward,
@@ -4772,6 +5200,17 @@ def create_department_task(
     tid = (req.task_id or "").strip() or f"TASK-{uuid.uuid4().hex[:8].upper()}"
     if db.query(DepartmentTask).filter(DepartmentTask.task_id == tid).first():
         raise HTTPException(status_code=409, detail=f"Task ID '{tid}' already exists.")
+    dup_same = (
+        db.query(DepartmentTask)
+        .filter(
+            DepartmentTask.grievance_id == grievance_id,
+            DepartmentTask.department_id == did,
+            func.lower(DepartmentTask.title) == req.title.strip().lower(),
+        )
+        .first()
+    )
+    if dup_same:
+        raise HTTPException(status_code=409, detail=f"Duplicate task '{dup_same.task_id}' already exists for {dname} on {grievance_id}.")
 
     now = utcnow()
     task = DepartmentTask(
@@ -4787,7 +5226,9 @@ def create_department_task(
         priority=req.priority,
         is_mandatory=bool(req.is_mandatory),
         status="READY",
+        verification_status="UNVERIFIED",
         deadline=now + timedelta(hours=int(req.deadline_hours)),
+        relative_deadline_hours=req.relative_deadline_hours,
         created_at=now,
         updated_at=now,
     )
@@ -4801,7 +5242,7 @@ def create_department_task(
             db.rollback()
             raise HTTPException(status_code=400, detail=str(exc))
 
-    _record_status_change(db, task, None, task.status, user.id, user.name, f"Task created and assigned to {dname}.")
+    _record_status_change(db, task, None, task.status, user.id, user.name, f"Task created and assigned to {dname}.", event_type="TASK_CREATED")
     if ticket.status == "OPEN":
         ticket.status = "IN_PROGRESS"
         ticket.updated_at = now
@@ -4819,6 +5260,32 @@ def create_department_task(
     return serialize_task(db, task)
 
 
+@app.get("/api/officer/grievances/{grievance_id}/tasks", tags=["Department Tasks"])
+def list_grievance_department_tasks(
+    grievance_id: str,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Return all linked departmental tasks and closure readiness for a single grievance."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    rows = (
+        db.query(DepartmentTask)
+        .filter(DepartmentTask.grievance_id == grievance_id)
+        .order_by(DepartmentTask.created_at.asc(), DepartmentTask.task_id.asc())
+        .all()
+    )
+    incomplete = [t.task_id for t in rows if t.is_mandatory and not is_task_verified_complete(t)]
+    return {
+        "grievance_id": grievance_id,
+        "grievance_status": ticket.status,
+        "eligible_for_closure": len(incomplete) == 0,
+        "remaining_mandatory_tasks": incomplete,
+        "tasks": [serialize_task(db, r) for r in rows],
+    }
+
+
 @app.post("/api/officer/tasks/demo", tags=["Department Tasks"])
 def run_ext03_demo(
     req: TaskDemoRequest = TaskDemoRequest(),
@@ -4831,6 +5298,15 @@ def run_ext03_demo(
         **res,
         "note": "Demo tasks are isolated under data_scope DEMO_A/DEMO_B and never modify production grievances.",
     }
+
+
+@app.post("/api/officer/tasks/demo-0006", tags=["Department Tasks"])
+def seed_canonical_grv_2026_0006(
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Seed/reset the canonical GRV-2026-0006 multi-department demo grievance and its 3 linked tasks."""
+    return seed_grv_2026_0006_demo(db, reset_if_exists=True)
 
 
 @app.get("/api/officer/escalations", tags=["Department Tasks"])
@@ -4916,6 +5392,7 @@ def update_department_task(
     task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
 
     now = utcnow()
     if req.progress_notes is not None:
@@ -4935,15 +5412,15 @@ def update_department_task(
                 status_code=409,
                 detail="Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first.",
             )
-        if task.status == "COMPLETED" and new_st != "COMPLETED":
+        if is_task_verified_complete(task) and new_st != "COMPLETED":
             raise HTTPException(
                 status_code=409,
-                detail="Cannot reopen a COMPLETED task directly.",
+                detail="Cannot reopen a COMPLETED & VERIFIED task directly.",
             )
-        if new_st in ("IN_PROGRESS", "COMPLETED"):
+        if new_st in ("IN_PROGRESS", "PENDING_VERIFICATION", "COMPLETED"):
             blockers = get_incomplete_prerequisites(db, task.task_id)
             if blockers:
-                names = ", ".join(f"{b['task_id']} ({b['department_name']}: {b['status']})" for b in blockers)
+                names = ", ".join(f"{b['task_id']} ({b['department_name']}: {b['status']}/{b['verification_status']})" for b in blockers)
                 raise HTTPException(
                     status_code=409,
                     detail=f"Task {task.task_id} is BLOCKED waiting for prerequisite task(s): {names}",
@@ -4953,16 +5430,27 @@ def update_department_task(
         prev_status = prev
         status_changed_to = new_st
         task.status = new_st
+        ev_type = "STATUS_CHANGED"
         if new_st == "IN_PROGRESS":
             task.has_meaningful_progress = True
-        if new_st == "COMPLETED":
+            ev_type = "TASK_STARTED" if prev in ("READY", "PENDING") else "STATUS_CHANGED"
+        elif new_st == "PENDING_VERIFICATION":
+            task.has_meaningful_progress = True
+            task.verification_status = "PENDING_VERIFICATION"
+            task.submitted_for_verification_by_id = user.id
+            ev_type = "VERIFICATION_SUBMITTED"
+        elif new_st == "COMPLETED":
+            # Marking COMPLETED alone does NOT self-verify and NEVER unlocks blocked dependent tasks!
             task.completed_at = now
             task.has_meaningful_progress = True
-            unlocked = unlock_dependent_tasks(db, task.task_id, user.id, user.name)
+            task.verification_status = "PENDING_VERIFICATION"
+            task.submitted_for_verification_by_id = user.id
+            ev_type = "WORK_COMPLETED"
 
         _record_status_change(
             db, task, prev, new_st, user.id, user.name,
-            req.reason or req.completion_remarks or f"Status updated to {new_st}.",
+            req.reason or req.completion_remarks or f"Status updated to {new_st} (verification_status={task.verification_status}).",
+            event_type=ev_type,
         )
 
     task.updated_at = now
@@ -4987,6 +5475,40 @@ def update_department_task(
     return out
 
 
+@app.post("/api/officer/tasks/{task_id}/verify", tags=["Department Tasks"])
+def verify_department_task_route(
+    task_id: str,
+    req: TaskVerifyRequest,
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Authorized verification (Supervisor of owning dept or Senior Officer) confirming repair & unlocking dependents."""
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
+    try:
+        updated, unlocked = verify_department_task(
+            db=db,
+            task=task,
+            reviewer=user,
+            verified=bool(req.verified),
+            verification_notes=req.verification_notes,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    incomplete = get_incomplete_mandatory_tasks(db, updated.grievance_id)
+    out = serialize_task(db, updated)
+    out["unlocked_tasks"] = unlocked
+    out["grievance_eligible_for_closure"] = len(incomplete) == 0
+    out["remaining_mandatory_tasks"] = [t.task_id for t in incomplete]
+    return out
+
+
 @app.post("/api/officer/tasks/{task_id}/assign", tags=["Department Tasks"])
 def assign_department_task(
     task_id: str,
@@ -4997,15 +5519,16 @@ def assign_department_task(
     task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
     if task.transfer_blocked:
         raise HTTPException(
             status_code=409,
             detail="Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first.",
         )
-    if task.status == "COMPLETED":
+    if is_task_verified_complete(task):
         raise HTTPException(
             status_code=409,
-            detail="Cannot reassign a COMPLETED task.",
+            detail="Cannot reassign a COMPLETED & VERIFIED task.",
         )
     if req.department_id:
         try:
@@ -5046,6 +5569,7 @@ def transfer_department_task(
     task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
     try:
         result = transfer_task(
             db=db,
@@ -5117,6 +5641,8 @@ def get_department_task_history(
         "status_history": [
             {
                 "id": sh.id,
+                "grievance_id": sh.grievance_id,
+                "event_type": sh.event_type,
                 "from_status": sh.from_status,
                 "to_status": sh.to_status,
                 "changed_by_name": sh.changed_by_name,
@@ -5156,6 +5682,7 @@ def add_department_task_dependency(
     task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
     try:
         add_dependency(db, task, req.depends_on_task_id.strip(), user.id, user.name)
     except ValueError as exc:

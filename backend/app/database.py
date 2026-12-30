@@ -205,6 +205,11 @@ class GrievanceTicket(Base):
     department_id = Column(String, index=True)
     department = Column(String, nullable=True)
     assigned_officer = Column(String, nullable=True)
+    assigned_to_user_id = Column(Integer, nullable=True, index=True)
+    assigned_role = Column(String(32), nullable=True)
+    assigned_at = Column(DateTime(timezone=True), nullable=True)
+    has_conflict = Column(Boolean, nullable=False, default=False, index=True)
+    conflict_reason = Column(Text, nullable=True)
     taluka = Column(String, index=True)
     locality = Column(String, nullable=True)             # Default "Unspecified"
     urgency = Column(String, default="Medium")
@@ -670,6 +675,13 @@ class DepartmentTask(Base):
     escalation_owner_id = Column(Integer, nullable=True, index=True)
     escalation_owner_name = Column(String(255), nullable=True)
     deadline = Column(DateTime(timezone=True), nullable=True)
+    relative_deadline_hours = Column(Integer, nullable=True)
+    verification_status = Column(String(32), nullable=False, default="UNVERIFIED", index=True)  # UNVERIFIED | PENDING_VERIFICATION | VERIFIED | REJECTED
+    verification_reason = Column(Text, default="")
+    submitted_for_verification_by_id = Column(Integer, nullable=True)
+    verified_by_id = Column(Integer, nullable=True)
+    verified_by_name = Column(String(255), nullable=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
     completion_remarks = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=utcnow)
@@ -715,11 +727,13 @@ class TaskTransferHistory(Base):
 
 
 class TaskStatusHistory(Base):
-    """Immutable task status transition audit trail."""
+    """Immutable task status, verification & deadline transition audit trail."""
 
     __tablename__ = "task_status_history"
     id = Column(Integer, primary_key=True, autoincrement=True)
     task_id = Column(String(64), nullable=False, index=True)
+    grievance_id = Column(String(64), nullable=True, index=True)
+    event_type = Column(String(48), nullable=False, default="STATUS_CHANGED", index=True)
     from_status = Column(String(24), nullable=True)
     to_status = Column(String(24), nullable=False)
     changed_by_id = Column(Integer, nullable=True)
@@ -973,6 +987,11 @@ def _ensure_grievance_columns() -> None:
         ("escalation_level", "INTEGER NOT NULL DEFAULT 0"),
         ("escalation_owner_role", "VARCHAR(32) NOT NULL DEFAULT 'DUTY_OFFICER'"),
         ("prior_sla_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("assigned_to_user_id", "INTEGER"),
+        ("assigned_role", "VARCHAR(32)"),
+        ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("has_conflict", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("conflict_reason", "TEXT"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:
@@ -984,10 +1003,14 @@ def _ensure_grievance_columns() -> None:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE grievances ADD COLUMN {col_name} {col_type}"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
         else:
             for col_name, col_type in col_defs:
                 conn.execute(text(f"ALTER TABLE grievances ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_assigned_to_user_id ON grievances (assigned_to_user_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_grievances_has_conflict ON grievances (has_conflict)"))
 
 
 def _ensure_draft_columns() -> None:
@@ -1040,11 +1063,203 @@ def _ensure_user_columns() -> None:
                 conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
 
 
+def _ensure_task_columns() -> None:
+    """Safely add Extension 03 verification, deadline & audit columns/indexes without data loss."""
+    col_defs = [
+        ("relative_deadline_hours", "INTEGER"),
+        ("verification_status", "VARCHAR(32) NOT NULL DEFAULT 'UNVERIFIED'"),
+        ("verification_reason", "TEXT DEFAULT ''"),
+        ("submitted_for_verification_by_id", "INTEGER"),
+        ("verified_by_id", "INTEGER"),
+        ("verified_by_name", "VARCHAR(255)"),
+        ("verified_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+    ]
+    hist_cols = [
+        ("grievance_id", "VARCHAR(64)"),
+        ("event_type", "VARCHAR(48) NOT NULL DEFAULT 'STATUS_CHANGED'"),
+    ]
+    with engine.begin() as conn:
+        if IS_SQLITE:
+            existing = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(department_tasks)")).fetchall()
+            }
+            for col_name, col_type in col_defs:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE department_tasks ADD COLUMN {col_name} {col_type}"))
+            conn.execute(text("UPDATE department_tasks SET verification_status = 'VERIFIED' WHERE status = 'COMPLETED' AND verification_status = 'UNVERIFIED'"))
+            existing_h = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(task_status_history)")).fetchall()
+            }
+            for col_name, col_type in hist_cols:
+                if col_name not in existing_h:
+                    conn.execute(text(f"ALTER TABLE task_status_history ADD COLUMN {col_name} {col_type}"))
+        else:
+            for col_name, col_type in col_defs:
+                conn.execute(text(f"ALTER TABLE department_tasks ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+            conn.execute(text("UPDATE department_tasks SET verification_status = 'VERIFIED' WHERE status = 'COMPLETED' AND verification_status = 'UNVERIFIED'"))
+            for col_name, col_type in hist_cols:
+                conn.execute(text(f"ALTER TABLE task_status_history ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_department_tasks_verification_status ON department_tasks (verification_status)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_task_status_history_grievance_id ON task_status_history (grievance_id)"))
+
+
+def _ensure_evidence_columns() -> None:
+    """Non-destructively upgrade pre-existing Extension 04 tables (`attachments`, `evidence_submissions`, `evidence_review_history`)."""
+    att_cols = [
+        ("idempotency_key", "VARCHAR(128)"),
+        ("draft_id", "VARCHAR(64)"),
+        ("grievance_id", "VARCHAR(64)"),
+        ("task_id", "VARCHAR(64)"),
+        ("uploader_user_id", "INTEGER NOT NULL DEFAULT 1"),
+        ("uploader_role", "VARCHAR(32) NOT NULL DEFAULT 'CITIZEN'"),
+        ("purpose", "VARCHAR(16) NOT NULL DEFAULT 'ISSUE'"),
+        ("object_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("preview_object_key", "VARCHAR(255)"),
+        ("validated_mime", "VARCHAR(32) NOT NULL DEFAULT 'image/jpeg'"),
+        ("width", "INTEGER NOT NULL DEFAULT 0"),
+        ("height", "INTEGER NOT NULL DEFAULT 0"),
+        ("byte_size", "INTEGER NOT NULL DEFAULT 0"),
+        ("sha256", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("scan_status", "VARCHAR(24) NOT NULL DEFAULT 'QUARANTINED'"),
+        ("scan_reason", "VARCHAR(255)"),
+        ("uploaded_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("captured_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("restricted_lat", "FLOAT"),
+        ("restricted_lon", "FLOAT"),
+        ("restricted_accuracy_m", "FLOAT"),
+        ("location_reference", "VARCHAR(120)"),
+        ("landmark_confirmed", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("repair_cycle", "INTEGER NOT NULL DEFAULT 1"),
+        ("retention_state", "VARCHAR(24) NOT NULL DEFAULT 'ACTIVE'"),
+    ]
+    ev_cols = [
+        ("task_id", "VARCHAR(64)"),
+        ("submitted_by_user_id", "INTEGER NOT NULL DEFAULT 1"),
+        ("repair_cycle", "INTEGER NOT NULL DEFAULT 1"),
+        ("evidence_mode", "VARCHAR(24) NOT NULL DEFAULT 'before_after'"),
+        ("baseline_attachment_id", "VARCHAR(64)"),
+        ("after_attachment_id", "VARCHAR(64)"),
+        ("work_note", "TEXT NOT NULL DEFAULT ''"),
+        ("landmark_confirmed", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("uncertainty_flags", "JSON" if not IS_SQLITE else "TEXT"),
+        ("review_decision", "VARCHAR(24) NOT NULL DEFAULT 'PENDING'"),
+        ("reviewer_user_id", "INTEGER"),
+        ("review_reason", "TEXT"),
+        ("reviewed_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("ai_assessment_status", "VARCHAR(24) NOT NULL DEFAULT 'NOT_RUN'"),
+        ("ai_evidence_ids", "JSON" if not IS_SQLITE else "TEXT"),
+        ("ai_uncertainty", "TEXT"),
+        ("ai_model_version", "VARCHAR(64)"),
+        ("ai_findings", "JSON" if not IS_SQLITE else "TEXT"),
+        ("created_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+    ]
+    hist_cols = [
+        ("evidence_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("grievance_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("reviewer_user_id", "INTEGER NOT NULL DEFAULT 1"),
+        ("decision", "VARCHAR(24) NOT NULL DEFAULT 'PENDING'"),
+        ("reason", "TEXT NOT NULL DEFAULT ''"),
+        ("created_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+    ]
+    with engine.begin() as conn:
+        # 1. Upgrade attachments columns
+        if IS_SQLITE:
+            existing_att = {row[1] for row in conn.execute(text("PRAGMA table_info(attachments)")).fetchall()}
+            for col_name, col_type in att_cols:
+                if col_name not in existing_att:
+                    conn.execute(text(f"ALTER TABLE attachments ADD COLUMN {col_name} {col_type}"))
+        else:
+            for col_name, col_type in att_cols:
+                conn.execute(text(f"ALTER TABLE attachments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
+        # 2. Detect & non-destructively upgrade legacy pre-unification evidence_submissions (old PK `id`, missing `evidence_id`)
+        if IS_SQLITE:
+            existing_ev = {row[1] for row in conn.execute(text("PRAGMA table_info(evidence_submissions)")).fetchall()}
+        else:
+            existing_ev = {
+                row[0]
+                for row in conn.execute(
+                    text("SELECT column_name FROM information_schema.columns WHERE table_name = 'evidence_submissions'")
+                ).fetchall()
+            }
+
+        if existing_ev and "evidence_id" not in existing_ev:
+            legacy_count = conn.execute(text("SELECT COUNT(*) FROM evidence_submissions")).scalar() or 0
+            if legacy_count > 0:
+                legacy_backup = f"evidence_submissions_legacy_{int(datetime.now(timezone.utc).timestamp())}"
+                conn.execute(text(f"ALTER TABLE evidence_submissions RENAME TO {legacy_backup}"))
+                EvidenceSubmission.__table__.create(bind=conn)
+                false_lit = "0" if IS_SQLITE else "FALSE"
+                json_empty = "'[]'" if IS_SQLITE else "'[]'::json"
+                conn.execute(
+                    text(
+                        f"""
+                        INSERT INTO evidence_submissions (
+                            evidence_id, grievance_id, submitted_by_user_id, repair_cycle, evidence_mode,
+                            work_note, landmark_confirmed, uncertainty_flags, review_decision,
+                            reviewer_user_id, review_reason, reviewed_at,
+                            ai_assessment_status, ai_evidence_ids, ai_uncertainty, ai_findings, created_at
+                        )
+                        SELECT
+                            'EVD-LEGACY-' || CAST(id AS VARCHAR),
+                            grievance_id,
+                            COALESCE(after_submitted_by, before_submitted_by, 1),
+                            1,
+                            COALESCE(evidence_mode, 'legacy'),
+                            COALESCE(after_note_text, before_note_text, ''),
+                            {false_lit},
+                            {json_empty},
+                            COALESCE(review_decision, 'PENDING'),
+                            human_reviewer_id,
+                            review_notes,
+                            reviewed_at,
+                            CASE WHEN ai_source LIKE 'gemini:%' THEN 'COMPLETED' ELSE 'NOT_RUN' END,
+                            {json_empty},
+                            ai_explanation,
+                            {json_empty},
+                            COALESCE(created_at, CURRENT_TIMESTAMP)
+                        FROM {legacy_backup}
+                        """
+                    )
+                )
+            else:
+                conn.execute(text("DROP TABLE evidence_submissions"))
+                EvidenceSubmission.__table__.create(bind=conn)
+        else:
+            if IS_SQLITE:
+                for col_name, col_type in ev_cols:
+                    if col_name not in existing_ev:
+                        conn.execute(text(f"ALTER TABLE evidence_submissions ADD COLUMN {col_name} {col_type}"))
+            else:
+                for col_name, col_type in ev_cols:
+                    conn.execute(text(f"ALTER TABLE evidence_submissions ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
+        # 3. Upgrade evidence_review_history columns
+        if IS_SQLITE:
+            existing_rh = {row[1] for row in conn.execute(text("PRAGMA table_info(evidence_review_history)")).fetchall()}
+            for col_name, col_type in hist_cols:
+                if col_name not in existing_rh:
+                    conn.execute(text(f"ALTER TABLE evidence_review_history ADD COLUMN {col_name} {col_type}"))
+        else:
+            for col_name, col_type in hist_cols:
+                conn.execute(text(f"ALTER TABLE evidence_review_history ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_attachments_grievance_id ON attachments (grievance_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_attachments_draft_id ON attachments (draft_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_evidence_submissions_grievance_id ON evidence_submissions (grievance_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_evidence_submissions_review_decision ON evidence_submissions (review_decision)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_evidence_review_history_evidence_id ON evidence_review_history (evidence_id)"))
+
+
 def _run_schema_and_seed() -> None:
     Base.metadata.create_all(bind=engine)
     _ensure_user_columns()
     _ensure_grievance_columns()
     _ensure_draft_columns()
+    _ensure_task_columns()
+    _ensure_evidence_columns()
     data_dir = resolve_data_dir()
     db = SessionLocal()
     try:

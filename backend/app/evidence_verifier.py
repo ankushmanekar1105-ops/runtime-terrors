@@ -205,12 +205,13 @@ def _hash_pil_image(img) -> Tuple[str, str]:
 
 
 def compute_perceptual_hashes(data: bytes) -> Dict[str, Any]:
-    """Compute full-image pHash/dHash plus multi-region crop hashes for crop-copy detection."""
-    from PIL import Image
+    """Compute full-image pHash/dHash, mirror hash, and multi-region crop hashes for anti-spoofing."""
+    from PIL import Image, ImageOps
 
     with Image.open(io.BytesIO(data)) as raw_img:
         img = raw_img.convert("RGB")
         full_phash, full_dhash = _hash_pil_image(img)
+        _, mirrored_dhash = _hash_pil_image(ImageOps.mirror(img))
         w, h = img.size
 
         # 5 deterministic regions (center 60% + 4 overlapping quadrants) to detect cropped copies
@@ -233,6 +234,7 @@ def compute_perceptual_hashes(data: bytes) -> Dict[str, Any]:
     return {
         "phash": full_phash,
         "dhash": full_dhash,
+        "mirrored_dhash": mirrored_dhash,
         "crop_hashes": crop_hashes,
         "blur_score": blur_score,
     }
@@ -277,7 +279,7 @@ def _rational_to_float(value: Any) -> Optional[float]:
             return None
 
 
-def _dms_to_decimal(dms: Any, ref: str) -> Optional[float]:
+def _dms_to_decimal(dms: Any, ref: Any) -> Optional[float]:
     try:
         d = _rational_to_float(dms[0])
         m = _rational_to_float(dms[1])
@@ -285,7 +287,12 @@ def _dms_to_decimal(dms: Any, ref: str) -> Optional[float]:
         if d is None or m is None or s is None:
             return None
         dec = d + (m / 60.0) + (s / 3600.0)
-        if str(ref or "").upper() in ("S", "W"):
+        if isinstance(ref, bytes):
+            ref_str = ref.decode("ascii", "ignore")
+        else:
+            ref_str = str(ref or "")
+        ref_str = ref_str.strip().rstrip("\x00").upper()
+        if ref_str in ("S", "W"):
             dec = -dec
         return round(dec, 6)
     except Exception:
@@ -345,22 +352,32 @@ def extract_exif_metadata(
                             exif_out["captured_at"] = parsed
                             exif_out["timestamp_source"] = "exif"
 
-                # Sub-IFD (ExifOffset) often stores DateTimeOriginal
+                # Sub-IFD (ExifOffset) often stores DateTimeOriginal / DateTimeDigitized
                 try:
                     exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
-                    for tag_id, val in (exif_ifd or {}).items():
-                        name = tag_map.get(tag_id, "")
-                        if name == "DateTimeOriginal":
-                            parsed = _parse_exif_datetime(val)
-                            if parsed:
-                                exif_out["captured_at"] = parsed
-                                exif_out["timestamp_source"] = "exif"
+                    if isinstance(exif_ifd, dict):
+                        for cand_tag in ("DateTimeOriginal", "DateTimeDigitized", "CreateDate"):
+                            if exif_out["captured_at"]:
+                                break
+                            for tag_id, val in exif_ifd.items():
+                                if tag_map.get(tag_id, "") == cand_tag:
+                                    parsed = _parse_exif_datetime(val)
+                                    if parsed:
+                                        exif_out["captured_at"] = parsed
+                                        exif_out["timestamp_source"] = "exif"
+                                        break
                 except Exception:
                     pass
 
-                # GPS IFD
+                # GPS IFD (handles both resolved get_ifd and inline 0x8825 dicts)
                 try:
                     gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                    if not gps_ifd and isinstance(exif.get(0x8825), dict):
+                        gps_ifd = exif.get(0x8825)
+                    if not gps_ifd and hasattr(img, "_getexif"):
+                        legacy_ex = img._getexif() or {}
+                        if isinstance(legacy_ex.get(34853), dict):
+                            gps_ifd = legacy_ex.get(34853)
                     if gps_ifd:
                         gps_named = {gps_tag_map.get(k, str(k)): v for k, v in gps_ifd.items()}
                         lat = _dms_to_decimal(gps_named.get("GPSLatitude"), gps_named.get("GPSLatitudeRef", "N"))
@@ -531,6 +548,19 @@ def run_deterministic_checks(
                     "The after photo closely matches a cropped region of the before photo (or vice versa).",
                     ticket.grievance_id,
                 ))
+            else:
+                b_mir = getattr(evidence, "before_mirrored_dhash", None)
+                a_mir = getattr(evidence, "after_mirrored_dhash", None)
+                flip_d1 = hamming_distance_hex(b_mir, evidence.after_dhash)
+                flip_d2 = hamming_distance_hex(a_mir, evidence.before_dhash)
+                if (flip_d1 is not None and flip_d1 <= PHASH_DUPLICATE_MAX_DIST) or (
+                    flip_d2 is not None and flip_d2 <= PHASH_DUPLICATE_MAX_DIST
+                ):
+                    suspicious.append(_make_finding(
+                        "FLIPPED_COPY_BEFORE_AFTER",
+                        "The after photo closely matches a horizontally mirrored copy of the before photo.",
+                        ticket.grievance_id,
+                    ))
 
     # 4. Cross-ticket reuse & crop check against prior evidence submissions
     for prior in prior_submissions:
@@ -747,6 +777,7 @@ def run_gemini_vision_check(
         "- Never accuse anyone of fraud or cheating based on missing metadata or blurry images.\n"
         "- Missing timestamps, missing GPS, or blurry/unclear photos belong in 'uncertain', NOT 'suspicious'.\n"
         "- Only put concrete visual contradictions, wrong-site/wrong-issue evidence, or unchanged/cropped/reused issues in 'suspicious'.\n"
+        "- Explicitly check whether recognizable physical landmarks/surroundings match between the BEFORE and AFTER photos and the original complaint.\n"
         "- Clearly explain what appears to have changed between the before and after photos.\n"
         "- State honestly when you cannot confirm the repair from the photos alone.\n\n"
         f"<UNTRUSTED_COMPLAINT>\n{safe_complaint}\n</UNTRUSTED_COMPLAINT>\n"
@@ -976,8 +1007,8 @@ def verify_attachment_pair(
         except Exception:
             after_orig = after_bytes
 
-    base_hashes = compute_perceptual_hashes(base_bytes) if base_bytes else {"phash": None, "dhash": None, "crop_hashes": [], "blur_score": None}
-    after_hashes = compute_perceptual_hashes(after_bytes) if after_bytes else {"phash": None, "dhash": None, "crop_hashes": [], "blur_score": None}
+    base_hashes = compute_perceptual_hashes(base_bytes) if base_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "crop_hashes": [], "blur_score": None}
+    after_hashes = compute_perceptual_hashes(after_bytes) if after_bytes else {"phash": None, "dhash": None, "mirrored_dhash": None, "crop_hashes": [], "blur_score": None}
 
     base_exif = _build_exif_summary_from_attachment(baseline_att, base_orig) if baseline_att else {}
     after_exif = _build_exif_summary_from_attachment(after_att, after_orig) if after_att else {}
@@ -992,6 +1023,7 @@ def verify_attachment_pair(
         before_sha256=getattr(baseline_att, "sha256", None) if baseline_att else None,
         before_phash=base_hashes["phash"],
         before_dhash=base_hashes["dhash"],
+        before_mirrored_dhash=base_hashes.get("mirrored_dhash"),
         before_crop_hashes=base_hashes["crop_hashes"],
         before_width=getattr(baseline_att, "width", None) if baseline_att else None,
         before_height=getattr(baseline_att, "height", None) if baseline_att else None,
@@ -1002,6 +1034,7 @@ def verify_attachment_pair(
         after_sha256=getattr(after_att, "sha256", None) if after_att else None,
         after_phash=after_hashes["phash"],
         after_dhash=after_hashes["dhash"],
+        after_mirrored_dhash=after_hashes.get("mirrored_dhash"),
         after_crop_hashes=after_hashes["crop_hashes"],
         after_width=getattr(after_att, "width", None) if after_att else None,
         after_height=getattr(after_att, "height", None) if after_att else None,
@@ -1009,13 +1042,14 @@ def verify_attachment_pair(
         after_exif_json=after_exif,
     )
 
-    # Cross-grievance reuse checks against prior attachments on OTHER grievances (bounded for speed)
+    # Cross-grievance AND prior-cycle reuse checks against prior attachments (bounded for speed)
     cur_ids = {getattr(baseline_att, "attachment_id", None), getattr(after_att, "attachment_id", None)}
+    cur_cycle = int(getattr(ticket, "repair_cycle", 1) or 1)
     prior_atts = (
         db.query(Attachment)
         .filter(
             Attachment.grievance_id.isnot(None),
-            Attachment.grievance_id != ticket.grievance_id,
+            ((Attachment.grievance_id != ticket.grievance_id) | (Attachment.repair_cycle < cur_cycle)),
             Attachment.attachment_id.notin_([i for i in cur_ids if i]),
             Attachment.scan_status != "REJECTED",
         )
@@ -1052,7 +1086,12 @@ def verify_attachment_pair(
 
     matched, suspicious, uncertain = run_deterministic_checks(pseudo_ev, ticket, prior_pseudos)
 
-    if not landmark_confirmed:
+    if landmark_confirmed:
+        matched.append(_make_finding(
+            "LANDMARK_CONFIRMED_BY_OFFICER",
+            "Officer attested that the same landmark is visible in both baseline and after photos.",
+        ))
+    else:
         uncertain.append(_make_finding(
             "LANDMARK_UNCONFIRMED",
             "Landmark continuity between baseline and after photos has not been confirmed by the officer.",
