@@ -5772,3 +5772,129 @@ def run_security_demo_check(
     if eff not in ("POLICY_ADMIN", "SENIOR_OFFICER"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin or Senior Officer access required.")
     return run_ext02_demo_check(db=db)
+
+
+# --- Standalone Batch Translation Endpoint (Citizen Language Selector Only) ---
+# Does not alter any existing route, schema, table, or grievance logic.
+
+_TRANSLATION_CACHE: Dict[tuple[str, str], str] = {}
+_TRANSLATION_LANG_NAMES = {"hi": "Hindi (Devanagari script)", "mr": "Marathi (Devanagari script)"}
+
+
+def _google_translate_single(text: str, target_lang: str) -> Optional[str]:
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            r = client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": text},
+            )
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                out = "".join(part[0] for part in data[0] if isinstance(part, list) and part and part[0]).strip()
+                return out or None
+    except Exception:
+        return None
+    return None
+
+
+def _gemini_translate_batch(texts: List[str], target_lang: str) -> Optional[List[str]]:
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    lang_label = _TRANSLATION_LANG_NAMES.get(target_lang, target_lang)
+    try:
+        import json as _json
+        import re as _re
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        env_model = (os.getenv("GEMINI_MODEL") or "").strip()
+        candidates = []
+        for m in (
+            env_model,
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+        ):
+            if m and m not in candidates:
+                candidates.append(m)
+        prompt = (
+            f"Translate every string in the JSON array below into natural {lang_label}. "
+            "Preserve all IDs (like GRV-2026-0026, INV-..., TASK-...), numbers, URLs, emails, and punctuation. "
+            "Return ONLY a valid JSON array of strings with the exact same length and order as the input array.\n\n"
+            + _json.dumps(texts, ensure_ascii=False)
+        )
+        for model_name in candidates:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(temperature=0.1),
+                )
+                raw = (resp.text or "").strip()
+                raw = _re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=_re.IGNORECASE).strip()
+                parsed = _json.loads(raw)
+                if isinstance(parsed, list) and len(parsed) == len(texts):
+                    return [str(x).strip() if x is not None else texts[i] for i, x in enumerate(parsed)]
+            except Exception as inner_exc:
+                logger.warning("Gemini translate model %s failed: %s", model_name, type(inner_exc).__name__)
+    except Exception as exc:
+        logger.warning("Gemini batch translation fallback triggered: %s", type(exc).__name__)
+    return None
+
+
+@app.post("/api/translate", tags=["Localization"])
+async def translate_texts(request: Request):
+    """Batch-translate citizen UI strings and complaint summaries into Hindi or Marathi."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    target = str(body.get("target_lang") or "en").strip().lower()
+    raw_texts = body.get("texts")
+    if target not in ("en", "hi", "mr"):
+        raise HTTPException(status_code=422, detail="target_lang must be 'en', 'hi', or 'mr'.")
+    if not isinstance(raw_texts, list) or not raw_texts or len(raw_texts) > 60:
+        raise HTTPException(status_code=422, detail="texts must be a non-empty list (max 60 items).")
+
+    cleaned = [str(t or "")[:500] for t in raw_texts]
+    if target == "en":
+        return {"target_lang": "en", "translations": cleaned}
+
+    results: List[Optional[str]] = [None] * len(cleaned)
+    missing_idx: List[int] = []
+    missing_texts: List[str] = []
+
+    for i, txt in enumerate(cleaned):
+        key_txt = txt.strip()
+        if not key_txt:
+            results[i] = txt
+            continue
+        ck = (target, key_txt)
+        if ck in _TRANSLATION_CACHE:
+            results[i] = _TRANSLATION_CACHE[ck]
+        else:
+            missing_idx.append(i)
+            missing_texts.append(key_txt)
+
+    if missing_texts:
+        translated_batch = _gemini_translate_batch(missing_texts, target)
+        if translated_batch is None:
+            translated_batch = [
+                _google_translate_single(t, target) or t for t in missing_texts
+            ]
+        if len(_TRANSLATION_CACHE) > 2000:
+            _TRANSLATION_CACHE.clear()
+        for idx, orig_txt, tr_txt in zip(missing_idx, missing_texts, translated_batch):
+            final_txt = tr_txt or orig_txt
+            _TRANSLATION_CACHE[(target, orig_txt)] = final_txt
+            results[idx] = final_txt
+
+    return {
+        "target_lang": target,
+        "translations": [results[i] if results[i] is not None else cleaned[i] for i in range(len(cleaned))],
+    }

@@ -363,7 +363,108 @@
     "PENDING": ["लंबित", "प्रलंबित"],
     "ACCEPTED": ["स्वीकृत", "स्वीकृत"],
     "REVOKED": ["रद्द", "रद्द"],
-    "EXPIRED": ["समाप्त", "मुदत संपलेली"]
+    "EXPIRED": ["समाप्त", "मुदत संपलेली"],
+
+    // --- Additional Citizen Instructions, Statuses & Messages ---
+    "Not synced yet": ["अभी तक सिंक नहीं हुआ", "अजून सिंक झालेले नाही"],
+    "Last sync:": ["अंतिम सिंक:", "शेवटचे सिंक:"],
+    "Waiting for internet": ["इंटरनेट की प्रतीक्षा", "इंटरनेटची प्रतीक्षा"],
+    "Submission pending": ["जमा होना लंबित", "सादर करणे प्रलंबित"],
+    "Submitting": ["जमा हो रहा है", "सादर होत आहे"],
+    "These reports have NOT reached the server yet. They will retry safely with their original idempotency key.": [
+      "ये रिपोर्ट अभी सर्वर तक नहीं पहुँची हैं। ये अपनी मूल आइडेंपोटेंसी कुंजी के साथ सुरक्षित रूप से पुनः प्रयास करेंगी।",
+      "ह्या तक्रारी अजून सर्व्हरपर्यंत पोहोचलेल्या नाहीत. त्या त्यांच्या मूळ आयडेम्पोटन्सी कीसह सुरक्षितपणे पुन्हा प्रयत्न करतील."
+    ],
+    "Awaiting citizen response": ["नागरिक के उत्तर की प्रतीक्षा", "नागरिकाच्या उत्तराची प्रतीक्षा"],
+    "No follow-up messages yet.": ["अभी कोई फ़ॉलो-अप संदेश नहीं है।", "अजून कोणतेही पाठपुरावा संदेश नाहीत."],
+    "No activity recorded yet.": ["अभी तक कोई गतिविधि दर्ज नहीं की गई है।", "अजून कोणतीही नोंद नाही."],
+    "Draft saved.": ["ड्राफ़्ट सहेजा गया।", "मसुदा जतन केला."],
+    "Draft deleted.": ["ड्राफ़्ट हटाया गया।", "मसुदा हटवला."],
+    "Complaint deleted.": ["शिकायत हटाई गई।", "तक्रार हटवली."],
+    "Complaint reopened.": ["शिकायत पुनः खोली गई।", "तक्रार पुन्हा उघडली."],
+    "Reply sent.": ["उत्तर भेजा गया।", "उत्तर पाठवले."],
+    "Please enter your complaint first.": ["कृपया पहले अपनी शिकायत दर्ज करें।", "कृपया आधी तुमची तक्रार लिहा."],
+    "Still unable to reach the server. Pending submissions remain saved.": [
+      "अभी भी सर्वर से संपर्क नहीं हो पा रहा है। लंबित शिकायतें सुरक्षित रूप से सहेजी गई हैं।",
+      "अजूनही सर्व्हरशी संपर्क होऊ शकत नाही. प्रलंबित तक्रारी सुरक्षितपणे जतन केलेल्या आहेत."
+    ],
+    "Still waiting for connection. Saved safely in offline queue.": [
+      "अभी भी कनेक्शन की प्रतीक्षा है। ऑफ़लाइन कतार में सुरक्षित रूप से सहेजा गया।",
+      "अजूनही कनेक्शनची प्रतीक्षा आहे. ऑफलाईन रांगेत सुरक्षितपणे जतन केले."
+    ],
+    "Internet restored — pending grievance(s) submitted successfully!": [
+      "इंटरनेट बहाल हो गया — लंबित शिकायतें सफलतापूर्वक जमा हो गईं!",
+      "इंटरनेट पुन्हा सुरू झाले — प्रलंबित तक्रारी यशस्वीरित्या सादर झाल्या!"
+    ],
+    "Could not use the microphone. Allow access and open the site on localhost or HTTPS.": [
+      "माइक्रोफ़ोन का उपयोग नहीं हो सका। अनुमति दें और साइट को localhost या HTTPS पर खोलें।",
+      "मायक्रोफोन वापरता आला नाही. परवानगी द्या आणि साईट localhost किंवा HTTPS वर उघडा."
+    ],
+    "You are offline. Your grievance has NOT been submitted yet — it is saved in IndexedDB and will auto-retry when internet returns.": [
+      "आप ऑफ़लाइन हैं। आपकी शिकायत अभी जमा नहीं हुई है — यह सुरक्षित रूप से सहेजी गई है और इंटरनेट आने पर अपने-आप जमा होगी।",
+      "तुम्ही ऑफलाईन आहात. तुमची तक्रार अजून सादर झालेली नाही — ती सुरक्षितपणे जतन केली आहे आणि इंटरनेट आल्यावर आपोआप सादर होईल."
+    ],
+    "You appear to be offline or the server is unreachable. Your grievance has NOT reached the server yet and is queued locally.": [
+      "आप ऑफ़लाइन हैं या सर्वर उपलब्ध नहीं है। आपकी शिकायत अभी सर्वर तक नहीं पहुँची है और स्थानीय रूप से कतार में रखी गई है।",
+      "तुम्ही ऑफलाईन आहात किंवा सर्व्हर उपलब्ध नाही. तुमची तक्रार अजून सर्व्हरपर्यंत पोहोचलेली नाही आणि स्थानिक रांगेत ठेवली आहे."
+    ],
+    "Connection lost while submitting. Saved locally with your idempotency key — retrying will NOT create a duplicate.": [
+      "जमा करते समय कनेक्शन टूट गया। सुरक्षित रूप से स्थानीय रूप में सहेजा गया — पुनः प्रयास करने पर डुप्लिकेट नहीं बनेगा।",
+      "सादर करताना कनेक्शन तुटले. स्थानिकरीत्या सुरक्षित जतन केले — पुन्हा प्रयत्न केल्यास डुप्लिकेट तयार होणार नाही."
+    ],
+    "HIGH priority": ["उच्च प्राथमिकता", "उच्च प्राधान्य"],
+    "CRITICAL priority": ["गंभीर प्राथमिकता", "गंभीर प्राधान्य"],
+    "MEDIUM priority": ["मध्यम प्राथमिकता", "मध्यम प्राधान्य"],
+    "LOW priority": ["निम्न प्राथमिकता", "कमी प्राधान्य"],
+    "High priority": ["उच्च प्राथमिकता", "उच्च प्राधान्य"],
+    "Critical priority": ["गंभीर प्राथमिकता", "गंभीर प्राधान्य"],
+    "Medium priority": ["मध्यम प्राथमिकता", "मध्यम प्राधान्य"],
+    "Low priority": ["निम्न प्राथमिकता", "कमी प्राधान्य"],
+    "Response requested": ["उत्तर अपेक्षित", "उत्तर आवश्यक"],
+    "Share requested details": ["मांगा गया विवरण साझा करें", "मागितलेला तपशील लिहा"],
+    "PIN changed successfully.": ["पिन सफलतापूर्वक बदला गया।", "पिन यशस्वीरित्या बदलला."],
+    "Password changed successfully.": ["पासवर्ड सफलतापूर्वक बदला गया।", "पासवर्ड यशस्वीरित्या बदलला."],
+    "PIN updated successfully!": ["पिन सफलतापूर्वक अपडेट हुआ!", "पिन यशस्वीरित्या अपडेट झाला!"],
+    "Password updated successfully!": ["पासवर्ड सफलतापूर्वक अपडेट हुआ!", "पासवर्ड यशस्वीरित्या अपडेट झाला!"],
+    "Your session has been refreshed and other devices have been signed out.": [
+      "आपका सत्र ताज़ा कर दिया गया है और अन्य उपकरण साइन आउट कर दिए गए हैं।",
+      "तुमचे सत्र ताजे केले गेले आहे आणि इतर डिव्हाइसेस साइन आउट झाले आहेत."
+    ],
+    "Current 4-digit PIN": ["वर्तमान 4-अंकीय पिन", "सध्याचा 4-अंकी पिन"],
+    "New 4-digit PIN": ["नया 4-अंकीय पिन", "नवीन 4-अंकी पिन"],
+    "Confirm New 4-digit PIN": ["नए 4-अंकीय पिन की पुष्टि करें", "नवीन 4-अंकी पिनची खात्री करा"],
+    "Clear chat": ["चैट साफ़ करें", "चॅट साफ करा"],
+    "Minimize": ["छोटा करें", "लहान करा"],
+    "Send": ["भेजें", "पाठवा"],
+    "What is the status of my complaint?": ["मेरी शिकायत की स्थिति क्या है?", "माझ्या तक्रारीची स्थिती काय आहे?"],
+    "How do I file a complaint?": ["मैं शिकायत कैसे दर्ज करूँ?", "मी तक्रार कशी नोंदवू?"],
+    "Ask me anything about Sukrut...": ["सुकृत के बारे में कुछ भी पूछें...", "सुकृतबद्दल काहीही विचारा..."],
+    "Select an option": ["एक विकल्प चुनें", "एक पर्याय निवडा"],
+    "Choose a category": ["एक श्रेणी चुनें", "एक श्रेणी निवडा"],
+
+    // --- Departments (instant 0ms translation) ---
+    "Water Operations Cell": ["जल संचालन प्रकोष्ठ", "पाणी व्यवस्थापन कक्ष"],
+    "Water Supply Department": ["जल आपूर्ति विभाग", "पाणी पुरवठा विभाग"],
+    "Public Works Department": ["लोक निर्माण विभाग", "सार्वजनिक बांधकाम विभाग"],
+    "Sanitation Department": ["स्वच्छता विभाग", "स्वच्छता विभाग"],
+    "Public Health Department": ["लोक स्वास्थ्य विभाग", "सार्वजनिक आरोग्य विभाग"],
+    "Electricity Distribution Department": ["विद्युत वितरण विभाग", "वीज वितरण विभाग"],
+    "Revenue Department": ["राजस्व विभाग", "महसूल विभाग"],
+    "Rural Development Department": ["ग्रामीण विकास विभाग", "ग्रामीण विकास विभाग"],
+    "Municipal Administration": ["नगर प्रशासन", "नगरपालिका प्रशासन"],
+    "Women and Child Development Department": ["महिला एवं बाल विकास विभाग", "महिला व बाल विकास विभाग"],
+    "Social Justice Department": ["सामाजिक न्याय विभाग", "सामाजिक न्याय विभाग"],
+    "Education Department": ["शिक्षा विभाग", "शिक्षण विभाग"],
+    "Transport Department": ["परिवहन विभाग", "परिवहन विभाग"],
+    "Agriculture Department": ["कृषि विभाग", "कृषी विभाग"],
+    "Animal Husbandry Department": ["पशुपालन विभाग", "पशुसंवर्धन विभाग"],
+    "Food and Civil Supplies Department": ["खाद्य एवं नागरिक आपूर्ति विभाग", "अन्न व नागरी पुरवठा विभाग"],
+    "Police / Public Safety Liaison": ["पुलिस / जन सुरक्षा संपर्क", "पोलीस / सार्वजनिक सुरक्षा कक्ष"],
+    "District Women Support Cell": ["ज़िला महिला सहायता प्रकोष्ठ", "जिल्हा महिला सहाय्य कक्ष"],
+    "District Child Protection Unit": ["ज़िला बाल संरक्षण इकाई", "जिल्हा बाल संरक्षण कक्ष"],
+    "Disaster Management Cell": ["आपदा प्रबंधन प्रकोष्ठ", "आपत्ती व्यवस्थापन कक्ष"],
+    "District Grievance Coordination Cell": ["ज़िला शिकायत समन्वय प्रकोष्ठ", "जिल्हा तक्रार समन्वय कक्ष"],
+    "Other Office / Cell": ["अन्य कार्यालय / प्रकोष्ठ", "इतर कार्यालय / कक्ष"]
   };
 
   // Dynamic patterns for strings containing numbers/names
@@ -379,6 +480,14 @@
     [/^Saved Unfinished Drafts \((\d+)\)$/, (m, lang) => lang === "hi" ? `सहेजे गए अधूरे ड्राफ़्ट (${m[1]})` : `जतन केलेले अपूर्ण मसुदे (${m[1]})`],
     [/^Pending Offline Submissions \((\d+)\)$/, (m, lang) => lang === "hi" ? `लंबित ऑफ़लाइन शिकायतें (${m[1]})` : `प्रलंबित ऑफलाईन तक्रारी (${m[1]})`],
     [/^Follow-ups & Reminders \((\d+) unread\)$/, (m, lang) => lang === "hi" ? `फ़ॉलो-अप और रिमाइंडर (${m[1]} अपठित)` : `पाठपुरावा आणि स्मरणपत्रे (${m[1]} न वाचलेले)`],
+    [/^Retry pending \((\d+)\)$/, (m, lang) => lang === "hi" ? `लंबित पुनः प्रयास करें (${m[1]})` : `प्रलंबित पुन्हा प्रयत्न करा (${m[1]})`],
+    [/^Draft saved • (.+)$/, (m, lang) => lang === "hi" ? `ड्राफ़्ट सहेजा गया • ${m[1]}` : `मसुदा जतन • ${m[1]}`],
+    [/^Resumed draft • saved (.+)$/, (m, lang) => lang === "hi" ? `ड्राफ़्ट पुनः खोला गया • ${m[1]}` : `मसुदा पुन्हा उघडला • ${m[1]}`],
+    [/^Reports in this cluster: (.+)$/, (m, lang) => lang === "hi" ? `इस समूह में रिपोर्ट: ${m[1]}` : `या गटातील तक्रारी: ${m[1]}`],
+    [/^Complaint (\S+) submitted successfully\.?(.*)$/, (m, lang) => lang === "hi" ? `शिकायत ${m[1]} सफलतापूर्वक जमा हो गई।${m[2]}` : `तक्रार ${m[1]} यशस्वीरित्या सादर झाली.${m[2]}`],
+    [/^Complaint (\S+) submitted\.?(.*)$/, (m, lang) => lang === "hi" ? `शिकायत ${m[1]} जमा की गई।${m[2]}` : `तक्रार ${m[1]} सादर झाली.${m[2]}`],
+    [/^Synced (\d+) pending grievance\(s\) successfully\.$/, (m, lang) => lang === "hi" ? `${m[1]} लंबित शिकायतें सफलतापूर्वक सिंक हुईं।` : `${m[1]} प्रलंबित तक्रारी यशस्वीरित्या सिंक झाल्या.`],
+    [/^Attached for draft: (.+)$/, (m, lang) => lang === "hi" ? `ड्राफ़्ट के लिए संलग्न: ${m[1]}` : `मसुद्यासाठी जोडले: ${m[1]}`],
     [/^Active (Supervisors|Duty Officers) \(Accepted\)$/, (m, lang) => lang === "hi" ? `सक्रिय ${m[1] === "Supervisors" ? "पर्यवेक्षक" : "ड्यूटी अधिकारी"} (स्वीकृत)` : `सक्रिय ${m[1] === "Supervisors" ? "पर्यवेक्षक" : "ड्युटी अधिकारी"} (स्वीकृत)`],
     [/^(\d+) officer\(s\)$/, (m, lang) => lang === "hi" ? `${m[1]} अधिकारी` : `${m[1]} अधिकारी`],
     [/^(\d+) record\(s\)$/, (m, lang) => lang === "hi" ? `${m[1]} रिकॉर्ड` : `${m[1]} नोंदी`],
@@ -386,17 +495,170 @@
   ];
 
   const textOrig = new WeakMap();
+  const textLast = new WeakMap();
   const attrOrig = new WeakMap();
+  const attrLast = new WeakMap();
   let applying = false;
   let rafId = null;
 
-  function getLang() {
+  function isCitizenLoggedIn() {
+    try {
+      const u = JSON.parse(sessionStorage.getItem("user"));
+      return Boolean(u && u.access_token && u.role === "CITIZEN");
+    } catch {
+      return false;
+    }
+  }
+
+  function getSavedLang() {
     try {
       const v = localStorage.getItem(STORAGE_KEY);
       return SUPPORTED.includes(v) ? v : "en";
     } catch {
       return "en";
     }
+  }
+
+  function getLang() {
+    return isCitizenLoggedIn() ? getSavedLang() : "en";
+  }
+
+  // --- Real-time dynamic translation cache & queue (Citizen-only fallback) ---
+  // Static DICT & PATTERNS translate instantly (0ms, offline).
+  // Any dynamic instructions/messages not in DICT (API messages, category names,
+  // missing-field questions, AI summaries, chatbot replies, etc.) are translated
+  // automatically via the free translation endpoint and cached in localStorage.
+  const TR_CACHE_KEY = "sukrut_tr_cache_v1";
+  let trCache = {};
+  try { trCache = JSON.parse(localStorage.getItem(TR_CACHE_KEY) || "{}") || {}; } catch { trCache = {}; }
+  let trSaveTimer = null;
+  const inflight = new Set();
+  const pendingNodes = new Map(); // cacheKey -> Set<Text>
+  const batchQueue = new Map();   // lang -> Map<core, ck>
+  let batchTimer = null;
+
+  function cacheKey(lang, text) {
+    return `${lang}\n${text}`;
+  }
+
+  function applyTranslationToNodes(lang, ck, translated) {
+    if (getLang() !== lang) return;
+    const nodes = pendingNodes.get(ck);
+    if (!nodes) return;
+    applying = true;
+    try {
+      nodes.forEach(node => {
+        if (!node.isConnected) return;
+        const orig = textOrig.get(node) || node.nodeValue || "";
+        const m = orig.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        const next = m ? (m[1] + translated + m[3]) : translated;
+        node.nodeValue = next;
+        textLast.set(node, next);
+      });
+    } finally {
+      applying = false;
+    }
+    pendingNodes.delete(ck);
+  }
+
+  async function flushTranslationBatch() {
+    batchTimer = null;
+    const entries = [...batchQueue.entries()];
+    batchQueue.clear();
+    for (const [lang, itemMap] of entries) {
+      if (getLang() !== lang || !itemMap.size) continue;
+      const items = [...itemMap.entries()];
+      for (let i = 0; i < items.length; i += 40) {
+        const chunk = items.slice(i, i + 40);
+        const texts = chunk.map(([core]) => core);
+        let translations = null;
+        try {
+          if (typeof api !== "undefined" && typeof api.translateBatch === "function") {
+            const res = await api.translateBatch(lang, texts);
+            if (Array.isArray(res?.translations) && res.translations.length === texts.length) {
+              translations = res.translations;
+            }
+          }
+        } catch {
+          // Backend route unavailable — fall back to direct Google Translate below
+        }
+        if (!translations) {
+          translations = await Promise.all(texts.map(async core => {
+            try {
+              const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(lang)}&dt=t&q=${encodeURIComponent(core)}`;
+              const res = await fetch(url);
+              if (!res.ok) return null;
+              const data = await res.json();
+              return Array.isArray(data?.[0])
+                ? data[0].map(part => (Array.isArray(part) ? part[0] : "")).join("").trim()
+                : null;
+            } catch {
+              return null;
+            }
+          }));
+        }
+        chunk.forEach(([core, ck], idx) => {
+          inflight.delete(ck);
+          const tr = translations[idx];
+          if (tr && typeof tr === "string" && tr.trim()) {
+            const val = tr.trim();
+            trCache[ck] = val;
+            applyTranslationToNodes(lang, ck, val);
+          } else {
+            pendingNodes.delete(ck);
+          }
+        });
+        saveTrCache();
+      }
+    }
+  }
+
+  function queueDynamicTranslation(lang, core, ck, node) {
+    if (!pendingNodes.has(ck)) pendingNodes.set(ck, new Set());
+    pendingNodes.get(ck).add(node);
+    if (inflight.has(ck)) return;
+    inflight.add(ck);
+    if (!batchQueue.has(lang)) batchQueue.set(lang, new Map());
+    batchQueue.get(lang).set(core, ck);
+    if (batchTimer === null) {
+      batchTimer = setTimeout(flushTranslationBatch, 60);
+    }
+  }
+
+  function saveTrCache() {
+    clearTimeout(trSaveTimer);
+    trSaveTimer = setTimeout(() => {
+      try {
+        const keys = Object.keys(trCache);
+        if (keys.length > 600) {
+          keys.slice(0, keys.length - 600).forEach(k => delete trCache[k]);
+        }
+        localStorage.setItem(TR_CACHE_KEY, JSON.stringify(trCache));
+      } catch { }
+    }, 600);
+  }
+
+  function shouldAutoTranslate(text) {
+    if (!text || text.length < 2 || text.length > 500) return false;
+    if (!/[A-Za-z]{2,}/.test(text)) return false;
+    if (/^(GRV|INV|TASK|HS|EV|ATT)-[\w-]+$/i.test(text)) return false;
+    if (/^https?:\/\//i.test(text)) return false;
+    if (/^[\w.+-]+@[\w-]+\.[\w.-]+$/.test(text)) return false;
+    if (/^(Sukrut|AI|OTP|MFA|SLA|PDF|PNG|JPG|WEBP|ID|PIN)$/i.test(text)) return false;
+    return true;
+  }
+
+  function translateSegment(core, lang) {
+    if (!core || lang === "en") return core;
+    const entry = DICT[core];
+    if (entry) return lang === "hi" ? entry[0] : entry[1];
+    for (const [re, fn] of PATTERNS) {
+      const m = core.match(re);
+      if (m) return fn(m, lang);
+    }
+    const ck = cacheKey(lang, core);
+    if (ck in trCache) return trCache[ck];
+    return core;
   }
 
   function translate(raw, lang = getLang()) {
@@ -406,13 +668,15 @@
     const [, lead, core, trail] = match;
     if (!core) return raw;
 
-    const entry = DICT[core];
-    if (entry) {
-      return lead + (lang === "hi" ? entry[0] : entry[1]) + trail;
-    }
-    for (const [re, fn] of PATTERNS) {
-      const m = core.match(re);
-      if (m) return lead + fn(m, lang) + trail;
+    const whole = translateSegment(core, lang);
+    if (whole !== core) return lead + whole + trail;
+
+    // Split bullet-delimited metadata like "GRV-2026-0026 • Water Operations Cell"
+    if (core.includes(" • ")) {
+      const parts = core.split(" • ");
+      const mapped = parts.map(p => translateSegment(p.trim(), lang));
+      const joined = mapped.join(" • ");
+      if (joined !== core) return lead + joined + trail;
     }
     return raw;
   }
@@ -431,35 +695,52 @@
     if (node.nodeType === 3) {
       const parent = node.parentElement;
       if (!parent || isSkippedElement(parent)) return;
-      if (!textOrig.has(node)) {
-        textOrig.set(node, node.nodeValue);
-      } else if (lang === "en") {
-        // Restore original English
-        const orig = textOrig.get(node);
-        if (node.nodeValue !== orig) node.nodeValue = orig;
-        return;
+      const cur = node.nodeValue;
+      if (!textOrig.has(node) || (textLast.has(node) && cur !== textLast.get(node))) {
+        textOrig.set(node, cur);
       }
       const orig = textOrig.get(node);
       const next = lang === "en" ? orig : translate(orig, lang);
       if (node.nodeValue !== next) node.nodeValue = next;
+      textLast.set(node, next);
+
+      if (lang !== "en" && /[A-Za-z]{3,}/.test(next)) {
+        const m = orig.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        const core = m ? m[2] : "";
+        if (shouldAutoTranslate(core) && next === orig) {
+          const ck = cacheKey(lang, core);
+          if (!(ck in trCache)) {
+            queueDynamicTranslation(lang, core, ck, node);
+          }
+        }
+      }
       return;
     }
     if (node.nodeType !== 1) return;
     if (isSkippedElement(node)) return;
 
-    // Preserve attributes
+    // Preserve attributes & detect dynamic JS updates
     const attrs = ["placeholder", "title", "aria-label"];
     let savedAttrs = attrOrig.get(node);
+    let lastAttrs = attrLast.get(node);
     if (!savedAttrs) {
       savedAttrs = {};
       attrOrig.set(node, savedAttrs);
     }
+    if (!lastAttrs) {
+      lastAttrs = {};
+      attrLast.set(node, lastAttrs);
+    }
     for (const a of attrs) {
       if (node.hasAttribute(a)) {
-        if (!(a in savedAttrs)) savedAttrs[a] = node.getAttribute(a);
+        const curAttr = node.getAttribute(a);
+        if (!(a in savedAttrs) || (a in lastAttrs && curAttr !== lastAttrs[a])) {
+          savedAttrs[a] = curAttr;
+        }
         const orig = savedAttrs[a];
         const next = lang === "en" ? orig : translate(orig, lang);
         if (node.getAttribute(a) !== next) node.setAttribute(a, next);
+        lastAttrs[a] = next;
       }
     }
 
@@ -489,14 +770,25 @@
 
   function setLang(lang, { notify = true } = {}) {
     const next = SUPPORTED.includes(lang) ? lang : "en";
-    try { localStorage.setItem(STORAGE_KEY, next); } catch {}
+    try { localStorage.setItem(STORAGE_KEY, next); } catch { }
     document.documentElement.lang = next;
     const sel = document.getElementById("langSelect");
     if (sel && sel.value !== next) sel.value = next;
     apply(document.body);
     if (notify) {
-      dispatchEvent(new CustomEvent("sukrut:langchange", { detail: { lang: next } }));
+      dispatchEvent(new CustomEvent("sukrut:langchange", { detail: { lang: getLang() } }));
     }
+  }
+
+  function syncForRole() {
+    mountHeaderDropdown();
+    const wrap = document.getElementById("langSwitchWrap");
+    const sel = document.getElementById("langSelect");
+    const allowed = isCitizenLoggedIn();
+    if (wrap) wrap.hidden = !allowed;
+    const effective = getLang();
+    if (sel && sel.value !== effective) sel.value = effective;
+    apply(document.body);
   }
 
   function mountHeaderDropdown() {
@@ -505,16 +797,16 @@
     const wrap = document.createElement("div");
     wrap.id = "langSwitchWrap";
     wrap.className = "lang-switch";
+    wrap.hidden = !isCitizenLoggedIn();
     wrap.innerHTML = `<label class="sr-only" for="langSelect">UI Language</label>
       <span class="lang-ico" aria-hidden="true">🌐</span>
       <select id="langSelect" aria-label="Select UI language">
         <option value="en">English</option>
-        <option value="hi">हिन्दी (Hindi)</option>
-        <option value="mr">मराठी (Marathi)</option>
+        <option value="hi">हिन्दी</option>
+        <option value="mr">मराठी</option>
       </select>`;
-    const nav = document.getElementById("nav");
-    if (nav) header.insertBefore(wrap, nav);
-    else header.appendChild(wrap);
+    // Keep the language selector neatly pinned on the right edge of the header bar
+    header.appendChild(wrap);
 
     const sel = document.getElementById("langSelect");
     sel.value = getLang();
@@ -531,18 +823,19 @@
   }
 
   function init() {
-    mountHeaderDropdown();
-    document.documentElement.lang = getLang();
-    apply(document.body);
+    syncForRole();
     if (typeof MutationObserver !== "undefined") {
       new MutationObserver(scheduleApply).observe(document.body, {
         childList: true,
-        subtree: true
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["placeholder", "title", "aria-label"]
       });
     }
   }
 
-  window.SukrutI18n = { getLang, setLang, t: translate, apply, mountHeaderDropdown };
+  window.SukrutI18n = { getLang, setLang, t: translate, apply, syncForRole, mountHeaderDropdown };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);
   } else {

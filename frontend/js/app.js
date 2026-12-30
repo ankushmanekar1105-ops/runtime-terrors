@@ -6,7 +6,8 @@ const date = v => v ? new Date(/Z|[+-]\d\d:\d\d$/.test(v) ? v : v + "Z").toLocal
 const values = form => Object.fromEntries(new FormData(form));
 let toastTimer;
 function toast(msg) {
-  $("#toast").textContent = msg;
+  const out = window.SukrutI18n ? window.SukrutI18n.t(String(msg ?? "")) : msg;
+  $("#toast").textContent = out;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($("#toast").textContent = ""), 5000);
 }
@@ -1801,7 +1802,9 @@ function render() {
     };
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     const params = new URLSearchParams(queryStr);
-    return forgotPasswordView(params.get("token") || "");
+    forgotPasswordView(params.get("token") || "");
+    if (window.SukrutI18n) window.SukrutI18n.syncForRole();
+    return;
   }
   if (page === "accept-invite") {
     $("#nav").innerHTML = user
@@ -1816,15 +1819,18 @@ function render() {
     };
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     const params = new URLSearchParams(queryStr);
-    return window.renderAcceptInviteView
-      ? window.renderAcceptInviteView()
-      : acceptInviteView(params.get("token") || "");
+    if (window.renderAcceptInviteView) window.renderAcceptInviteView();
+    else acceptInviteView(params.get("token") || "");
+    if (window.SukrutI18n) window.SukrutI18n.syncForRole();
+    return;
   }
   if (!user || !user.access_token) {
     if (user) session.user = null;
     $("#nav").innerHTML = "";
     if (window.syncChatbotAuth) window.syncChatbotAuth();
-    return home();
+    home();
+    if (window.SukrutI18n) window.SukrutI18n.syncForRole();
+    return;
   }
   const roleKey = user.role === "OFFICER" ? "DUTY_OFFICER" : user.role;
   const links = roleKey === "POLICY_ADMIN"
@@ -1891,7 +1897,7 @@ function render() {
   };
   (routes[current] || dashView)();
   attachPasswordToggles(app);
-  if (window.SukrutI18n) window.SukrutI18n.apply(document.body);
+  if (window.SukrutI18n) window.SukrutI18n.syncForRole();
 }
 addEventListener("online", async () => {
   if (window.SukrutOffline && session.user?.role === "CITIZEN") {

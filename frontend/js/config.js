@@ -77,6 +77,7 @@ const ROUTES = {
   escalations: "/api/officer/escalations",
   securityEvents: "/api/admin/security-events",
   securityDemo: "/api/admin/security-events/demo",
+  translate: "/api/translate",
   staffInvitations: "/api/staff/invitations",
   staffInvite: "/api/auth/invitations",
   staffInviteAccept: "/api/auth/invitations/accept",

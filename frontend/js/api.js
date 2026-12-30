@@ -119,6 +119,7 @@ const api = {
   escalations: async () => request(route("escalations")),
   securityEvents: async () => request(route("securityEvents")),
   runSecurityDemo: () => post("securityDemo", {}),
+  translateBatch: (target_lang, texts) => post("translate", { target_lang, texts }),
   listStaffInvitations: async () => request(route("staffInvitations")),
   inviteStaff: (body, idempotencyKey) => post("staffInvite", body, "", { "Idempotency-Key": idempotencyKey }),
   acceptStaffInvite: body => post("staffInviteAccept", body),
