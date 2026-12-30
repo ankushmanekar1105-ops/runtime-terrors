@@ -355,6 +355,18 @@ class CitizenVerificationToken(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+class PasswordResetToken(Base):
+    """Single-use password / PIN reset token digest (15 min TTL)."""
+
+    __tablename__ = "password_reset_tokens"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    token_digest = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 class AccountAuditEvent(Base):
     """Redacted account lifecycle audit log (never stores passwords, raw tokens, or PII secrets)."""
 
