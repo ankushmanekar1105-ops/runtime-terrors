@@ -70,5 +70,9 @@ const api = {
   policyPreview: async v => request(route("policyPreview", v)),
   policyCompare: async (fromV, toV) => request(`${route("policyCompare")}?from_v=${encodeURIComponent(fromV)}&to_v=${encodeURIComponent(toV)}`),
   policyImpact: async v => request(route("policyImpact", v)),
-  policyDemoReset: () => post("policyDemoReset", { confirm: "RESET_DEMO_POLICY" })
+  policyDemoReset: () => post("policyDemoReset", { confirm: "RESET_DEMO_POLICY" }),
+  seniorOfficers: async () => request(route("seniorOfficers")),
+  inviteSeniorOfficer: body => post("seniorOfficerInvite", body),
+  revokeInvitation: (id, reason = "Revoked by Policy Admin") => post("inviteRevoke", { reason }, id),
+  acceptInvitation: body => post("inviteAccept", body)
 };
