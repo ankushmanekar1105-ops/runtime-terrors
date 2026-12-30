@@ -3,23 +3,23 @@
  * open the portal, draft reports, and queue submissions in IndexedDB.
  * Never caches /api/ responses so submission status is always honest.
  */
-const CACHE_NAME = "sukrut-shell-v12";
+const CACHE_NAME = "sukrut-shell-v13";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
-  "./css/styles.css?v=20261230h",
-  "./css/chatbot.css?v=20261230h",
-  "./js/config.js?v=20261230h",
-  "./js/api.js?v=20261230h",
-  "./js/offline.js?v=20261230h",
-  "./js/categories.js?v=20261230h",
-  "./js/roles.js?v=20261230h",
-  "./js/app.js?v=20261230h",
-  "./js/officers.js?v=20261230h",
-  "./js/evidence.js?v=20261230h",
-  "./js/hotspots.js?v=20261230h",
-  "./js/tasks.js?v=20261230h",
-  "./js/chatbot.js?v=20261230h"
+  "./css/styles.css?v=20261230i",
+  "./css/chatbot.css?v=20261230i",
+  "./js/config.js?v=20261230i",
+  "./js/api.js?v=20261230i",
+  "./js/offline.js?v=20261230i",
+  "./js/categories.js?v=20261230i",
+  "./js/roles.js?v=20261230i",
+  "./js/app.js?v=20261230i",
+  "./js/officers.js?v=20261230i",
+  "./js/evidence.js?v=20261230i",
+  "./js/hotspots.js?v=20261230i",
+  "./js/tasks.js?v=20261230i",
+  "./js/chatbot.js?v=20261230i"
 ];
 
 self.addEventListener("install", event => {

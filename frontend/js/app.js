@@ -392,7 +392,7 @@ function fileView() {
       <label>Area type<select name="area" required><option value="">Choose one</option><option>Urban</option><option>Rural</option></select></label>
       <label>Area or ward<input name="locality" placeholder="For example, Ward 4, near the bus stand"></label>
       <label>Your complaint<textarea name="raw_text" required></textarea></label>
-      <label>Optional photo note/attachment (saved in draft)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
+      <label>Optional photo attachment (uploaded to storage on submit)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
       <div class="draft-bar">
         <span id="draftStatus">Auto-save ready</span>
         <button type="button" class="ghost" id="saveDraftNow" style="padding:.35rem .85rem;min-height:0">Save draft</button>
@@ -410,6 +410,7 @@ function fileView() {
   const attachInput = $("#draftAttachment");
   const attachInfo = $("#draftAttachInfo");
   let draftAttachmentMeta = {};
+  let selectedAttachmentFile = null;
   let currentDraftId = activeDraftId;
   activeDraftId = null;
 
@@ -425,8 +426,9 @@ function fileView() {
     attachInput.addEventListener("change", () => {
       const f = attachInput.files?.[0];
       if (!f) return;
+      selectedAttachmentFile = f;
       draftAttachmentMeta = { name: f.name, size: f.size, type: f.type };
-      attachInfo.textContent = `Attached for draft: ${f.name} (${Math.round(f.size / 1024)} KB)`;
+      attachInfo.textContent = `Ready to upload on submit: ${f.name} (${Math.round(f.size / 1024)} KB)`;
       if (f.size <= 350 * 1024) {
         const reader = new FileReader();
         reader.onload = () => {
@@ -712,9 +714,32 @@ function fileView() {
       };
       try {
         const r = await api.submit(submitBody, submissionIdemKey);
+        let photoNote = "";
+        let photoToUpload = selectedAttachmentFile;
+        if (!photoToUpload && draftAttachmentMeta?.data_url) {
+          try {
+            const blob = await (await fetch(draftAttachmentMeta.data_url)).blob();
+            photoToUpload = new File([blob], draftAttachmentMeta.name || "issue.jpg", { type: draftAttachmentMeta.type || blob.type || "image/jpeg" });
+          } catch (_) {}
+        }
+        if (photoToUpload) {
+          try {
+            const det = await api.detail(r.grievance_id).catch(() => null);
+            const fd = new FormData();
+            fd.append("file", photoToUpload, photoToUpload.name || "issue.jpg");
+            fd.append("purpose", "ISSUE");
+            fd.append("rev", String(det?.rev ?? 1));
+            const idem = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `issue-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            const up = await api.uploadCaseImage(r.grievance_id, fd, idem);
+            if (up?.attachment_id) await api.scanAttachment(up.attachment_id);
+            photoNote = " Photo uploaded & scanned.";
+          } catch (upErr) {
+            photoNote = ` (Photo upload failed: ${upErr.message})`;
+          }
+        }
         if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
         SukrutOffline.setLastSyncedAt(r.last_synced_at);
-        toast(`Complaint ${r.grievance_id} submitted.`);
+        toast(`Complaint ${r.grievance_id} submitted.${photoNote}`);
         location.hash = "mine";
       } catch (err) {
         if (isNetworkFailure(err)) {
