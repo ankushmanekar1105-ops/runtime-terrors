@@ -57,6 +57,7 @@ class StaffInvitationRequest(BaseModel):
     district: Optional[str] = Field(default=None, max_length=100)
     department_id: Optional[str] = Field(default=None, max_length=32)
     taluka: Optional[str] = Field(default=None, max_length=100)
+    frontend_origin: Optional[str] = Field(default=None, max_length=255)
 
 
 class StaffInvitationResponse(BaseModel):
@@ -67,6 +68,12 @@ class StaffInvitationResponse(BaseModel):
     taluka: Optional[str] = None
     status: str
     expires_at: str
+    activation_url: Optional[str] = None
+    whatsapp_url: Optional[str] = None
+    mailto_url: Optional[str] = None
+    message_text: Optional[str] = None
+    email_sent: bool = False
+    email_note: str = ""
 
 
 class AcceptInvitationRequest(BaseModel):

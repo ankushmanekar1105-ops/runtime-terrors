@@ -88,11 +88,7 @@ function home(role = "CITIZEN", signup = false) {
     <section class="band"><h2>What you can report</h2>${gallery()}</section>
     <section class="band"><h2>Waste less, keep your area clean</h2>
       <div class="rs">${rs.map(([f, h, p]) => `<article><img src="img/${f}.svg" alt=""><h3>${h}</h3><p>${p}</p></article>`).join("")}</div></section>
-    <section class="band"><h2>Complaints on Sukrut so far</h2><div id="public"></div></section>
-    <section class="band"><h2>Public grievances across India</h2>
-      <p class="muted">Government of India’s CPGRAMS portal, 2016 to 28 February 2026. These are not Sukrut’s figures.</p>
-      ${chart(20419829, 293915, 0, [["Registered, 2016 to Feb 2026", 20264118], ["Carried over from before 2016", 449626]], "2.07 Cr", "global")}
-      <p class="muted">“Closed” means disposed of by a department, which may not mean the citizen was satisfied. <a href="https://www.pib.gov.in/PressReleasePage.aspx?PRID=2247914" target="_blank" rel="noopener">Source: Press Information Bureau</a></p></section>`;
+    <section class="band"><h2>Complaints on Sukrut so far</h2><div id="public"></div></section>`;
   const box = $("#public");
   load(box, async () => {
     const n = await api.stats();
@@ -117,7 +113,7 @@ function home(role = "CITIZEN", signup = false) {
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
     </form>
-    ${officer ? "" : `<p class="muted" style="margin:1rem 0 0">${signup ? "Already registered?" : "New here?"} <button type="button" class="link" id="swap">${signup ? "Sign in" : "Create an account"}</button></p>`}`;
+    ${officer ? `<p class="muted" style="margin:1rem 0 0">Have an invitation token? <a href="#accept-invite">Activate your staff account</a></p>` : `<p class="muted" style="margin:1rem 0 0">${signup ? "Already registered?" : "New here?"} <button type="button" class="link" id="swap">${signup ? "Sign in" : "Create an account"}</button></p>`}`;
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
   if (officer) {
     const roleEl = $("#officerRole"), deptWrap = $("#officerDepartmentWrap"), deptEl = $("#officerDepartment");
@@ -156,8 +152,16 @@ function home(role = "CITIZEN", signup = false) {
         officer_department_id: officerDepartment,
         officer_department: officerDepartment ? getDepartmentPostLabel(officerDepartment) : ""
       };
-      const r = session.user.role;
-      location.hash = r === "POLICY_ADMIN" ? "policy-admin" : (["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(r) ? "queue" : "home");
+      const r = session.user.role === "OFFICER" ? "DUTY_OFFICER" : session.user.role;
+      location.hash = r === "POLICY_ADMIN"
+        ? "policy-admin"
+        : r === "SENIOR_OFFICER"
+          ? "senior-overview"
+          : r === "SUPERVISOR"
+            ? "supervisor-overview"
+            : r === "DUTY_OFFICER"
+              ? "duty-overview"
+              : "home";
       return;
     }
     if (signup) {
@@ -221,21 +225,6 @@ let mode = "type", prefillService = null, activeDraftId = null;
 function isNetworkFailure(err) {
   const msg = String(err?.message || "");
   return !navigator.onLine || msg.includes("Cannot reach the server") || err?.name === "TypeError";
-}
-
-function renderOfflineStatusPill() {
-  const top = $(".top");
-  if (!top) return;
-  let pill = $("#net-status");
-  if (!pill) {
-    pill = document.createElement("span");
-    pill.id = "net-status";
-    pill.className = "net-pill";
-    top.appendChild(pill);
-  }
-  const online = navigator.onLine;
-  pill.className = `net-pill${online ? "" : " offline"}`;
-  pill.innerHTML = `<i aria-hidden="true"></i><span>${online ? "Online" : "Offline (local save active)"}</span>`;
 }
 
 async function renderCitizenConnectivityPanels(targetEl) {
@@ -854,7 +843,7 @@ function queueView() {
 
 /* Detail, history, officer update and citizen dispute */
 async function showDetail(t) {
-  const officer = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user.role);
+  const officer = ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
   dialog.innerHTML = `<div class="row" style="justify-content:space-between"><h2>${esc(t.grievance_id)}</h2><button class="ghost" id="close">Close</button></div>
     <p>${esc(t.summary)}</p><div class="box">${esc(t.masked_text)}</div>
     <dl><dt>Status</dt><dd>${label(t.status)}</dd><dt>Department</dt><dd>${esc(t.department)}</dd>
@@ -1482,15 +1471,25 @@ function acceptInviteView(token) {
 
 /* Routing */
 function render() {
-  renderOfflineStatusPill();
   const user = session.user, rawHash = location.hash.slice(1);
   const [page, queryStr = ""] = rawHash.split("?");
   if (dialog.open) dialog.close();
   if (page === "accept-invite") {
-    $("#nav").innerHTML = `<a href="#">Sign in</a>`;
+    $("#nav").innerHTML = user
+      ? `<a href="#">Portal Home</a><button class="ghost" id="out">Sign out</button>`
+      : `<a href="#">Sign in</a>`;
+    const outBtn = $("#out");
+    if (outBtn) outBtn.onclick = () => {
+      session.user = null;
+      if (window.syncChatbotAuth) window.syncChatbotAuth();
+      location.hash = "";
+      render();
+    };
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     const params = new URLSearchParams(queryStr);
-    return acceptInviteView(params.get("token") || "");
+    return window.renderAcceptInviteView
+      ? window.renderAcceptInviteView()
+      : acceptInviteView(params.get("token") || "");
   }
   if (!user || !user.access_token) {
     if (user) session.user = null;
@@ -1498,11 +1497,35 @@ function render() {
     if (window.syncChatbotAuth) window.syncChatbotAuth();
     return home();
   }
-  const links = user.role === "POLICY_ADMIN"
+  const roleKey = user.role === "OFFICER" ? "DUTY_OFFICER" : user.role;
+  const links = roleKey === "POLICY_ADMIN"
     ? [["policy-admin", "Policy Versions"]]
-    : ["OFFICER", "DUTY_OFFICER", "SUPERVISOR", "SENIOR_OFFICER"].includes(user.role)
-      ? [["queue", "Queue"]]
-      : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"]];
+    : roleKey === "SENIOR_OFFICER"
+      ? [
+          ["senior-overview", "Overview"],
+          ["senior-complaints", "All Complaints"],
+          ["senior-supervisors", "Manage Supervisors"],
+          ["senior-tasks", "Tasks & Loops"],
+          ["senior-hotspots", "Hotspots"],
+          ["officer-profile", "Profile"]
+        ]
+      : roleKey === "SUPERVISOR"
+        ? [
+            ["supervisor-overview", "Overview"],
+            ["supervisor-complaints", "Complaints"],
+            ["supervisor-officers", "Manage Duty Officers"],
+            ["supervisor-tasks", "Tasks & Loops"],
+            ["supervisor-hotspots", "Hotspots"],
+            ["officer-profile", "Profile"]
+          ]
+        : roleKey === "DUTY_OFFICER"
+          ? [
+              ["duty-overview", "Workbench"],
+              ["duty-complaints", "My Queue"],
+              ["duty-tasks", "Tasks"],
+              ["officer-profile", "Profile"]
+            ]
+          : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"]];
   const current = links.some(([k]) => k === page) ? page : links[0][0];
   $("#nav").innerHTML = links.map(([k, v]) => `<a href="#${k}" ${k === current ? 'aria-current="page"' : ""}>${v}</a>`).join("") +
     `<button class="ghost" id="out">Sign out</button>`;
@@ -1513,10 +1536,30 @@ function render() {
     render();
   };
   if (window.syncChatbotAuth) window.syncChatbotAuth();
-  ({ home: dashView, file: fileView, mine: mineView, queue: queueView, "policy-admin": policyAdminView })[current]();
+  const routes = {
+    home: dashView,
+    file: fileView,
+    mine: mineView,
+    queue: queueView,
+    "policy-admin": policyAdminView,
+    "senior-overview": () => window.seniorOverviewView ? window.seniorOverviewView() : queueView(),
+    "senior-complaints": () => window.seniorComplaintsView ? window.seniorComplaintsView() : queueView(),
+    "senior-supervisors": () => window.seniorSupervisorsView ? window.seniorSupervisorsView() : queueView(),
+    "senior-tasks": () => window.seniorTasksView ? window.seniorTasksView() : queueView(),
+    "senior-hotspots": () => window.seniorHotspotsView ? window.seniorHotspotsView() : queueView(),
+    "supervisor-overview": () => window.supervisorOverviewView ? window.supervisorOverviewView() : queueView(),
+    "supervisor-complaints": () => window.supervisorComplaintsView ? window.supervisorComplaintsView() : queueView(),
+    "supervisor-officers": () => window.supervisorOfficersView ? window.supervisorOfficersView() : queueView(),
+    "supervisor-tasks": () => window.supervisorTasksView ? window.supervisorTasksView() : queueView(),
+    "supervisor-hotspots": () => window.supervisorHotspotsView ? window.supervisorHotspotsView() : queueView(),
+    "duty-overview": () => window.dutyOverviewView ? window.dutyOverviewView() : queueView(),
+    "duty-complaints": () => window.dutyComplaintsView ? window.dutyComplaintsView() : queueView(),
+    "duty-tasks": () => window.dutyTasksView ? window.dutyTasksView() : queueView(),
+    "officer-profile": () => window.officerProfileView ? window.officerProfileView() : queueView()
+  };
+  (routes[current] || dashView)();
 }
 addEventListener("online", async () => {
-  renderOfflineStatusPill();
   if (window.SukrutOffline && session.user?.role === "CITIZEN") {
     const res = await SukrutOffline.retryPendingSubmissions(session.user.identifier);
     if (res.some(r => r.ok)) {
@@ -1525,6 +1568,6 @@ addEventListener("online", async () => {
     }
   }
 });
-addEventListener("offline", renderOfflineStatusPill);
 addEventListener("hashchange", () => { if (location.hash !== "#app") render(); });
-render();
+if (document.readyState === "loading") addEventListener("DOMContentLoaded", render);
+else render();

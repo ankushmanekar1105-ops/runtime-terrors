@@ -70,5 +70,10 @@ const ROUTES = {
   tasksDemo: "/api/officer/tasks/demo",
   escalations: "/api/officer/escalations",
   securityEvents: "/api/admin/security-events",
-  securityDemo: "/api/admin/security-events/demo"
+  securityDemo: "/api/admin/security-events/demo",
+  staffInvite: "/api/auth/invitations",
+  staffInviteAccept: "/api/auth/invitations/accept",
+  staffInviteRevoke: "/api/staff/invitations/{id}/revoke",
+  staffInviteResend: "/api/staff/invitations/{id}/resend",
+  staffDisable: "/api/staff/{id}/disable"
 };
