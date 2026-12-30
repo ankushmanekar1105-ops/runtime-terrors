@@ -575,6 +575,36 @@ function fileView() {
     });
   };
 
+  const uploadSelectedIssuePhoto = async (grievanceId) => {
+    let photoToUpload = selectedAttachmentFile || attachInput?.files?.[0] || null;
+    if (!photoToUpload && draftAttachmentMeta?.data_url) {
+      try {
+        const blob = await (await fetch(draftAttachmentMeta.data_url)).blob();
+        photoToUpload = new File(
+          [blob],
+          draftAttachmentMeta.name || "issue.jpg",
+          { type: draftAttachmentMeta.type || blob.type || "image/jpeg" }
+        );
+      } catch (_) {}
+    }
+    if (!photoToUpload) return "";
+    try {
+      const det = await api.detail(grievanceId).catch(() => null);
+      const fd = new FormData();
+      fd.append("file", photoToUpload, photoToUpload.name || "issue.jpg");
+      fd.append("purpose", "ISSUE");
+      fd.append("rev", String(det?.rev ?? 1));
+      const idem = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `issue-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const up = await api.uploadCaseImage(grievanceId, fd, idem);
+      if (up?.attachment_id) await api.scanAttachment(up.attachment_id);
+      return " Photo uploaded & scanned.";
+    } catch (upErr) {
+      return ` (Photo upload failed: ${upErr.message})`;
+    }
+  };
+
   $("#queueDirect").onclick = () => {
     if (!form.raw_text.value.trim()) return toast("Please enter your complaint first.");
     const idemKey = SukrutOffline.generateKey("idem");
@@ -606,9 +636,10 @@ function fileView() {
           draft_id: currentDraftId || undefined
         };
         const r = await api.submit(finalPayload, idemKey);
+        const photoNote = await uploadSelectedIssuePhoto(r.grievance_id);
         if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
         SukrutOffline.setLastSyncedAt(r.last_synced_at);
-        toast(`Complaint ${r.grievance_id} submitted successfully.`);
+        toast(`Complaint ${r.grievance_id} submitted successfully.${photoNote}`);
         location.hash = "mine";
       } catch (err) {
         if (isNetworkFailure(err)) {
@@ -714,29 +745,7 @@ function fileView() {
       };
       try {
         const r = await api.submit(submitBody, submissionIdemKey);
-        let photoNote = "";
-        let photoToUpload = selectedAttachmentFile;
-        if (!photoToUpload && draftAttachmentMeta?.data_url) {
-          try {
-            const blob = await (await fetch(draftAttachmentMeta.data_url)).blob();
-            photoToUpload = new File([blob], draftAttachmentMeta.name || "issue.jpg", { type: draftAttachmentMeta.type || blob.type || "image/jpeg" });
-          } catch (_) {}
-        }
-        if (photoToUpload) {
-          try {
-            const det = await api.detail(r.grievance_id).catch(() => null);
-            const fd = new FormData();
-            fd.append("file", photoToUpload, photoToUpload.name || "issue.jpg");
-            fd.append("purpose", "ISSUE");
-            fd.append("rev", String(det?.rev ?? 1));
-            const idem = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `issue-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-            const up = await api.uploadCaseImage(r.grievance_id, fd, idem);
-            if (up?.attachment_id) await api.scanAttachment(up.attachment_id);
-            photoNote = " Photo uploaded & scanned.";
-          } catch (upErr) {
-            photoNote = ` (Photo upload failed: ${upErr.message})`;
-          }
-        }
+        const photoNote = await uploadSelectedIssuePhoto(r.grievance_id);
         if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
         SukrutOffline.setLastSyncedAt(r.last_synced_at);
         toast(`Complaint ${r.grievance_id} submitted.${photoNote}`);
@@ -1555,7 +1564,7 @@ function forgotPasswordView(prefillToken = "") {
       <h2 style="font-size:1.15rem">Set New Password / PIN</h2>
       <form id="resetForm">
         <label>Reset token<input name="token" id="resetTokenInput" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled above, or paste reset token" autocomplete="off"></label>
-        <label id="resetMfaWrap" hidden>6-digit Authenticator Code (MFA, required for your account)
+        <label id="resetMfaWrap" ${prefillToken ? "" : "hidden"}>6-digit Authenticator Code (MFA${prefillToken ? ", if enabled on your account" : ", required for your account"})
           <input name="totp_code" id="resetTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" placeholder="Enter 6-digit code" autocomplete="one-time-code">
         </label>
         <div class="row">
@@ -1617,6 +1626,19 @@ function forgotPasswordView(prefillToken = "") {
       <div style="margin-top:.65rem"><a class="off-btn-link off-sm-btn" href="#">Go to Sign in</a></div>
     </div>`;
     toast("Password / PIN reset successfully!");
+  });
+
+  // Also ensure the MFA field appears if backend asks for MFA during token-link reset
+  const resetFormEl = $("#resetForm");
+  resetFormEl.addEventListener("submit", () => {
+    setTimeout(() => {
+      const msg = ($("#toast")?.textContent || "").toLowerCase();
+      if (msg.includes("mfa") && mfaWrap.hidden) {
+        mfaWrap.hidden = false;
+        totpInput.required = true;
+        totpInput.focus();
+      }
+    }, 350);
   });
 
   attachPasswordToggles(app);
