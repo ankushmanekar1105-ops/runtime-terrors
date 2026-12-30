@@ -135,7 +135,9 @@ from app.evidence_verifier import AI_DISCLAIMER, verify_attachment_pair
 from app.routing_service import (
     assign_ticket_on_submit,
     departments_match,
+    escalate_max_evidence_attempts,
     flag_ticket_conflict,
+    get_blocked_duty_officer_ids,
     list_active_department_duty_officers,
     supervisor_assign_ticket,
 )
@@ -695,6 +697,10 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         assigned_at=format_iso(t.assigned_at),
         has_conflict=bool(t.has_conflict),
         conflict_reason=t.conflict_reason,
+        evidence_attempt_count=int(t.evidence_attempt_count or 0),
+        max_evidence_attempts=int(t.max_evidence_attempts or 5),
+        evidence_locked_for_user_id=t.evidence_locked_for_user_id,
+        blocked_duty_officer_ids=get_blocked_duty_officer_ids(t),
         taluka=t.taluka or "",
         locality=t.locality or "Unspecified",
         priority=t.priority or "MEDIUM",
@@ -2841,6 +2847,10 @@ def get_grievance_detail(
         "assigned_at": format_iso(ticket.assigned_at),
         "has_conflict": bool(ticket.has_conflict) if _effective_role(user.role) in _STAFF_ROLES else False,
         "conflict_reason": ticket.conflict_reason if _effective_role(user.role) in _STAFF_ROLES else None,
+        "evidence_attempt_count": int(ticket.evidence_attempt_count or 0),
+        "max_evidence_attempts": int(ticket.max_evidence_attempts or 5),
+        "evidence_locked_for_user_id": ticket.evidence_locked_for_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
+        "blocked_duty_officer_ids": get_blocked_duty_officer_ids(ticket) if _effective_role(user.role) in _STAFF_ROLES else [],
         "taluka": ticket.taluka,
         "locality": ticket.locality or "Unspecified",
         "priority": ticket.priority,
@@ -3124,7 +3134,28 @@ def _to_attachment_meta(att: Attachment) -> AttachmentMetadataResponse:
     )
 
 
-def _to_evidence_response(ev: EvidenceSubmission) -> EvidenceResponse:
+def _to_evidence_response(
+    ev: EvidenceSubmission,
+    ticket: Optional[GrievanceTicket] = None,
+    *,
+    escalated_to_supervisor: bool = False,
+) -> EvidenceResponse:
+    findings = list(ev.ai_findings or [])
+    verdict = None
+    diff_score = None
+    for f in findings:
+        code = f.get("code")
+        if code == "VERDICT" and verdict is None:
+            verdict = str(f.get("detail") or "") or None
+        elif code == "DIFFERENCE_SCORE" and diff_score is None:
+            try:
+                diff_score = float(f.get("detail"))
+            except (TypeError, ValueError):
+                pass
+    attempt_count = int(getattr(ticket, "evidence_attempt_count", 0) or 0) if ticket is not None else 0
+    max_attempts = int(getattr(ticket, "max_evidence_attempts", 5) or 5) if ticket is not None else 5
+    locked_uid = getattr(ticket, "evidence_locked_for_user_id", None) if ticket is not None else None
+    remaining = max(0, max_attempts - attempt_count)
     return EvidenceResponse(
         evidence_id=ev.evidence_id,
         grievance_id=ev.grievance_id,
@@ -3144,7 +3175,14 @@ def _to_evidence_response(ev: EvidenceSubmission) -> EvidenceResponse:
         ai_evidence_ids=list(ev.ai_evidence_ids or []),
         ai_uncertainty=ev.ai_uncertainty,
         ai_model_version=ev.ai_model_version,
-        ai_findings=list(ev.ai_findings or []),
+        ai_findings=findings,
+        verdict=verdict,
+        difference_score=diff_score,
+        attempt_count=attempt_count,
+        max_attempts=max_attempts,
+        remaining_attempts=remaining,
+        locked_for_user_id=locked_uid,
+        escalated_to_supervisor=escalated_to_supervisor,
         created_at=format_iso(ev.created_at) or "",
     )
 
@@ -3505,11 +3543,20 @@ def list_grievance_evidence(
         .order_by(EvidenceReviewHistory.created_at.asc())
         .all()
     )
+    blocked_ids = get_blocked_duty_officer_ids(ticket)
+    att_count = int(ticket.evidence_attempt_count or 0)
+    max_att = int(ticket.max_evidence_attempts or 5)
     return {
         "grievance_id": grievance_id,
         "rev": int(ticket.rev or 1),
         "repair_cycle": int(ticket.repair_cycle or 1),
         "disclaimer": AI_DISCLAIMER,
+        "evidence_attempt_count": att_count,
+        "max_evidence_attempts": max_att,
+        "remaining_attempts": max(0, max_att - att_count),
+        "evidence_locked_for_user_id": ticket.evidence_locked_for_user_id,
+        "blocked_duty_officer_ids": blocked_ids if eff in _STAFF_ROLES else [],
+        "locked_for_current_user": (eff == "DUTY_OFFICER" and user.id in blocked_ids),
         "attachments": [
             {
                 **_to_attachment_meta(a).model_dump(),
@@ -3529,7 +3576,7 @@ def list_grievance_evidence(
             }
             for a in atts
         ],
-        "evidence_submissions": [_to_evidence_response(ev).model_dump() for ev in evs],
+        "evidence_submissions": [_to_evidence_response(ev, ticket=ticket).model_dump() for ev in evs],
         "review_history": [
             {
                 "id": h.id,
@@ -3587,6 +3634,11 @@ def submit_ticket_evidence(
         raise HTTPException(status_code=409, detail="Case is already resolved or closed.")
     if int(ticket.rev or 1) != int(req.rev):
         raise HTTPException(status_code=409, detail="Stale case revision.")
+    if _effective_role(user.role) == "DUTY_OFFICER" and user.id in get_blocked_duty_officer_ids(ticket):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Evidence upload locked for your account after exceeding the maximum failed E4 attempts. Escalated to your department supervisor.",
+        )
 
     current_cycle = int(ticket.repair_cycle or 1)
     flags: List[str] = []
@@ -3636,10 +3688,9 @@ def submit_ticket_evidence(
             or (base_att.purpose == "BEFORE" and base_att.task_id and base_att.task_id != req.task_id)
         ):
             raise HTTPException(status_code=409, detail="Attachment task mismatch.")
-        if base_att.sha256 == after_att.sha256:
-            raise HTTPException(status_code=422, detail="Identical baseline and after images are rejected.")
-
-        # Run unified Extension 04 anti-spoofing + optional Gemini Vision verification.
+        # Run unified Extension 04 anti-spoofing + pixel/structural diff + optional Gemini Vision verification.
+        # Note: identical SHA-256 baseline/after photos are now processed by verify_attachment_pair()
+        # so they are recorded as SUSPICIOUS (IDENTICAL_BEFORE_AFTER) and increment the E4 attempt counter.
         verification = verify_attachment_pair(
             db=db,
             ticket=ticket,
@@ -3682,16 +3733,34 @@ def submit_ticket_evidence(
     ticket.rev = int(ticket.rev or 1) + 1
     ticket.updated_at = utcnow()
     db.add(ev)
-    if verification and verification.get("verdict") in ("SUSPICIOUS", "NEEDS_MORE_EVIDENCE"):
+    escalated_max = False
+    verdict_val = verification.get("verdict") if verification else None
+    if verdict_val == "SUSPICIOUS" and _effective_role(user.role) == "DUTY_OFFICER":
+        new_count = int(ticket.evidence_attempt_count or 0) + 1
+        max_att = int(ticket.max_evidence_attempts or 5)
+        ticket.evidence_attempt_count = new_count
+        if new_count >= max_att:
+            escalate_max_evidence_attempts(db=db, ticket=ticket, offending_user=user)
+            escalated_max = True
+        else:
+            flag_ticket_conflict(
+                db=db,
+                ticket=ticket,
+                reason=f"E4 repair evidence flagged (SUSPICIOUS, attempt {new_count}/{max_att})",
+                actor="EVIDENCE_VERIFIER",
+                route_to_supervisor=True,
+            )
+    elif verification and verdict_val in ("SUSPICIOUS", "NEEDS_MORE_EVIDENCE"):
         flag_ticket_conflict(
             db=db,
             ticket=ticket,
-            reason=f"E4 repair evidence flagged ({verification.get('verdict')})",
+            reason=f"E4 repair evidence flagged ({verdict_val})",
             actor="EVIDENCE_VERIFIER",
             route_to_supervisor=True,
         )
     db.commit()
     db.refresh(ev)
+    db.refresh(ticket)
 
     verdict_label = verification["verdict"] if verification else "OFFICER_NOTE"
     log_ai_action(
@@ -3699,10 +3768,10 @@ def submit_ticket_evidence(
         grievance_id=grievance_id,
         action_type="EVIDENCE_SUBMITTED",
         confidence=0.0 if ai_status != "COMPLETED" else 0.75,
-        reasoning=f"Evidence {ev.evidence_id} submitted for independent review (cycle={current_cycle}, verdict={verdict_label}, ai_status={ai_status}).",
+        reasoning=f"Evidence {ev.evidence_id} submitted for independent review (cycle={current_cycle}, verdict={verdict_label}, ai_status={ai_status}, attempt={int(ticket.evidence_attempt_count or 0)}/{int(ticket.max_evidence_attempts or 5)}).",
         actor="HUMAN_OFFICER",
     )
-    return _to_evidence_response(ev)
+    return _to_evidence_response(ev, ticket=ticket, escalated_to_supervisor=escalated_max)
 
 
 @app.patch("/api/officer/evidence/{ev_id}/review", response_model=EvidenceResponse, tags=["Evidence & Review"])
@@ -3833,10 +3902,16 @@ def list_officer_tickets(
 @app.get("/api/supervisor/duty-officers", response_model=SupervisorDutyOfficerListResponse, tags=["Supervisor"])
 def list_supervisor_duty_officers(
     department_id: Optional[str] = Query(default=None),
+    grievance_id: Optional[str] = Query(default=None),
     user: User = Depends(require_reviewer),
     db: Session = Depends(get_db),
 ):
     """Return active DUTY_OFFICER accounts strictly scoped to the supervisor's department."""
+    blocked_for_ticket: set[int] = set()
+    if grievance_id:
+        tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+        if tk:
+            blocked_for_ticket = set(get_blocked_duty_officer_ids(tk))
     role = _effective_role(user.role)
     if role == "SUPERVISOR":
         if not user.department_id:
@@ -3888,6 +3963,7 @@ def list_supervisor_duty_officers(
             taluka=o.taluka,
             district=o.district or "Nanded",
             active_ticket_count=load_map.get(o.id, 0),
+            disabled_for_ticket=(o.id in blocked_for_ticket),
         )
         for o in officers
     ]
@@ -3936,7 +4012,10 @@ def assign_ticket_as_supervisor(
             detail="Cross-department assignment blocked: officer is outside your department.",
         )
 
-    result = supervisor_assign_ticket(db, ticket, target, user, note=req.note)
+    try:
+        result = supervisor_assign_ticket(db, ticket, target, user, note=req.note)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     db.commit()
     db.refresh(ticket)
     result["assigned_at"] = format_iso(ticket.assigned_at) or ""

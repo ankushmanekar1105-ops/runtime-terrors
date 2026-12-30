@@ -300,6 +300,10 @@ class OfficerTicketItem(BaseModel):
     assigned_at: Optional[str] = None
     has_conflict: bool = False
     conflict_reason: Optional[str] = None
+    evidence_attempt_count: int = 0
+    max_evidence_attempts: int = 5
+    evidence_locked_for_user_id: Optional[int] = None
+    blocked_duty_officer_ids: List[int] = Field(default_factory=list)
     taluka: str
     locality: str = "Unspecified"
     priority: str
@@ -360,6 +364,7 @@ class SupervisorDutyOfficerItem(BaseModel):
     taluka: Optional[str] = None
     district: str = "Nanded"
     active_ticket_count: int = 0
+    disabled_for_ticket: bool = False
 
 
 class SupervisorDutyOfficerListResponse(BaseModel):
@@ -513,6 +518,13 @@ class EvidenceResponse(BaseModel):
     ai_uncertainty: Optional[str] = None
     ai_model_version: Optional[str] = None
     ai_findings: List[Dict[str, Any]] = Field(default_factory=list)
+    verdict: Optional[str] = None
+    difference_score: Optional[float] = None
+    attempt_count: int = 0
+    max_attempts: int = 5
+    remaining_attempts: int = 5
+    locked_for_user_id: Optional[int] = None
+    escalated_to_supervisor: bool = False
     created_at: str
 
 

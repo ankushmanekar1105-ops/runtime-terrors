@@ -210,6 +210,10 @@ class GrievanceTicket(Base):
     assigned_at = Column(DateTime(timezone=True), nullable=True)
     has_conflict = Column(Boolean, nullable=False, default=False, index=True)
     conflict_reason = Column(Text, nullable=True)
+    evidence_attempt_count = Column(Integer, nullable=False, default=0)
+    max_evidence_attempts = Column(Integer, nullable=False, default=5)
+    evidence_locked_for_user_id = Column(Integer, nullable=True)
+    blocked_duty_officer_ids = Column(JSON, default=list)
     taluka = Column(String, index=True)
     locality = Column(String, nullable=True)             # Default "Unspecified"
     urgency = Column(String, default="Medium")
@@ -1004,6 +1008,10 @@ def _ensure_grievance_columns() -> None:
         ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
         ("has_conflict", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
         ("conflict_reason", "TEXT"),
+        ("evidence_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_evidence_attempts", "INTEGER NOT NULL DEFAULT 5"),
+        ("evidence_locked_for_user_id", "INTEGER"),
+        ("blocked_duty_officer_ids", "JSON" if not IS_SQLITE else "TEXT"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:

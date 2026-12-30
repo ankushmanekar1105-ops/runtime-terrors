@@ -987,15 +987,21 @@ async function showDetail(t) {
     const isReviewer = ["SUPERVISOR", "SENIOR_OFFICER"].includes(session.user?.role);
     if (supAssignBox && isReviewer) {
       try {
-        const doRes = await api.supervisorDutyOfficers(session.user?.role === "SENIOR_OFFICER" ? (d.department_id || t.department_id || "") : "");
+        const doRes = await api.supervisorDutyOfficers(session.user?.role === "SENIOR_OFFICER" ? (d.department_id || t.department_id || "") : "", t.grievance_id);
         const officers = doRes.duty_officers || [];
+        const blockedIds = Array.isArray(d.blocked_duty_officer_ids) ? d.blocked_duty_officer_ids.map(Number) : [];
         if (officers.length) {
           supAssignBox.innerHTML = `<form id="supAssignForm" class="ev-card" style="margin:.75rem 0">
             <strong>Assign to Duty Officer (${esc(d.department || t.department)})</strong>
+            ${blockedIds.length ? `<div class="muted" style="font-size:.82rem;margin-top:.2rem">Officers blocked after 5 failed E4 attempts cannot be reassigned to this ticket.</div>` : ""}
             <div class="row" style="align-items:end;margin-top:.35rem">
               <label style="flex:1;margin:0">Duty Officer<select name="duty_officer_user_id" required>
                 <option value="">Select duty officer…</option>
-                ${officers.map(o => `<option value="${esc(o.user_id)}" ${Number(o.user_id) === Number(d.assigned_to_user_id) ? "selected" : ""}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)</option>`).join("")}
+                ${officers.map(o => {
+                  const isBlocked = Boolean(o.disabled_for_ticket) || blockedIds.includes(Number(o.user_id));
+                  const selAttr = (!isBlocked && Number(o.user_id) === Number(d.assigned_to_user_id)) ? "selected" : "";
+                  return `<option value="${esc(o.user_id)}" ${isBlocked ? "disabled" : ""} ${selAttr}>${esc(o.name)} (${esc(o.department_id)} · ${esc(o.taluka || "")} · ${esc(o.active_ticket_count)} active)${isBlocked ? " — Blocked (max E4 attempts)" : ""}</option>`;
+                }).join("")}
               </select></label>
               <button type="submit">Assign to Duty Officer</button>
             </div>
