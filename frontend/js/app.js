@@ -677,16 +677,37 @@ function fileView() {
       ? `Other — ${customCategory} (routed to ${effectiveCategoryId}: ${effectiveDepartment})`
       : `${effectiveCategoryId}${effectiveCatMeta?.subcategory_name ? ` — ${effectiveCatMeta.subcategory_name}` : ""}`;
 
-    $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to<b>${esc(effectiveDepartment)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
+    const plannedTasks = Array.isArray(d.planned_tasks) ? d.planned_tasks : [];
+    const routedDisplay = plannedTasks.length >= 2
+      ? plannedTasks.map(pt => pt.department_name).join(" • ")
+      : effectiveDepartment;
+    const plannedTasksHtml = plannedTasks.length >= 2
+      ? `<h3>Linked departments (${plannedTasks.length} tasks)</h3>
+         <div class="hs-cards" style="margin-bottom:.9rem">${plannedTasks.map(pt => {
+           const cls = pt.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : "badge-info";
+           return `<div class="ev-card" style="padding:.65rem .85rem">
+             <div class="row" style="justify-content:space-between;align-items:baseline">
+               <strong>${esc(pt.department_name)} (${esc(pt.department_id)})</strong>
+               <span class="ev-badge ${cls}">${label(pt.status)}</span>
+             </div>
+             <div class="muted" style="font-size:.84rem;margin-top:.15rem">${esc(pt.title)}</div>
+             ${pt.blocked_by_department ? `<div class="tk-block" style="margin-top:.25rem">Waits for ${esc(pt.blocked_by_department)} to finish first</div>` : `<div class="muted" style="font-size:.78rem;margin-top:.15rem">Can start in parallel</div>`}
+           </div>`;
+         }).join("")}</div>`
+      : "";
+
+    $("#review").innerHTML = `<h2>Review</h2><div class="routed">Will be sent to${plannedTasks.length >= 2 ? ` (${plannedTasks.length} departments)` : ""}<b>${esc(routedDisplay)}</b>${esc(data.locality || "Area not given")}, ${esc(data.taluka)} taluka</div><p>${esc(effectiveSummary)}</p>
       ${d.duplicate_count ? `<p class="same">${esc(d.duplicate_count)} earlier report(s) of this type in your taluka.</p>` : ""}
       <dl><dt>Category</dt><dd>${esc(categoryDisplay)}</dd>
+      <dt>Policy</dt><dd>${esc(d.policy_version || "V1")}</dd>
       <dt>Priority</dt><dd class="${esc(d.priority)}">${label(d.priority)}</dd>
       <dt>Target time</dt><dd>${esc(d.estimated_sla_hours)} hours</dd></dl>
+      ${plannedTasksHtml}
       <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
       ${d.similar_cases.length ? `<h3>How similar cases were resolved</h3>${d.similar_cases.slice(0, 3).map(c => `<div class="box">${esc(c.resolution_text)}<br><span class="muted">${esc(c.resolution_days)} days</span></div>`).join("")}` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
-      const { duplicate_count, similar_cases, ...fields } = d;
+      const { duplicate_count, similar_cases, planned_tasks, policy_version, ...fields } = d;
       const submitBody = {
         ...fields,
         category_id: effectiveCategoryId,
@@ -843,6 +864,7 @@ async function showDetail(t) {
     ${officer ? `<dt>Citizen</dt><dd>${esc(t.citizen_name)}, ${esc(t.citizen_mobile)}</dd>` : ""}
     ${t.resolution_notes ? `<dt>Resolution</dt><dd>${esc(t.resolution_notes)}</dd>` : ""}</dl>
     <div id="missingFieldsBox"></div>
+    <div id="linkedTasksBox"></div>
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
@@ -866,7 +888,26 @@ async function showDetail(t) {
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
-    const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox");
+    const pvEl = $("#detPolicyVer"), escEl = $("#detEscLevel"), mfBox = $("#missingFieldsBox"), ltBox = $("#linkedTasksBox");
+    if (ltBox) {
+      const lTasks = d.linked_tasks || [];
+      if (lTasks.length) {
+        ltBox.innerHTML = `<h3 style="margin-top:1.25rem">Linked Department Tasks (${lTasks.length})</h3>
+          <div class="hs-cards">${lTasks.map(tk => {
+            const cls = tk.status === "COMPLETED" ? "badge-ok" : tk.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : tk.status === "ESCALATED" ? "ev-SUSPICIOUS" : "badge-info";
+            return `<div class="ev-card" style="padding:.7rem .9rem">
+              <div class="row" style="justify-content:space-between;align-items:baseline">
+                <strong>${esc(tk.task_id)}: ${esc(tk.title)}</strong>
+                <span class="ev-badge ${cls}">${label(tk.status)}</span>
+              </div>
+              <div class="muted" style="font-size:.84rem;margin-top:.2rem">${esc(tk.department_name)} (${esc(tk.department_id)}) · Due ${date(tk.deadline)}</div>
+              ${tk.blocked_by?.length ? `<div class="tk-block" style="margin-top:.3rem">Waiting on: ${tk.blocked_by.map(b => `${esc(b.task_id)} (${esc(b.department_name)})`).join(", ")}</div>` : `<div class="muted" style="font-size:.78rem;margin-top:.2rem">Ready to execute in parallel</div>`}
+            </div>`;
+          }).join("")}</div>`;
+      } else {
+        ltBox.innerHTML = "";
+      }
+    }
     if (pvEl) pvEl.textContent = d.policy_version || "V1";
     if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
     if (mfBox) {
