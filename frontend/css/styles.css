@@ -232,3 +232,30 @@ button,input,select{min-height:44px}
 .pa-details summary{cursor:pointer;font-weight:600;font-size:.9rem;color:var(--ink);padding:.25rem 0;user-select:none}
 .pa-details[open] .pa-table-wrap{margin-bottom:.35rem}
 .pa-empty{color:var(--muted);font-size:.9rem;margin:.35rem 0 .75rem}
+
+/* Extension 05: Silent Citizens & Poor Connectivity UI */
+.net-pill{display:inline-flex;align-items:center;gap:.4rem;font-size:.8rem;font-weight:700;padding:.28rem .7rem;border-radius:99px;border:1px solid var(--line);background:var(--card)}
+.net-pill i{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.net-pill.offline{background:#fff4e5;border-color:#f5c26b;color:var(--warn)}
+.net-pill.offline i{background:var(--warn)}
+.conn-banner{border-radius:12px;padding:.85rem 1rem;margin:.75rem 0;border:1px solid #f5c26b;background:#fff8eb;color:#6b4000}
+.conn-banner.ok{border-color:#a7dfc0;background:#eefbf3;color:#115736}
+.conn-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem;margin:.75rem 0}
+.conn-stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.75rem 1rem}
+.conn-stat b{display:block;font-size:1.45rem;line-height:1.1}
+.conn-stat span{font-size:.82rem;color:var(--muted)}
+.draft-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin:.5rem 0 1rem;font-size:.85rem;color:var(--muted)}
+.badge-warn{background:#fff4e5;color:var(--warn)}
+.badge-bad{background:#fdeceb;color:var(--bad)}
+.badge-ok{background:#e7f6ec;color:var(--ok)}
+.badge-info{background:var(--brand-soft);color:var(--brand)}
+
+/* Extension 06: Recurring Hotspots & Root Cause Analysis UI */
+.hs-map-wrap{margin:.75rem 0}
+.hs-map-wrap svg{display:block;width:100%;height:auto;border-radius:12px}
+.hs-legend{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;font-size:.82rem;margin-top:.4rem}
+.hs-legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:.35rem;vertical-align:middle}
+.hs-list{margin:.35rem 0 .85rem;padding-left:1.25rem;font-size:.92rem}
+.hs-list li{margin:.25rem 0}
+.hs-cards{display:grid;gap:.6rem;margin-top:.65rem}
+.hs-card{background:var(--card)}

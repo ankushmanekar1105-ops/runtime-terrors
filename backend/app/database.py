@@ -223,6 +223,23 @@ class GrievanceTicket(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
+    # Extension 05: Silent Citizens & Poor Connectivity
+    idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
+    last_synced_at = Column(DateTime(timezone=True), nullable=True)
+    awaiting_citizen_reply = Column(Boolean, nullable=False, default=False, index=True)
+    citizen_reply_requested_at = Column(DateTime(timezone=True), nullable=True)
+    last_citizen_response_at = Column(DateTime(timezone=True), nullable=True)
+    last_reminder_at = Column(DateTime(timezone=True), nullable=True)
+    reminder_count = Column(Integer, nullable=False, default=0)
+    needs_human_attention = Column(Boolean, nullable=False, default=False, index=True)
+    escalation_reason = Column(Text, nullable=True)
+    escalated_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Extension 06: Optional GPS & Resolution date for Recurring Hotspots
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
 
 class RagCase(Base):
     """Persistent resolved precedents for TF-IDF RAG."""
@@ -359,19 +376,25 @@ class RateLimitBucket(Base):
 # --- Draft, Private Attachment, Evidence & Manual Review Tables ---
 
 class CitizenDraft(Base):
-    """Citizen-owned draft supporting attachments before submission."""
+    """Citizen-owned (or guest client_token) draft supporting attachments before submission."""
 
     __tablename__ = "citizen_drafts"
     draft_id = Column(String(64), primary_key=True, index=True)
-    citizen_user_id = Column(Integer, nullable=False, index=True)
+    citizen_user_id = Column(Integer, nullable=True, index=True)
+    client_token = Column(String(128), nullable=True, index=True)
+    language = Column(String(32), default="en")
     raw_text = Column(Text, nullable=False, default="")
-    category_id = Column(String(32), nullable=True)
+    category_id = Column(String(64), nullable=True)
+    custom_category = Column(String(255), default="")
     taluka = Column(String(100), nullable=False, default="Nanded")
-    locality = Column(String(120), nullable=False, default="Unspecified")
+    area_type = Column(String(32), default="")
+    locality = Column(String(255), nullable=False, default="Unspecified")
     answers_json = Column(JSON, default=dict)
-    status = Column(String(24), nullable=False, default="SAVED")  # SAVED | SUBMITTED
+    attachment_meta_json = Column(JSON, default=dict)
+    status = Column(String(24), nullable=False, default="SAVED", index=True)  # SAVED | SUBMITTED
     submitted_grievance_id = Column(String(64), nullable=True, index=True)
     rev = Column(Integer, nullable=False, default=1)
+    last_saved_at = Column(DateTime(timezone=True), default=utcnow)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -491,6 +514,110 @@ class PolicyImpactLog(Base):
     missing_fields_json = Column(JSON, default=list)
     review_required = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# --- Extension 05 & 06 Tables ---
+
+class FollowUpMessage(Base):
+    """Extension 05: Officer follow-up requests & citizen replies."""
+
+    __tablename__ = "follow_up_messages"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String, nullable=False, index=True)
+    sender_role = Column(String(20), nullable=False)  # OFFICER | CITIZEN
+    sender_id = Column(Integer, nullable=True)
+    message_type = Column(String(32), nullable=False, default="INFO_REQUEST")  # INFO_REQUEST | RESOLUTION_UPDATE | CITIZEN_REPLY
+    message_text = Column(Text, nullable=False)
+    requires_response = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class ReminderLog(Base):
+    """Extension 05: Configurable reminder delivery audit log."""
+
+    __tablename__ = "reminder_logs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String, nullable=False, index=True)
+    reminder_number = Column(Integer, nullable=False, default=1)
+    channel = Column(String(20), nullable=False, default="IN_APP")  # IN_APP | WEBHOOK
+    status = Column(String(20), nullable=False, default="SENT")
+    interval_hours = Column(Integer, nullable=False, default=24)
+    message = Column(Text, nullable=False)
+    sent_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class InAppNotification(Base):
+    """Extension 05: In-app notifications for citizen reminders, follow-ups, and escalations."""
+
+    __tablename__ = "in_app_notifications"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    grievance_id = Column(String, nullable=False, index=True)
+    notif_type = Column(String(32), nullable=False, default="REMINDER")  # REMINDER | FOLLOW_UP | ESCALATION
+    title = Column(String(255), nullable=False)
+    message = Column(Text, nullable=False)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class EscalationEvent(Base):
+    """Extension 05: Idempotent escalation records separating silence from urgency."""
+
+    __tablename__ = "escalation_events"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String, nullable=False, index=True)
+    trigger_key = Column(String(160), unique=True, nullable=False, index=True)
+    reason_code = Column(String(48), nullable=False)  # EMERGENCY_SAFETY | URGENT_PENDING | SILENT_URGENT | OVERDUE_SLA | SILENT_LONG_WAIT | MANUAL
+    reason_detail = Column(Text, nullable=False)
+    priority_at_trigger = Column(String(20), nullable=False, default="MEDIUM")
+    escalated_by = Column(String(32), nullable=False, default="SYSTEM")  # SYSTEM | HUMAN_OFFICER
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class HotspotCluster(Base):
+    """Extension 06: Single-incident bursts vs recurring infrastructure hotspots & root-cause review."""
+
+    __tablename__ = "hotspot_clusters"
+    hotspot_id = Column(String(96), primary_key=True, index=True)
+    data_scope = Column(String(24), nullable=False, default="PRODUCTION", index=True)  # PRODUCTION | DEMO_A | DEMO_B
+    taluka = Column(String(100), nullable=False, index=True)
+    locality = Column(String(255), nullable=False, index=True)
+    category_id = Column(String(64), nullable=False, index=True)
+    category_name = Column(String(255), nullable=False, default="")
+    center_lat = Column(Float, nullable=True)
+    center_lon = Column(Float, nullable=True)
+    pattern_type = Column(String(32), nullable=False, index=True)  # SINGLE_INCIDENT | RECURRING_HOTSPOT | INSUFFICIENT_DATA
+    report_count = Column(Integer, nullable=False, default=1)
+    distinct_incident_count = Column(Integer, nullable=False, default=1)
+    repair_cycles = Column(Integer, nullable=False, default=0)
+    first_incident_date = Column(String(64), nullable=True)
+    last_incident_date = Column(String(64), nullable=True)
+    span_days = Column(Integer, nullable=False, default=0)
+    evidence_strength = Column(String(24), nullable=False, default="INSUFFICIENT", index=True)  # STRONG | POSSIBLE | INSUFFICIENT
+    evidence_strength_label = Column(String(64), nullable=False, default="Insufficient evidence")
+    ranking_score = Column(Float, nullable=False, default=0.0, index=True)
+    incidents_json = Column(JSON, default=list)
+    case_ids_json = Column(JSON, default=list)
+    grouping_reasons_json = Column(JSON, default=list)
+    uncertainty_notes_json = Column(JSON, default=list)
+    ai_source = Column(String(64), nullable=False, default="deterministic_fallback")
+    ai_possible_causes_json = Column(JSON, default=list)
+    ai_explanation = Column(Text, default="")
+    ai_disclaimer = Column(
+        Text,
+        default="These are possible causes based on historical complaint patterns, not confirmed engineering conclusions. Field inspection is required.",
+    )
+    recommendation_text = Column(Text, default="")
+    suggested_inspection_area = Column(Text, default="")
+    review_priority = Column(String(20), nullable=False, default="MEDIUM")  # HIGH | MEDIUM | LOW
+    inspection_status = Column(String(32), nullable=False, default="PENDING_REVIEW", index=True)  # PENDING_REVIEW | APPROVED | REJECTED | MODIFIED | ASSIGNED | COMPLETED
+    assigned_inspector = Column(String(255), nullable=True)
+    inspection_findings = Column(Text, default="")
+    officer_notes = Column(Text, default="")
+    reviewed_by = Column(Integer, nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow)
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -671,8 +798,99 @@ def _seed_rag_cases(db: Session, data_dir: Path) -> int:
     return len(batch)
 
 
+def _ensure_grievance_columns() -> None:
+    """Safely add Extension 05 columns to pre-existing `grievances` tables without data loss."""
+    col_defs = [
+        ("idempotency_key", "VARCHAR(128)"),
+        ("last_synced_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("awaiting_citizen_reply", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("citizen_reply_requested_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("last_citizen_response_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("last_reminder_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("reminder_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("needs_human_attention", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("escalation_reason", "TEXT"),
+        ("escalated_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("latitude", "FLOAT" if not IS_SQLITE else "REAL"),
+        ("longitude", "FLOAT" if not IS_SQLITE else "REAL"),
+        ("resolved_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("rev", "INTEGER NOT NULL DEFAULT 1"),
+        ("repair_cycle", "INTEGER NOT NULL DEFAULT 1"),
+        ("site_reference", "VARCHAR(120)"),
+        ("policy_version", "VARCHAR(16) DEFAULT 'V1'"),
+        ("missing_fields_json", "JSON" if not IS_SQLITE else "TEXT"),
+    ]
+    with engine.begin() as conn:
+        if IS_SQLITE:
+            existing = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(grievances)")).fetchall()
+            }
+            for col_name, col_type in col_defs:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE grievances ADD COLUMN {col_name} {col_type}"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+        else:
+            for col_name, col_type in col_defs:
+                conn.execute(text(f"ALTER TABLE grievances ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_key ON grievances (idempotency_key)"))
+
+
+def _ensure_draft_columns() -> None:
+    """Safely add Extension 05 columns to pre-existing `citizen_drafts` tables without data loss."""
+    col_defs = [
+        ("client_token", "VARCHAR(128)"),
+        ("language", "VARCHAR(32) DEFAULT 'en'"),
+        ("custom_category", "VARCHAR(255) DEFAULT ''"),
+        ("area_type", "VARCHAR(32) DEFAULT ''"),
+        ("attachment_meta_json", "JSON" if not IS_SQLITE else "TEXT"),
+        ("last_saved_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+    ]
+    with engine.begin() as conn:
+        if IS_SQLITE:
+            existing = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(citizen_drafts)")).fetchall()
+            }
+            for col_name, col_type in col_defs:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE citizen_drafts ADD COLUMN {col_name} {col_type}"))
+        else:
+            for col_name, col_type in col_defs:
+                conn.execute(text(f"ALTER TABLE citizen_drafts ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+            conn.execute(text("ALTER TABLE citizen_drafts ALTER COLUMN citizen_user_id DROP NOT NULL"))
+
+
+def _ensure_user_columns() -> None:
+    """Safely add newer remote account-lifecycle columns to pre-existing `users` tables."""
+    col_defs = [
+        ("district", "VARCHAR(100) NOT NULL DEFAULT 'Nanded'"),
+        ("department_id", "VARCHAR(32)"),
+        ("is_verified", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("mfa_enabled", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("mfa_secret", "VARCHAR(255)"),
+        ("session_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("invited_by_user_id", "INTEGER"),
+    ]
+    with engine.begin() as conn:
+        if IS_SQLITE:
+            existing = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()
+            }
+            for col_name, col_type in col_defs:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
+        else:
+            for col_name, col_type in col_defs:
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
+
 def _run_schema_and_seed() -> None:
     Base.metadata.create_all(bind=engine)
+    _ensure_user_columns()
+    _ensure_grievance_columns()
+    _ensure_draft_columns()
     data_dir = resolve_data_dir()
     db = SessionLocal()
     try:

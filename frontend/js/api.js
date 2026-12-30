@@ -3,9 +3,9 @@ const session = {
   set user(u) { u ? sessionStorage.setItem("user", JSON.stringify(u)) : sessionStorage.removeItem("user"); }
 };
 
-async function request(path, { method = "GET", body } = {}) {
+async function request(path, { method = "GET", body, extraHeaders = {} } = {}) {
   const file = body instanceof FormData;
-  const headers = file ? {} : { "Content-Type": "application/json" };
+  const headers = file ? { ...extraHeaders } : { "Content-Type": "application/json", ...extraHeaders };
   const token = session.user?.access_token;
   if (token) headers.Authorization = `Bearer ${token}`;
   let res;
@@ -29,7 +29,7 @@ function route(name, id = "") {
   if (!API_BASE || !ROUTES[name]) throw new Error(`Add API_BASE and the "${name}" route in js/config.js.`);
   return ROUTES[name].replace("{id}", encodeURIComponent(id));
 }
-const post = async (name, body, id) => request(route(name, id), { method: "POST", body });
+const post = async (name, body, id, extraHeaders = {}) => request(route(name, id), { method: "POST", body, extraHeaders });
 const api = {
   stats: async () => request(route("stats")),
   stats: async () => request(route("stats")),
@@ -40,7 +40,25 @@ const api = {
   signup: body => post("signup", body),
   categories: async () => request(route("categories")),
   draft: body => post("draft", body),
-  submit: body => post("submit", body),
+  submit: (body, idempotencyKey = "") => post("submit", body, "", idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+  saveDraft: body => post("drafts", body),
+  listDrafts: async () => request(route("drafts")),
+  deleteDraft: async id => request(route("draftDelete", id), { method: "DELETE" }),
+  saveGuestDraft: body => post("guestDrafts", body),
+  listGuestDrafts: async tok => request(route("guestDraftList", tok)),
+  deleteGuestDraft: async (tok, id) => request(`${route("guestDrafts")}/${encodeURIComponent(tok)}/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  followup: (g, body) => post("followup", body, g),
+  reply: (g, message_text) => post("reply", { message_text }, g),
+  notifications: async () => request(route("notifications")),
+  markNotifRead: async id => post("notifRead", {}, id),
+  remind: (g, message = null) => post("remind", { message }, g),
+  escalate: (g, reason, reason_code = "MANUAL") => post("escalate", { reason, reason_code }, g),
+  checkFollowups: (simulate_hours_forward = 0) => post("checkFollowups", { simulate_hours_forward }),
+  connectivityOverview: async () => request(route("connectivityOverview")),
+  hotspots: async (query = "") => request(route("hotspots") + (query ? `?${query}` : "")),
+  analyzeHotspots: (use_ai = true) => post("hotspotsAnalyze", { use_ai }),
+  runHotspotDemo: (scope = "BOTH", use_ai = true) => post("hotspotsDemo", { scope, use_ai }),
+  reviewHotspot: async (id, body) => request(route("hotspotReview", id), { method: "PATCH", body }),
   mine: async () => request(route("mine")),
   queue: async () => request(route("queue")),
   detail: async g => request(route("detail", g)),

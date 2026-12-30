@@ -204,7 +204,124 @@ const SERVICE_ICONS = {
 // Photos before login, crisp icon cards after login.
 const gallery = () => `<div class="gallery">${SERVICES.map(([f, t]) => `<figure><img src="img/${f}.jpg" alt="${t}" loading="lazy"><figcaption>${t}</figcaption></figure>`).join("")}</div>`;
 const serviceList = () => `<div class="service-grid">${SERVICES.map(([f, t]) => `<a class="service-card" href="#file" data-service="${f}"><span class="service-ico">${SERVICE_ICONS[f] || ""}</span><span>${t}</span></a>`).join("")}</div>`;
-let mode = "type", prefillService = null;
+let mode = "type", prefillService = null, activeDraftId = null;
+
+function isNetworkFailure(err) {
+  const msg = String(err?.message || "");
+  return !navigator.onLine || msg.includes("Cannot reach the server") || err?.name === "TypeError";
+}
+
+function renderOfflineStatusPill() {
+  const top = $(".top");
+  if (!top) return;
+  let pill = $("#net-status");
+  if (!pill) {
+    pill = document.createElement("span");
+    pill.id = "net-status";
+    pill.className = "net-pill";
+    top.appendChild(pill);
+  }
+  const online = navigator.onLine;
+  pill.className = `net-pill${online ? "" : " offline"}`;
+  pill.innerHTML = `<i aria-hidden="true"></i><span>${online ? "Online" : "Offline (local save active)"}</span>`;
+}
+
+async function renderCitizenConnectivityPanels(targetEl) {
+  if (!targetEl || !window.SukrutOffline) return;
+  const uid = session.user?.identifier || null;
+  const [pending, drafts, notifData] = await Promise.all([
+    SukrutOffline.listPendingSubmissions(uid),
+    SukrutOffline.listAllDrafts(Boolean(session.user), uid),
+    navigator.onLine && session.user ? api.notifications().catch(() => ({ notifications: [], unread_count: 0 })) : Promise.resolve({ notifications: [], unread_count: 0 })
+  ]);
+  if (!targetEl.isConnected) return;
+  const notifs = (notifData.notifications || []).filter(n => !n.is_read).slice(0, 5);
+  const lastSync = SukrutOffline.getLastSyncedAt();
+
+  const statusLabelMap = {
+    WAITING_FOR_INTERNET: "Waiting for internet",
+    SUBMISSION_PENDING: "Submission pending",
+    SUBMITTING: "Submitting"
+  };
+
+  targetEl.innerHTML = `
+    <div class="draft-bar" style="margin-top:0">
+      <span>Last sync: <b>${lastSync ? esc(date(lastSync)) : "Not synced yet"}</b></span>
+      ${pending.length ? `<button type="button" class="ghost" id="retryPendingAll" style="padding:.35rem .85rem;min-height:0">Retry pending (${pending.length})</button>` : ""}
+    </div>
+    ${pending.length ? `<div class="conn-banner">
+      <strong>Pending Offline Submissions (${pending.length})</strong>
+      <p class="muted" style="margin:.25rem 0 .6rem">These reports have NOT reached the server yet. They will retry safely with their original idempotency key.</p>
+      <ul class="tickets">${pending.map(p => `<li style="padding:.75rem 1rem">
+        <div class="row" style="justify-content:space-between">
+          <strong>${esc(String(p.payload?.raw_text || "").slice(0, 90) || "Pending grievance")}</strong>
+          <span class="tag badge-warn">${esc(statusLabelMap[p.status] || "Submission pending")}</span>
+        </div>
+        <div class="muted" style="font-size:.8rem;margin-top:.25rem">Key: ${esc(p.idempotency_key)} · Saved ${esc(date(p.created_at))}${p.last_error ? ` · ${esc(p.last_error)}` : ""}</div>
+      </li>`).join("")}</ul>
+    </div>` : ""}
+    ${drafts.length ? `<div class="panel" style="margin:.75rem 0">
+      <h3 style="margin-bottom:.5rem">Saved Unfinished Drafts (${drafts.length})</h3>
+      <ul class="tickets">${drafts.map(d => `<li style="padding:.75rem 1rem">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <div>
+            <strong>${esc((d.raw_text || "").slice(0, 80) || "(No description yet)")}</strong>
+            <div class="muted" style="font-size:.8rem">Draft saved • ${esc(date(d.last_saved_at))} · ${esc(d.taluka || "Nanded")}</div>
+          </div>
+          <div class="row">
+            <button type="button" class="ghost" data-resume-draft="${esc(d.draft_id)}" style="padding:.35rem .8rem;min-height:0">Resume</button>
+            <button type="button" class="ghost" data-del-draft="${esc(d.draft_id)}" style="padding:.35rem .8rem;min-height:0;color:var(--bad)">Delete</button>
+          </div>
+        </div>
+      </li>`).join("")}</ul>
+    </div>` : ""}
+    ${notifs.length ? `<div class="panel" style="margin:.75rem 0">
+      <h3 style="margin-bottom:.5rem">Follow-ups &amp; Reminders (${notifs.length} unread)</h3>
+      <ul class="tickets">${notifs.map(n => `<li style="padding:.75rem 1rem">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <div>
+            <strong>${esc(n.title)}</strong>
+            <div class="muted" style="font-size:.85rem">${esc(n.message)}</div>
+          </div>
+          <button type="button" class="ghost" data-read-notif="${esc(n.id)}" style="padding:.35rem .8rem;min-height:0">Mark read</button>
+        </div>
+      </li>`).join("")}</ul>
+    </div>` : ""}
+  `;
+
+  const retryBtn = $("#retryPendingAll", targetEl);
+  if (retryBtn) retryBtn.onclick = () => busy(retryBtn, async () => {
+    const res = await SukrutOffline.retryPendingSubmissions(uid);
+    const okCount = res.filter(r => r.ok).length;
+    if (okCount) toast(`Synced ${okCount} pending grievance(s) successfully.`);
+    else toast("Still unable to reach the server. Pending submissions remain saved.");
+    render();
+  });
+
+  targetEl.querySelectorAll("[data-resume-draft]").forEach(btn => {
+    btn.onclick = () => {
+      activeDraftId = btn.dataset.resumeDraft;
+      mode = "type";
+      location.hash = "file";
+    };
+  });
+
+  targetEl.querySelectorAll("[data-del-draft]").forEach(btn => {
+    btn.onclick = async () => {
+      await SukrutOffline.deleteDraftEverywhere(btn.dataset.delDraft, Boolean(session.user));
+      toast("Draft deleted.");
+      renderCitizenConnectivityPanels(targetEl);
+    };
+  });
+
+  targetEl.querySelectorAll("[data-read-notif]").forEach(btn => {
+    btn.onclick = async () => {
+      await api.markNotifRead(btn.dataset.readNotif).catch(() => undefined);
+      renderCitizenConnectivityPanels(targetEl);
+    };
+  });
+}
+
 function dashView() {
   app.innerHTML = `<section class="dash-hero">
       <h1>Namaste, ${esc(session.user.name)}</h1>
@@ -214,6 +331,7 @@ function dashView() {
         <a href="#file" data-mode="type" class="mode"><span class="mode-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span><b>Type</b><small>Write it in your own words</small></a>
       </div>
     </section>
+    <section id="dash-connectivity"></section>
     <section class="dash-overview">
       <h2>Your complaints</h2>
       <div id="chart"></div>
@@ -228,9 +346,11 @@ function dashView() {
     <section class="dash-services"><h2>What you can report</h2>${serviceList()}</section>`;
   app.querySelectorAll("[data-mode]").forEach(a => (a.onclick = () => (mode = a.dataset.mode)));
   app.querySelectorAll("[data-service]").forEach(a => (a.onclick = () => (prefillService = a.dataset.service)));
+  renderCitizenConnectivityPanels($("#dash-connectivity"));
   const chartBox = $("#chart"), recentBox = $("#recent");
   load(chartBox, async () => {
     const tickets = (await api.mine()).tickets || [];
+    if (window.SukrutOffline) SukrutOffline.setLastSyncedAt();
     const active = tickets.filter(t => !done(t)).length;
     const overdue = tickets.filter(t => !done(t) && Date.parse(t.sla_deadline) < Date.now()).length;
     const solved = tickets.filter(done).length;
@@ -268,7 +388,13 @@ function fileView() {
       <label>Area type<select name="area" required><option value="">Choose one</option><option>Urban</option><option>Rural</option></select></label>
       <label>Area or ward<input name="locality" placeholder="For example, Ward 4, near the bus stand"></label>
       <label>Your complaint<textarea name="raw_text" required></textarea></label>
-      <div class="row"><button>Review complaint</button></div>
+      <label>Optional photo note/attachment (saved in draft)<input type="file" id="draftAttachment" accept="image/jpeg,image/png,image/webp"><span id="draftAttachInfo" class="muted" style="display:block;font-size:.82rem;margin-top:.25rem"></span></label>
+      <div class="draft-bar">
+        <span id="draftStatus">Auto-save ready</span>
+        <button type="button" class="ghost" id="saveDraftNow" style="padding:.35rem .85rem;min-height:0">Save draft</button>
+      </div>
+      <div id="resumeBanner"></div>
+      <div class="row"><button>Review complaint</button><button type="button" class="ghost" id="queueDirect">Submit / Save Offline</button></div>
     </form></section>
     <section id="review" class="panel review-sticky" aria-live="polite"><h2>Review</h2><p class="muted">The department, priority and deadline will appear here before anything is submitted.</p>
       <ol class="review-steps"><li><b>1. Describe the issue</b><span>Pick a language, category and location.</span></li><li><b>2. Privacy &amp; routing</b><span>Personal details are masked automatically.</span></li><li><b>3. Confirm &amp; track</b><span>Submit once you verify the deadline and department.</span></li></ol></section></div>`;
@@ -276,6 +402,13 @@ function fileView() {
   const categorySelect = $("#categorySelect");
   const customWrap = $("#customCategoryWrap");
   const customInput = $("#customCategoryInput");
+  const draftStatus = $("#draftStatus");
+  const attachInput = $("#draftAttachment");
+  const attachInfo = $("#draftAttachInfo");
+  let draftAttachmentMeta = {};
+  let currentDraftId = activeDraftId;
+  activeDraftId = null;
+
   const syncCustomCategory = () => {
     const isOther = categorySelect.value === OTHER_CATEGORY_VALUE;
     customWrap.hidden = !isOther;
@@ -283,6 +416,102 @@ function fileView() {
     if (!isOther) customInput.value = "";
   };
   categorySelect.addEventListener("change", syncCustomCategory);
+
+  if (attachInput) {
+    attachInput.addEventListener("change", () => {
+      const f = attachInput.files?.[0];
+      if (!f) return;
+      draftAttachmentMeta = { name: f.name, size: f.size, type: f.type };
+      attachInfo.textContent = `Attached for draft: ${f.name} (${Math.round(f.size / 1024)} KB)`;
+      if (f.size <= 350 * 1024) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          draftAttachmentMeta.data_url = String(reader.result || "");
+          triggerAutoSave();
+        };
+        reader.readAsDataURL(f);
+      } else {
+        triggerAutoSave();
+      }
+    });
+  }
+
+  const collectDraftPayload = () => ({
+    draft_id: currentDraftId || undefined,
+    user_id: session.user?.identifier || null,
+    language: form.language.value,
+    taluka: form.taluka.value,
+    category_id: categorySelect.value,
+    custom_category: customInput.value,
+    area_type: form.area.value,
+    locality: form.locality.value,
+    raw_text: form.raw_text.value,
+    attachment_meta: draftAttachmentMeta
+  });
+
+  const persistDraftNow = async () => {
+    if (!window.SukrutOffline || !form.isConnected) return;
+    const p = collectDraftPayload();
+    if (!p.raw_text.trim() && !p.locality.trim() && !p.category_id) return;
+    const saved = await SukrutOffline.saveDraftEverywhere(p, Boolean(session.user));
+    currentDraftId = saved.draft_id;
+    if (draftStatus.isConnected) {
+      draftStatus.textContent = `Draft saved • ${date(saved.last_saved_at)}`;
+    }
+  };
+
+  let saveTimer = null;
+  const triggerAutoSave = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(persistDraftNow, 900);
+  };
+  form.addEventListener("input", triggerAutoSave);
+  form.addEventListener("change", triggerAutoSave);
+  window.addEventListener("pagehide", persistDraftNow, { once: true });
+  $("#saveDraftNow").onclick = async () => {
+    await persistDraftNow();
+    toast("Draft saved.");
+  };
+
+  const applyDraftToForm = d => {
+    currentDraftId = d.draft_id;
+    if (d.language) form.language.value = d.language;
+    if (d.taluka) form.taluka.value = d.taluka;
+    if (d.category_id) categorySelect.value = d.category_id;
+    syncCustomCategory();
+    if (d.custom_category) customInput.value = d.custom_category;
+    if (d.area_type) form.area.value = d.area_type;
+    if (d.locality) form.locality.value = d.locality;
+    if (d.raw_text) form.raw_text.value = d.raw_text;
+    if (d.attachment_meta?.name) {
+      draftAttachmentMeta = d.attachment_meta;
+      attachInfo.textContent = `Restored attachment: ${d.attachment_meta.name}`;
+    }
+    draftStatus.textContent = `Resumed draft • saved ${date(d.last_saved_at)}`;
+    choose("type");
+  };
+
+  if (window.SukrutOffline) {
+    SukrutOffline.listAllDrafts(Boolean(session.user), session.user?.identifier || null).then(drafts => {
+      if (!form.isConnected || !drafts.length) return;
+      if (currentDraftId) {
+        const match = drafts.find(x => x.draft_id === currentDraftId);
+        if (match) applyDraftToForm(match);
+      } else {
+        const latest = drafts[0];
+        $("#resumeBanner").innerHTML = `<div class="conn-banner ok" style="margin:.4rem 0">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <span>Unfinished draft from ${esc(date(latest.last_saved_at))}</span>
+            <button type="button" class="ghost" id="resumeLatestBtn" style="padding:.3rem .75rem;min-height:0">Resume draft</button>
+          </div>
+        </div>`;
+        $("#resumeLatestBtn").onclick = () => {
+          applyDraftToForm(latest);
+          $("#resumeBanner").innerHTML = "";
+        };
+      }
+    });
+  }
   if (prefillService === "charging") {
     categorySelect.value = OTHER_CATEGORY_VALUE;
     syncCustomCategory();
@@ -315,6 +544,76 @@ function fileView() {
   const clearReview = () => { version++; $("#review").innerHTML = `<h2>Review</h2><p class="muted">Select “Review complaint” to see the result.</p>`; };
   form.addEventListener("input", clearReview);
   form.addEventListener("change", clearReview);
+  const queueOfflineSubmission = async (payload, idemKey, reasonMsg) => {
+    const rec = await SukrutOffline.addPendingSubmission({
+      idempotency_key: idemKey,
+      user_id: session.user?.identifier || null,
+      payload
+    });
+    $("#review").innerHTML = `<h2>Submission Pending</h2>
+      <div class="conn-banner">
+        <strong>${navigator.onLine ? "Submission Pending" : "Waiting for Internet"}</strong>
+        <p style="margin:.4rem 0 0">${esc(reasonMsg)}</p>
+        <p class="muted" style="margin:.4rem 0 0;font-size:.85rem">Idempotency Key: <code>${esc(rec.idempotency_key)}</code></p>
+      </div>
+      <div class="row"><button type="button" id="retryNowBtn">Retry submission now</button><a class="ghost" href="#mine" style="padding:.6rem 1rem;border:1px solid var(--line);border-radius:99px;text-decoration:none">View pending queue</a></div>`;
+    $("#retryNowBtn").onclick = e => busy(e.target, async () => {
+      const res = await SukrutOffline.retryPendingSubmissions(session.user?.identifier || null);
+      const hit = res.find(r => r.idempotency_key === rec.idempotency_key && r.ok);
+      if (hit) {
+        toast(`Complaint ${hit.response.grievance_id} submitted successfully!`);
+        location.hash = "mine";
+      } else {
+        toast("Still waiting for connection. Saved safely in offline queue.");
+      }
+    });
+  };
+
+  $("#queueDirect").onclick = () => {
+    if (!form.raw_text.value.trim()) return toast("Please enter your complaint first.");
+    const idemKey = SukrutOffline.generateKey("idem");
+    const chosenCat = categorySelect.value && categorySelect.value !== OTHER_CATEGORY_VALUE ? getCategoryById(categorySelect.value) : null;
+    const offlinePayload = {
+      raw_text: form.raw_text.value.trim(),
+      language: form.language.value,
+      taluka: form.taluka.value,
+      category_id: chosenCat ? chosenCat.category_id : "",
+      department: chosenCat ? chosenCat.department_name : "",
+      locality: `${form.area.value || "Area"}: ${form.locality.value || "Not given"}`,
+      draft_id: currentDraftId || undefined,
+      needs_offline_draft: true
+    };
+    if (!navigator.onLine) {
+      queueOfflineSubmission(offlinePayload, idemKey, "You are offline. Your grievance has NOT been submitted yet — it is saved in IndexedDB and will auto-retry when internet returns.");
+      return;
+    }
+    busy($("#queueDirect"), async () => {
+      try {
+        const d = await api.draft({ raw_text: offlinePayload.raw_text, language: offlinePayload.language, taluka: offlinePayload.taluka });
+        const finalPayload = {
+          ...d,
+          category_id: offlinePayload.category_id || d.category_id,
+          department: offlinePayload.department || d.department,
+          raw_text: offlinePayload.raw_text,
+          language: offlinePayload.language,
+          locality: offlinePayload.locality,
+          draft_id: currentDraftId || undefined
+        };
+        const r = await api.submit(finalPayload, idemKey);
+        if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
+        SukrutOffline.setLastSyncedAt(r.last_synced_at);
+        toast(`Complaint ${r.grievance_id} submitted successfully.`);
+        location.hash = "mine";
+      } catch (err) {
+        if (isNetworkFailure(err)) {
+          await queueOfflineSubmission(offlinePayload, idemKey, "Connection lost while submitting. Saved locally with your idempotency key — retrying will NOT create a duplicate.");
+        } else {
+          throw err;
+        }
+      }
+    });
+  };
+
   onSubmit(form, async data => {
     const asked = version;
     const selectedCategory = (data.category_id || "").trim();
@@ -330,7 +629,27 @@ function fileView() {
     const draftPayload = { raw_text: rawTextForApi, language: data.language, taluka: data.taluka };
     if (selectedCategory && !isOther) draftPayload.category_id = selectedCategory;
 
-    const d = await api.draft(draftPayload);
+    const submissionIdemKey = SukrutOffline.generateKey("idem");
+    let d;
+    try {
+      d = await api.draft(draftPayload);
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        await queueOfflineSubmission(
+          {
+            ...draftPayload,
+            category_id: isOther ? OTHER_FALLBACK_CATEGORY_ID : (selectedCategory || ""),
+            locality: `${data.area}: ${data.locality || "Not given"}`,
+            draft_id: currentDraftId || undefined,
+            needs_offline_draft: true
+          },
+          submissionIdemKey,
+          "You appear to be offline or the server is unreachable. Your grievance has NOT reached the server yet and is queued locally."
+        );
+        return;
+      }
+      throw err;
+    }
     if (asked !== version || !form.isConnected) return;
 
     const chosenCat = selectedCategory && !isOther ? getCategoryById(selectedCategory) : null;
@@ -356,17 +675,33 @@ function fileView() {
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
       const { duplicate_count, similar_cases, ...fields } = d;
-      const r = await api.submit({
+      const submitBody = {
         ...fields,
         category_id: effectiveCategoryId,
         department: effectiveDepartment,
         summary: effectiveSummary,
         raw_text: rawTextForApi,
         language: data.language,
-        locality: `${data.area}: ${data.locality || "Not given"}`
-      });
-      toast(`Complaint ${r.grievance_id} submitted.`);
-      location.hash = "mine";
+        locality: `${data.area}: ${data.locality || "Not given"}`,
+        draft_id: currentDraftId || undefined
+      };
+      try {
+        const r = await api.submit(submitBody, submissionIdemKey);
+        if (currentDraftId) await SukrutOffline.deleteDraftEverywhere(currentDraftId, Boolean(session.user));
+        SukrutOffline.setLastSyncedAt(r.last_synced_at);
+        toast(`Complaint ${r.grievance_id} submitted.`);
+        location.hash = "mine";
+      } catch (err) {
+        if (isNetworkFailure(err)) {
+          await queueOfflineSubmission(
+            submitBody,
+            submissionIdemKey,
+            "Connection dropped during submission. Saved safely with your original idempotency key — retrying will NOT create a duplicate."
+          );
+        } else {
+          throw err;
+        }
+      }
     });
   });
 }
@@ -381,8 +716,8 @@ function deadline(t) {
   return `<span class="muted">${left < 0 ? `Overdue by ${hours} h` : `${hours} h left`}</span><span class="sla ${left < 0 ? "late" : ""}"><i style="width:${used}%"></i></span>`;
 }
 const row = t => `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
-  <strong>${esc(t.summary)}</strong><span class="tag ${esc(t.status)}">${label(t.status)}</span>
-  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span></span>
+  <strong>${esc(t.summary)}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
+  <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
   ${t.others ? `<span class="same">${t.others} other report(s) of this type in your taluka</span>` : ""}
   ${deadline(t)}</button>${session.user.role === "CITIZEN" && ["OPEN", "HUMAN_REVIEW"].includes(t.status) ? `<button type="button" class="del" data-del="${esc(t.grievance_id)}">Delete</button>` : ""}</li>`;
 function drawList(box, tickets, empty, shown = 25) {
@@ -398,10 +733,12 @@ async function load(box, task) {
 }
 
 function mineView() {
-  app.innerHTML = `<h1>My complaints</h1><div id="list"></div>`;
+  app.innerHTML = `<h1>My complaints</h1><div id="mine-conn"></div><div id="list"></div>`;
+  renderCitizenConnectivityPanels($("#mine-conn"));
   const box = $("#list");
   load(box, async () => {
     const [mine, others] = await Promise.all([api.mine(), api.similar().catch(() => ({}))]);
+    if (window.SukrutOffline) SukrutOffline.setLastSyncedAt();
     drawList(box, mine.tickets.map(t => ({ ...t, others: others[t.grievance_id] })), `You have no complaints yet. <a href="#file">File your first one</a>.`);
   });
 }
@@ -417,15 +754,55 @@ function queueView() {
       ${u.officer_department ? `<p class="muted" style="margin:.35rem 0 0">${esc(u.officer_department)}</p>` : ""}
     </div>` : "";
   app.innerHTML = `<h1>Complaint queue</h1>${roleCard}<div id="counts"></div>
+    <div id="officer-conn" class="panel" style="margin:1rem 0"></div>
+    <div id="officer-hotspots" class="panel" style="margin:1rem 0"></div>
     <div class="row"><label>Search<input id="search" type="search" placeholder="ID, summary or department"></label>
     <label>Status<select id="status"><option value="">All</option>${options(["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"])}</select></label>
-    <label>Priority<select id="priority"><option value="">All</option>${options(["CRITICAL", "HIGH", "MEDIUM", "LOW"])}</select></label></div><div id="list"></div>`;
+    <label>Priority<select id="priority"><option value="">All</option>${options(["CRITICAL", "HIGH", "MEDIUM", "LOW"])}</select></label>
+    <label>Attention<select id="attention"><option value="">All</option><option value="urgent">Needs human attention</option><option value="awaiting">Awaiting citizen response</option><option value="silent">No citizen response</option><option value="overdue">Overdue</option></select></label></div><div id="list"></div>`;
   const box = $("#list");
   let tickets = [];
   const filter = () => {
-    const q = $("#search").value.toLowerCase(), s = $("#status").value, p = $("#priority").value;
-    drawList(box, tickets.filter(t => (!s || t.status === s) && (!p || t.priority === p) &&
-      `${t.grievance_id} ${t.summary} ${t.department}`.toLowerCase().includes(q)), "No complaints match these filters.");
+    const q = $("#search").value.toLowerCase(), s = $("#status").value, p = $("#priority").value, a = $("#attention").value;
+    drawList(box, tickets.filter(t => {
+      if (s && t.status !== s) return false;
+      if (p && t.priority !== p) return false;
+      if (a === "urgent" && !t.needs_human_attention && t.status !== "HUMAN_REVIEW") return false;
+      if (a === "awaiting" && !t.awaiting_citizen_reply) return false;
+      if (a === "silent" && (!t.awaiting_citizen_reply || t.last_citizen_response_at)) return false;
+      if (a === "overdue" && (done(t) || !(Date.parse(t.sla_deadline) < Date.now()))) return false;
+      return `${t.grievance_id} ${t.summary} ${t.department}`.toLowerCase().includes(q);
+    }), "No complaints match these filters.");
+  };
+  const loadOverview = async () => {
+    const ovBox = $("#officer-conn");
+    try {
+      const ov = await api.connectivityOverview();
+      if (!ovBox.isConnected) return;
+      const c = ov.counts || {};
+      ovBox.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center">
+        <h3 style="margin:0">Silent Citizens &amp; Urgent Escalations</h3>
+        <div class="row">
+          <select id="sweepHours" style="width:auto;margin:0;min-height:36px;padding:.3rem .6rem"><option value="0">Current time</option><option value="24">Simulate +24h</option><option value="48">Simulate +48h</option><option value="72">Simulate +72h</option></select>
+          <button type="button" class="ghost" id="runSweepBtn" style="padding:.35rem .85rem;min-height:36px">Run reminder sweep</button>
+        </div>
+      </div>
+      <div class="conn-grid">
+        <div class="conn-stat"><b class="HIGH">${esc(c.needs_human_attention ?? 0)}</b><span>Needs human attention</span></div>
+        <div class="conn-stat"><b class="MEDIUM">${esc(c.awaiting_citizen_response ?? 0)}</b><span>Awaiting citizen reply</span></div>
+        <div class="conn-stat"><b>${esc(c.no_citizen_response ?? 0)}</b><span>No citizen response</span></div>
+        <div class="conn-stat"><b class="${c.overdue ? "CRITICAL" : ""}">${esc(c.overdue ?? 0)}</b><span>Overdue</span></div>
+        <div class="conn-stat"><b>${esc(c.total_reminders_sent ?? 0)}</b><span>Reminders sent</span></div>
+      </div>`;
+      $("#runSweepBtn").onclick = e => busy(e.target, async () => {
+        const hrs = Number($("#sweepHours").value || 0);
+        const res = await api.checkFollowups(hrs);
+        toast(`Sweep complete: ${res.reminders_sent_count} reminder(s), ${res.escalated_count} escalation(s).`);
+        queueView();
+      });
+    } catch {
+      ovBox.innerHTML = `<p class="muted" style="margin:0">Connectivity overview unavailable.</p>`;
+    }
   };
   load(box, async () => {
     tickets = (await api.queue({})).tickets;
@@ -433,7 +810,9 @@ function queueView() {
     $("#counts").innerHTML = donut(tickets) + `<p class="muted">${late} overdue</p>`;
     filter();
   });
-  ["#search", "#status", "#priority"].forEach(s => ($(s).oninput = filter));
+  loadOverview();
+  if (window.renderHotspotsPanel) window.renderHotspotsPanel($("#officer-hotspots"));
+  ["#search", "#status", "#priority", "#attention"].forEach(s => ($(s).oninput = filter));
 }
 
 /* Detail, history, officer update and citizen dispute */
@@ -449,6 +828,10 @@ async function showDetail(t) {
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
     : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
+    <h3 style="margin-top:1.5rem">Follow-ups &amp; Reminders</h3>
+    <div id="followups"></div>
+    <h3 style="margin-top:1.5rem">Field Verification (Before / After Photos)</h3>
+    <div id="evidence"></div>
     <h3 style="margin-top:1.5rem">History</h3><div id="history"></div>`;
   $("#close").onclick = () => dialog.close();
   if (!dialog.open) dialog.showModal();
@@ -457,8 +840,39 @@ async function showDetail(t) {
   if (update) onSubmit(update, async data => { await api.update(t.grievance_id, data); saved("Update saved."); });
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
   const history = $("#history");
+  const followupsBox = $("#followups");
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
+    if (followupsBox) {
+      const fList = d.follow_ups || [];
+      const rList = d.reminders || [];
+      followupsBox.innerHTML = `
+        ${d.awaiting_citizen_reply ? `<div class="conn-banner"><strong>Awaiting citizen response</strong> (Reminders sent: ${esc(d.reminder_count || 0)})</div>` : ""}
+        ${d.needs_human_attention ? `<div class="conn-banner"><strong>Requires human attention:</strong> ${esc(d.escalation_reason || "Flagged for human review")}</div>` : ""}
+        ${fList.length ? fList.map(f => `<div class="box"><b>${esc(f.sender_role)} (${esc(label(f.message_type))})</b> · <span class="muted">${esc(date(f.created_at))}</span><br>${esc(f.message_text)}</div>`).join("") : `<p class="muted">No follow-up messages yet.</p>`}
+        ${rList.length ? `<p class="muted">Reminders sent: ${rList.map(r => `#${r.reminder_number} (${date(r.sent_at)})`).join(", ")}</p>` : ""}
+        ${officer ? `<form id="followupForm" class="ev-card">
+            <strong>Send Follow-up / Reminder</strong>
+            <label>Message<textarea name="message_text" style="min-height:68px" required placeholder="Request clarification or confirmation from citizen"></textarea></label>
+            <div class="row">
+              <button>Send follow-up</button>
+              <button type="button" class="ghost" id="sendReminderBtn">Send reminder</button>
+              <button type="button" class="ghost" id="escalateBtn">Escalate</button>
+            </div>
+          </form>` : d.awaiting_citizen_reply ? `<form id="citizenReplyForm" class="ev-card">
+            <strong>Reply to Officer</strong>
+            <label>Your response<textarea name="message_text" style="min-height:68px" required placeholder="Share requested details"></textarea></label>
+            <button>Send reply</button>
+          </form>` : ""}`;
+      const fForm = $("#followupForm", followupsBox);
+      if (fForm) onSubmit(fForm, async fd => { await api.followup(t.grievance_id, { message_type: "INFO_REQUEST", message_text: fd.message_text, requires_response: true }); saved("Follow-up sent."); });
+      const remBtn = $("#sendReminderBtn", followupsBox);
+      if (remBtn) remBtn.onclick = () => busy(remBtn, async () => { await api.remind(t.grievance_id); saved("Reminder sent."); });
+      const escBtn = $("#escalateBtn", followupsBox);
+      if (escBtn) escBtn.onclick = () => busy(escBtn, async () => { await api.escalate(t.grievance_id, "Escalated for human review from officer detail."); saved("Case escalated."); });
+      const cForm = $("#citizenReplyForm", followupsBox);
+      if (cForm) onSubmit(cForm, async fd => { await api.reply(t.grievance_id, fd.message_text); saved("Reply sent."); });
+    }
     history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}</p>` + (d.audit_logs.length
       ? `<ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
       : "<p>No activity recorded yet.</p>");
@@ -792,6 +1206,7 @@ function policyAdminView() {
 
 /* Routing */
 function render() {
+  renderOfflineStatusPill();
   const user = session.user, page = location.hash.slice(1);
   if (dialog.open) dialog.close();
   if (!user) { $("#nav").innerHTML = ""; return home(); }
@@ -806,5 +1221,16 @@ function render() {
   $("#out").onclick = () => { session.user = null; location.hash = ""; render(); };
   ({ home: dashView, file: fileView, mine: mineView, queue: queueView, "policy-admin": policyAdminView })[current]();
 }
+addEventListener("online", async () => {
+  renderOfflineStatusPill();
+  if (window.SukrutOffline && session.user?.role === "CITIZEN") {
+    const res = await SukrutOffline.retryPendingSubmissions(session.user.identifier);
+    if (res.some(r => r.ok)) {
+      toast("Internet restored — pending grievance(s) submitted successfully!");
+      render();
+    }
+  }
+});
+addEventListener("offline", renderOfflineStatusPill);
 addEventListener("hashchange", () => { if (location.hash !== "#app") render(); });
 render();

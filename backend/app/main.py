@@ -36,6 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response as RawResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents import (
@@ -49,6 +50,14 @@ from app.agents import (
     run_policy_and_predictive_gate,
     run_rag_agent,
 )
+from app.connectivity_service import (
+    compute_citizen_display_status,
+    create_notification,
+    get_connectivity_config,
+    record_escalation,
+    run_reminder_and_escalation_sweep,
+    send_single_reminder,
+)
 from app.database import (
     AccountAuditEvent,
     Attachment,
@@ -57,16 +66,21 @@ from app.database import (
     CitizenDraft,
     CitizenVerificationToken,
     DepartmentDirectory,
+    EscalationEvent,
     EvidenceReviewHistory,
     EvidenceSubmission,
+    FollowUpMessage,
     GrievanceTicket,
+    HotspotCluster,
     IS_SQLITE,
+    InAppNotification,
     ManagerAssignment,
     PolicyImpactLog,
     PolicyRejectionLog,
     PolicySnapshot,
     RagCase,
     RateLimitBucket,
+    ReminderLog,
     SessionLocal,
     StaffInvitation,
     StaffInvitationInbox,
@@ -83,6 +97,12 @@ from app.gemini_chat import (
     MAX_REQUEST_BYTES,
     generate_chat_reply,
     rate_limiter,
+)
+from app.hotspot_service import (
+    AI_DISCLAIMER as HOTSPOT_DISCLAIMER,
+    get_hotspot_config,
+    run_demo_hotspots,
+    run_production_hotspot_analysis,
 )
 from app.manage import sync_hf_principal_if_present
 from app.media_service import (
@@ -104,20 +124,28 @@ from app.schemas import (
     CategoryItem,
     ChatRequest,
     ChatResponse,
+    CitizenReplyRequest,
     CitizenTicketItem,
     CitizenTicketListResponse,
     CitizenVerifyRequest,
     DisputeRequest,
     DraftCreateRequest,
+    DraftItemResponse,
     DraftResponse,
+    DraftSaveRequest,
+    EscalateRequest,
     EvidenceLinkRequest,
     EvidenceResponse,
     EvidenceReviewRequest,
+    FollowUpRequest,
     GrievanceDraftRequest,
     GrievanceDraftResponse,
     GrievanceSubmitRequest,
     GrievanceSubmitResponse,
     HealthResponse,
+    HotspotAnalyzeRequest,
+    HotspotDemoRequest,
+    HotspotReviewRequest,
     InvitationRevokeRequest,
     LoginRequest,
     OfficerTicketItem,
@@ -125,12 +153,14 @@ from app.schemas import (
     OfficerTicketUpdateRequest,
     OfficerTicketUpdateResponse,
     PolicyDemoResetRequest,
+    RemindRequest,
     SignupAcceptedResponse,
     SignupRequest,
     SimilarCaseSchema,
     StaffDisableRequest,
     StaffInvitationRequest,
     StaffInvitationResponse,
+    SweepRequest,
     WebhookLogItem,
 )
 from app.security import (
@@ -485,6 +515,12 @@ def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
         sla_deadline=format_iso(t.sla_deadline),
         resolution_notes=t.resolution_notes or "",
         created_at=format_iso(t.created_at) or "",
+        last_synced_at=format_iso(t.last_synced_at or t.created_at),
+        awaiting_citizen_reply=bool(t.awaiting_citizen_reply),
+        reminder_count=int(t.reminder_count or 0),
+        needs_human_attention=bool(t.needs_human_attention),
+        escalation_reason=t.escalation_reason,
+        citizen_display_status=compute_citizen_display_status(t),
     )
 
 
@@ -508,6 +544,14 @@ def _to_officer_item(t: GrievanceTicket) -> OfficerTicketItem:
         created_at=format_iso(t.created_at) or "",
         rag_indexed=bool(t.rag_indexed),
         sla_breach_risk=bool(t.sla_breach_risk),
+        awaiting_citizen_reply=bool(t.awaiting_citizen_reply),
+        citizen_reply_requested_at=format_iso(t.citizen_reply_requested_at),
+        last_citizen_response_at=format_iso(t.last_citizen_response_at),
+        last_reminder_at=format_iso(t.last_reminder_at),
+        reminder_count=int(t.reminder_count or 0),
+        needs_human_attention=bool(t.needs_human_attention),
+        escalation_reason=t.escalation_reason,
+        last_synced_at=format_iso(t.last_synced_at or t.created_at),
     )
 
 
@@ -1257,11 +1301,37 @@ async def draft_grievance_audio(
 @app.post("/api/grievances/submit", response_model=GrievanceSubmitResponse, status_code=status.HTTP_201_CREATED, tags=["Grievances"])
 def submit_grievance(
     req: GrievanceSubmitRequest,
+    response: Response,
     background_tasks: BackgroundTasks,
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_citizen),
     db: Session = Depends(get_db),
 ):
+    idem_key = (idempotency_key_header or req.idempotency_key or "").strip() or None
+    if idem_key:
+        existing = (
+            db.query(GrievanceTicket)
+            .filter(GrievanceTicket.idempotency_key == idem_key)
+            .first()
+        )
+        if existing:
+            if existing.citizen_user_id != user.id:
+                raise HTTPException(status_code=409, detail="Idempotency key conflict.")
+            response.status_code = status.HTTP_200_OK
+            return GrievanceSubmitResponse(
+                grievance_id=existing.grievance_id,
+                status=existing.status,
+                priority=existing.priority,
+                department=existing.department or "",
+                taluka=existing.taluka or "",
+                sla_deadline=format_iso(existing.sla_deadline),
+                created_at=format_iso(existing.created_at) or "",
+                message="Duplicate submission prevented; returning original grievance reference.",
+                idempotency_key=idem_key,
+                duplicate_prevented=True,
+                last_synced_at=format_iso(existing.last_synced_at or existing.created_at),
+            )
+
     category = db.query(CategoryMaster).filter(CategoryMaster.category_id == req.category_id).first()
     if not category:
         raise HTTPException(status_code=400, detail=f"Unknown category_id: {req.category_id}")
@@ -1323,11 +1393,13 @@ def submit_grievance(
         sla_deadline=sla_deadline,
         resolution_notes="",
         rag_indexed=False,
+        idempotency_key=idem_key,
+        last_synced_at=now,
+        needs_human_attention=(initial_status == "HUMAN_REVIEW"),
         created_at=now,
         updated_at=now,
     )
     ticket.policy_version = ticket.policy_version or "V1"
-    db.add(ticket)
     # Atomically transfer citizen draft ISSUE attachments onto the new grievance.
     if req.draft_id:
         draft_obj = db.query(CitizenDraft).filter(CitizenDraft.draft_id == req.draft_id, CitizenDraft.citizen_user_id == user.id).first()
@@ -1345,8 +1417,41 @@ def submit_grievance(
         active_v = hf_sync_new_host_grievance(db, ticket, actor_uid=str(user.id), raw_report=raw_stored)
         if active_v is not None:
             ticket.policy_version = f"V{active_v}"
-    db.commit()
+    try:
+        db.add(ticket)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idem_key:
+            existing = db.query(GrievanceTicket).filter(GrievanceTicket.idempotency_key == idem_key).first()
+            if existing and existing.citizen_user_id == user.id:
+                response.status_code = status.HTTP_200_OK
+                return GrievanceSubmitResponse(
+                    grievance_id=existing.grievance_id,
+                    status=existing.status,
+                    priority=existing.priority,
+                    department=existing.department or "",
+                    taluka=existing.taluka or "",
+                    sla_deadline=format_iso(existing.sla_deadline),
+                    created_at=format_iso(existing.created_at) or "",
+                    message="Duplicate submission prevented; returning original grievance reference.",
+                    idempotency_key=idem_key,
+                    duplicate_prevented=True,
+                    last_synced_at=format_iso(existing.last_synced_at or existing.created_at),
+                )
+        raise HTTPException(status_code=409, detail="Submission conflict; please retry.")
     db.refresh(ticket)
+
+    if req.draft_id:
+        draft_row = (
+            db.query(CitizenDraft)
+            .filter(CitizenDraft.draft_id == req.draft_id, CitizenDraft.citizen_user_id == user.id)
+            .first()
+        )
+        if draft_row:
+            draft_row.status = "SUBMITTED"
+            draft_row.updated_at = now
+            db.commit()
 
     log_ai_action(
         db=db,
@@ -1368,6 +1473,9 @@ def submit_grievance(
         sla_deadline=format_iso(ticket.sla_deadline),
         created_at=format_iso(ticket.created_at) or "",
         message="Grievance submitted and routed successfully.",
+        idempotency_key=idem_key,
+        duplicate_prevented=False,
+        last_synced_at=format_iso(ticket.last_synced_at),
     )
 
 
@@ -1383,6 +1491,154 @@ def my_grievances(user: User = Depends(require_citizen), db: Session = Depends(g
         total=len(tickets),
         tickets=[_to_citizen_item(t) for t in tickets],
     )
+
+
+# --- Extension 05: Draft Persistence (must precede /api/grievances/{grievance_id}) ---
+
+def _to_draft_item(d: CitizenDraft) -> DraftItemResponse:
+    return DraftItemResponse(
+        draft_id=d.draft_id,
+        language=d.language or "en",
+        taluka=d.taluka or "Nanded",
+        category_id=d.category_id or "",
+        custom_category=d.custom_category or "",
+        area_type=d.area_type or "",
+        locality=d.locality or "",
+        raw_text=d.raw_text or "",
+        attachment_meta=d.attachment_meta_json if isinstance(d.attachment_meta_json, dict) else {},
+        status=d.status or "SAVED",
+        rev=int(getattr(d, "rev", 1) or 1),
+        attachment_ids=[],
+        last_saved_at=format_iso(d.last_saved_at or d.updated_at) or "",
+        created_at=format_iso(d.created_at) or "",
+    )
+
+
+def _upsert_draft(
+    db: Session,
+    req: DraftSaveRequest,
+    citizen_user_id: Optional[int],
+    client_token: Optional[str],
+) -> CitizenDraft:
+    now = utcnow()
+    draft: Optional[CitizenDraft] = None
+    if req.draft_id:
+        q = db.query(CitizenDraft).filter(CitizenDraft.draft_id == req.draft_id, CitizenDraft.status == "SAVED")
+        if citizen_user_id is not None:
+            q = q.filter(CitizenDraft.citizen_user_id == citizen_user_id)
+        elif client_token:
+            q = q.filter(CitizenDraft.client_token == client_token)
+        draft = q.first()
+
+    if draft is None:
+        draft = CitizenDraft(
+            draft_id=f"DRF-{uuid.uuid4().hex[:10].upper()}",
+            citizen_user_id=citizen_user_id,
+            client_token=client_token,
+            status="SAVED",
+            created_at=now,
+        )
+        db.add(draft)
+
+    draft.language = req.language or "en"
+    draft.taluka = req.taluka or "Nanded"
+    draft.category_id = req.category_id or ""
+    draft.custom_category = (req.custom_category or "")[:255]
+    draft.area_type = (req.area_type or "")[:32]
+    draft.locality = (req.locality or "")[:255]
+    draft.raw_text = req.raw_text or ""
+    if isinstance(req.answers_json, dict) and req.answers_json:
+        draft.answers_json = req.answers_json
+    draft.attachment_meta_json = req.attachment_meta if isinstance(req.attachment_meta, dict) else {}
+    draft.last_saved_at = now
+    draft.updated_at = now
+    db.commit()
+    db.refresh(draft)
+    return draft
+
+
+@app.post("/api/grievances/drafts", response_model=DraftItemResponse, status_code=status.HTTP_201_CREATED, tags=["Drafts & Media"])
+def save_citizen_draft(
+    req: DraftSaveRequest,
+    response: Response,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Save or update an unfinished grievance draft for an authenticated citizen."""
+    if req.draft_id:
+        response.status_code = status.HTTP_200_OK
+    draft = _upsert_draft(db, req, citizen_user_id=user.id, client_token=None)
+    return _to_draft_item(draft)
+
+
+@app.get("/api/grievances/drafts", response_model=List[DraftItemResponse], tags=["Drafts"])
+def list_citizen_drafts(
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(CitizenDraft)
+        .filter(CitizenDraft.citizen_user_id == user.id, CitizenDraft.status == "SAVED")
+        .order_by(CitizenDraft.last_saved_at.desc())
+        .all()
+    )
+    return [_to_draft_item(d) for d in rows]
+
+
+@app.delete("/api/grievances/drafts/{draft_id}", tags=["Drafts"])
+def delete_citizen_draft(
+    draft_id: str,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    draft = (
+        db.query(CitizenDraft)
+        .filter(CitizenDraft.draft_id == draft_id, CitizenDraft.citizen_user_id == user.id)
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail="Draft not found.")
+    db.delete(draft)
+    db.commit()
+    return {"deleted": True, "draft_id": draft_id}
+
+
+@app.post("/api/grievances/drafts/guest", response_model=DraftItemResponse, tags=["Drafts"])
+def save_guest_draft(req: DraftSaveRequest, db: Session = Depends(get_db)):
+    """Save an unfinished draft for an unauthenticated citizen using a browser-scoped client_token."""
+    token = (req.client_token or "").strip()
+    if len(token) < 12:
+        raise HTTPException(status_code=400, detail="A valid client_token (min 12 chars) is required for guest drafts.")
+    draft = _upsert_draft(db, req, citizen_user_id=None, client_token=token)
+    return _to_draft_item(draft)
+
+
+@app.get("/api/grievances/drafts/guest/{client_token}", response_model=List[DraftItemResponse], tags=["Drafts"])
+def list_guest_drafts(client_token: str, db: Session = Depends(get_db)):
+    token = client_token.strip()
+    if len(token) < 12:
+        raise HTTPException(status_code=400, detail="Invalid client_token.")
+    rows = (
+        db.query(CitizenDraft)
+        .filter(CitizenDraft.client_token == token, CitizenDraft.status == "SAVED")
+        .order_by(CitizenDraft.last_saved_at.desc())
+        .all()
+    )
+    return [_to_draft_item(d) for d in rows]
+
+
+@app.delete("/api/grievances/drafts/guest/{client_token}/{draft_id}", tags=["Drafts"])
+def delete_guest_draft(client_token: str, draft_id: str, db: Session = Depends(get_db)):
+    draft = (
+        db.query(CitizenDraft)
+        .filter(CitizenDraft.draft_id == draft_id, CitizenDraft.client_token == client_token.strip())
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail="Guest draft not found.")
+    db.delete(draft)
+    db.commit()
+    return {"deleted": True, "draft_id": draft_id}
 
 
 @app.get("/api/grievances/{grievance_id}", tags=["Grievances"])
@@ -1446,6 +1702,24 @@ def get_grievance_detail(
         .order_by(AuditLog.id.asc())
         .all()
     )
+    follow_ups = (
+        db.query(FollowUpMessage)
+        .filter(FollowUpMessage.grievance_id == grievance_id)
+        .order_by(FollowUpMessage.id.asc())
+        .all()
+    )
+    reminders = (
+        db.query(ReminderLog)
+        .filter(ReminderLog.grievance_id == grievance_id)
+        .order_by(ReminderLog.id.asc())
+        .all()
+    )
+    escalations = (
+        db.query(EscalationEvent)
+        .filter(EscalationEvent.grievance_id == grievance_id)
+        .order_by(EscalationEvent.id.asc())
+        .all()
+    )
     cluster_size = 1
     if ticket.incident_cluster_id:
         cluster_size = (
@@ -1474,8 +1748,50 @@ def get_grievance_detail(
         "sla_breach_risk": bool(ticket.sla_breach_risk),
         "resolution_notes": ticket.resolution_notes or "",
         "rag_indexed": bool(ticket.rag_indexed),
+        "awaiting_citizen_reply": bool(ticket.awaiting_citizen_reply),
+        "citizen_reply_requested_at": format_iso(ticket.citizen_reply_requested_at),
+        "last_citizen_response_at": format_iso(ticket.last_citizen_response_at),
+        "last_reminder_at": format_iso(ticket.last_reminder_at),
+        "reminder_count": int(ticket.reminder_count or 0),
+        "needs_human_attention": bool(ticket.needs_human_attention),
+        "escalation_reason": ticket.escalation_reason,
+        "last_synced_at": format_iso(ticket.last_synced_at or ticket.created_at),
         "created_at": format_iso(ticket.created_at),
         "updated_at": format_iso(ticket.updated_at),
+        "follow_ups": [
+            {
+                "id": f.id,
+                "sender_role": f.sender_role,
+                "message_type": f.message_type,
+                "message_text": f.message_text,
+                "requires_response": bool(f.requires_response),
+                "created_at": format_iso(f.created_at),
+            }
+            for f in follow_ups
+        ],
+        "reminders": [
+            {
+                "id": r.id,
+                "reminder_number": r.reminder_number,
+                "channel": r.channel,
+                "status": r.status,
+                "interval_hours": r.interval_hours,
+                "message": r.message,
+                "sent_at": format_iso(r.sent_at),
+            }
+            for r in reminders
+        ],
+        "escalations": [
+            {
+                "id": e.id,
+                "reason_code": e.reason_code,
+                "reason_detail": e.reason_detail,
+                "priority_at_trigger": e.priority_at_trigger,
+                "escalated_by": e.escalated_by,
+                "created_at": format_iso(e.created_at),
+            }
+            for e in escalations
+        ],
         "audit_logs": [
             {
                 "id": l.id,
@@ -1605,39 +1921,6 @@ def _can_view_attachment(user: User, att: Attachment, db: Session) -> bool:
             return bool(t and _ticket_in_staff_scope(user, t))
         return False  # Citizens' unsubmitted drafts are never visible to staff.
     return False  # POLICY_ADMIN cannot view complaint contents or images.
-
-
-@app.post("/api/grievances/drafts", response_model=DraftResponse, status_code=status.HTTP_201_CREATED, tags=["Drafts & Media"])
-def create_citizen_draft(
-    req: DraftCreateRequest,
-    user: User = Depends(require_citizen),
-    db: Session = Depends(get_db),
-):
-    draft_id = f"DRF-{uuid.uuid4().hex[:16]}"
-    draft = CitizenDraft(
-        draft_id=draft_id,
-        citizen_user_id=user.id,
-        raw_text=req.raw_text,
-        category_id=req.category_id,
-        taluka=req.taluka.strip() or "Nanded",
-        locality=req.locality.strip() or "Unspecified",
-        answers_json=req.answers_json,
-        status="SAVED",
-        rev=1,
-    )
-    db.add(draft)
-    db.commit()
-    db.refresh(draft)
-    return DraftResponse(
-        draft_id=draft.draft_id,
-        status=draft.status,
-        taluka=draft.taluka,
-        locality=draft.locality,
-        category_id=draft.category_id,
-        raw_text=draft.raw_text,
-        rev=draft.rev,
-        attachment_ids=[],
-    )
 
 
 @app.post(
@@ -2075,6 +2358,8 @@ def update_officer_ticket(
         ticket.resolution_notes = req.resolution_notes.strip()
     now = utcnow()
     ticket.updated_at = now
+    if req.status in ("RESOLVED", "CLOSED") and not ticket.resolved_at:
+        ticket.resolved_at = now
     db.commit()
     db.refresh(ticket)
 
@@ -2695,3 +2980,499 @@ async def chat_with_gemini(request: Request):
 
     return ChatResponse(reply=reply)
 
+
+
+# --- Extension 05: Silent Citizens & Poor Connectivity ---
+
+@app.post("/api/officer/tickets/{grievance_id}/followup", tags=["Connectivity"])
+def send_officer_followup(
+    grievance_id: str,
+    req: FollowUpRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Officer requests clarification or sends a resolution update requiring citizen confirmation."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+
+    now = utcnow()
+    safe_msg = mask_pii(req.message_text.strip())
+    msg = FollowUpMessage(
+        grievance_id=grievance_id,
+        sender_role="OFFICER",
+        sender_id=user.id,
+        message_type=req.message_type,
+        message_text=safe_msg,
+        requires_response=bool(req.requires_response),
+        created_at=now,
+    )
+    db.add(msg)
+
+    if req.requires_response:
+        ticket.awaiting_citizen_reply = True
+        ticket.citizen_reply_requested_at = now
+    if ticket.status == "OPEN":
+        ticket.status = "IN_PROGRESS"
+    ticket.updated_at = now
+
+    create_notification(
+        db=db,
+        user_id=ticket.citizen_user_id,
+        grievance_id=grievance_id,
+        notif_type="FOLLOW_UP",
+        title=f"Action Requested on {grievance_id}",
+        message=safe_msg,
+    )
+    db.commit()
+    db.refresh(msg)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="OFFICER_FOLLOWUP_SENT",
+        confidence=1.0,
+        reasoning=f"Officer sent {req.message_type} (requires_response={req.requires_response}): {safe_msg}",
+        actor="HUMAN_OFFICER",
+    )
+    return {
+        "id": msg.id,
+        "grievance_id": grievance_id,
+        "awaiting_citizen_reply": bool(ticket.awaiting_citizen_reply),
+        "status": ticket.status,
+        "created_at": format_iso(msg.created_at),
+    }
+
+
+@app.post("/api/grievances/{grievance_id}/reply", tags=["Connectivity"])
+def reply_to_followup(
+    grievance_id: str,
+    req: CitizenReplyRequest,
+    user: User = Depends(require_citizen),
+    db: Session = Depends(get_db),
+):
+    """Citizen responds to an officer follow-up request."""
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    if ticket.citizen_user_id != user.id:
+        raise HTTPException(status_code=403, detail="You can only reply to your own grievances.")
+
+    now = utcnow()
+    safe_reply = mask_pii(req.message_text.strip())
+    msg = FollowUpMessage(
+        grievance_id=grievance_id,
+        sender_role="CITIZEN",
+        sender_id=user.id,
+        message_type="CITIZEN_REPLY",
+        message_text=safe_reply,
+        requires_response=False,
+        created_at=now,
+    )
+    db.add(msg)
+
+    ticket.awaiting_citizen_reply = False
+    ticket.last_citizen_response_at = now
+    ticket.updated_at = now
+    db.commit()
+    db.refresh(msg)
+
+    log_ai_action(
+        db=db,
+        grievance_id=grievance_id,
+        action_type="CITIZEN_REPLIED",
+        confidence=1.0,
+        reasoning=f"Citizen replied to follow-up: {safe_reply}",
+        actor="CITIZEN_PORTAL",
+    )
+    return {
+        "id": msg.id,
+        "grievance_id": grievance_id,
+        "awaiting_citizen_reply": False,
+        "last_citizen_response_at": format_iso(now),
+    }
+
+
+@app.get("/api/notifications/my", tags=["Connectivity"])
+def my_notifications(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(InAppNotification)
+        .filter(InAppNotification.user_id == user.id)
+        .order_by(InAppNotification.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    unread = sum(1 for r in rows if not r.is_read)
+    return {
+        "unread_count": unread,
+        "notifications": [
+            {
+                "id": r.id,
+                "grievance_id": r.grievance_id,
+                "notif_type": r.notif_type,
+                "title": r.title,
+                "message": r.message,
+                "is_read": bool(r.is_read),
+                "created_at": format_iso(r.created_at),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/notifications/{notif_id}/read", tags=["Connectivity"])
+def mark_notification_read(
+    notif_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = (
+        db.query(InAppNotification)
+        .filter(InAppNotification.id == notif_id, InAppNotification.user_id == user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    row.is_read = True
+    db.commit()
+    return {"id": notif_id, "is_read": True}
+
+
+@app.post("/api/officer/tickets/{grievance_id}/remind", tags=["Connectivity"])
+def officer_send_reminder(
+    grievance_id: str,
+    req: RemindRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    cfg = get_connectivity_config()
+    log_row = send_single_reminder(
+        db=db,
+        ticket=ticket,
+        interval_hours=cfg["reminder_interval_hours"],
+        custom_message=req.message,
+    )
+    db.commit()
+    db.refresh(log_row)
+    return {
+        "grievance_id": grievance_id,
+        "reminder_number": log_row.reminder_number,
+        "channel": log_row.channel,
+        "sent_at": format_iso(log_row.sent_at),
+    }
+
+
+@app.post("/api/officer/tickets/{grievance_id}/escalate", tags=["Connectivity"])
+def officer_escalate_ticket(
+    grievance_id: str,
+    req: EscalateRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Grievance not found.")
+    created = record_escalation(
+        db=db,
+        ticket=ticket,
+        trigger_key=f"MANUAL:{grievance_id}:{uuid.uuid4().hex[:8]}",
+        reason_code=(req.reason_code or "MANUAL").upper(),
+        reason_detail=req.reason.strip(),
+        escalated_by="HUMAN_OFFICER",
+        move_to_human_review=True,
+    )
+    db.commit()
+    db.refresh(ticket)
+    return {
+        "grievance_id": grievance_id,
+        "escalated": created,
+        "status": ticket.status,
+        "needs_human_attention": bool(ticket.needs_human_attention),
+        "escalation_reason": ticket.escalation_reason,
+    }
+
+
+@app.post("/api/system/check-followups", tags=["Connectivity"])
+def trigger_followup_and_escalation_sweep(
+    req: SweepRequest = SweepRequest(),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Run configurable reminder & urgent/silent escalation sweep (supports simulated hours for demo)."""
+    return run_reminder_and_escalation_sweep(
+        db=db,
+        simulate_hours_forward=req.simulate_hours_forward,
+        reminder_interval_hours=req.reminder_interval_hours,
+    )
+
+
+@app.get("/api/officer/connectivity-overview", tags=["Connectivity"])
+def officer_connectivity_overview(
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Summary of urgent/human-attention cases, awaiting-response cases, overdue cases, and reminder history."""
+    active = (
+        db.query(GrievanceTicket)
+        .filter(GrievanceTicket.status.in_(["OPEN", "IN_PROGRESS", "HUMAN_REVIEW"]))
+        .order_by(GrievanceTicket.updated_at.desc())
+        .all()
+    )
+    now = utcnow()
+    awaiting = [t for t in active if t.awaiting_citizen_reply]
+    no_response = [t for t in awaiting if not t.last_citizen_response_at]
+    urgent_attention = [
+        t for t in active
+        if t.needs_human_attention or t.status == "HUMAN_REVIEW" or (t.priority or "").upper() in ("CRITICAL", "HIGH")
+    ]
+    overdue = []
+    for t in active:
+        dl = t.sla_deadline
+        if dl is not None:
+            dl_cmp = dl.replace(tzinfo=None) if (now.tzinfo is None and dl.tzinfo is not None) else dl
+            if dl_cmp < now:
+                overdue.append(t)
+
+    recent_reminders = db.query(ReminderLog).order_by(ReminderLog.id.desc()).limit(25).all()
+    recent_escalations = db.query(EscalationEvent).order_by(EscalationEvent.id.desc()).limit(25).all()
+
+    return {
+        "config": get_connectivity_config(),
+        "counts": {
+            "awaiting_citizen_response": len(awaiting),
+            "no_citizen_response": len(no_response),
+            "needs_human_attention": len(urgent_attention),
+            "overdue": len(overdue),
+            "total_reminders_sent": db.query(func.count(ReminderLog.id)).scalar() or 0,
+            "total_escalations": db.query(func.count(EscalationEvent.id)).scalar() or 0,
+        },
+        "awaiting_tickets": [_to_officer_item(t).model_dump() for t in awaiting],
+        "urgent_tickets": [_to_officer_item(t).model_dump() for t in urgent_attention],
+        "overdue_tickets": [_to_officer_item(t).model_dump() for t in overdue],
+        "recent_reminders": [
+            {
+                "id": r.id,
+                "grievance_id": r.grievance_id,
+                "reminder_number": r.reminder_number,
+                "channel": r.channel,
+                "status": r.status,
+                "interval_hours": r.interval_hours,
+                "message": r.message,
+                "sent_at": format_iso(r.sent_at),
+            }
+            for r in recent_reminders
+        ],
+        "recent_escalations": [
+            {
+                "id": e.id,
+                "grievance_id": e.grievance_id,
+                "reason_code": e.reason_code,
+                "reason_detail": e.reason_detail,
+                "priority_at_trigger": e.priority_at_trigger,
+                "escalated_by": e.escalated_by,
+                "created_at": format_iso(e.created_at),
+            }
+            for e in recent_escalations
+        ],
+    }
+
+
+# --- Extension 06: Recurring Hotspots & Possible Root Causes ---
+
+def _to_hotspot_dict(h: HotspotCluster) -> Dict[str, Any]:
+    return {
+        "hotspot_id": h.hotspot_id,
+        "data_scope": h.data_scope,
+        "taluka": h.taluka,
+        "locality": h.locality,
+        "category_id": h.category_id,
+        "category_name": h.category_name or "",
+        "center_lat": h.center_lat,
+        "center_lon": h.center_lon,
+        "pattern_type": h.pattern_type,
+        "report_count": int(h.report_count or 0),
+        "distinct_incident_count": int(h.distinct_incident_count or 0),
+        "repair_cycles": int(h.repair_cycles or 0),
+        "first_incident_date": h.first_incident_date,
+        "last_incident_date": h.last_incident_date,
+        "span_days": int(h.span_days or 0),
+        "evidence_strength": h.evidence_strength,
+        "evidence_strength_label": h.evidence_strength_label,
+        "ranking_score": float(h.ranking_score or 0.0),
+        "incidents": h.incidents_json if isinstance(h.incidents_json, list) else [],
+        "case_ids": h.case_ids_json if isinstance(h.case_ids_json, list) else [],
+        "grouping_reasons": h.grouping_reasons_json if isinstance(h.grouping_reasons_json, list) else [],
+        "uncertainty_notes": h.uncertainty_notes_json if isinstance(h.uncertainty_notes_json, list) else [],
+        "ai_source": h.ai_source or "deterministic_fallback",
+        "ai_possible_causes": h.ai_possible_causes_json if isinstance(h.ai_possible_causes_json, list) else [],
+        "ai_explanation": h.ai_explanation or "",
+        "ai_disclaimer": h.ai_disclaimer or HOTSPOT_DISCLAIMER,
+        "recommendation_text": h.recommendation_text or "",
+        "suggested_inspection_area": h.suggested_inspection_area or "",
+        "review_priority": h.review_priority or "MEDIUM",
+        "inspection_status": h.inspection_status or "PENDING_REVIEW",
+        "assigned_inspector": h.assigned_inspector,
+        "inspection_findings": h.inspection_findings or "",
+        "officer_notes": h.officer_notes or "",
+        "reviewed_by": h.reviewed_by,
+        "reviewed_at": format_iso(h.reviewed_at),
+        "updated_at": format_iso(h.updated_at),
+    }
+
+
+@app.get("/api/officer/hotspots", tags=["Hotspots"])
+def list_hotspots(
+    scope: str = Query(default="PRODUCTION"),
+    taluka: Optional[str] = Query(default=None),
+    locality: Optional[str] = Query(default=None),
+    category_id: Optional[str] = Query(default=None),
+    pattern_type: Optional[str] = Query(default=None),
+    evidence_strength: Optional[str] = Query(default=None),
+    inspection_status: Optional[str] = Query(default=None),
+    min_incidents: Optional[int] = Query(default=None, ge=1),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    q = db.query(HotspotCluster)
+    sc = scope.strip().upper()
+    if sc != "ALL":
+        q = q.filter(HotspotCluster.data_scope == sc)
+    if taluka:
+        q = q.filter(func.lower(HotspotCluster.taluka) == taluka.strip().lower())
+    if locality:
+        q = q.filter(func.lower(HotspotCluster.locality).contains(locality.strip().lower()))
+    if category_id:
+        q = q.filter(HotspotCluster.category_id == category_id.strip().upper())
+    if pattern_type:
+        q = q.filter(HotspotCluster.pattern_type == pattern_type.strip().upper())
+    if evidence_strength:
+        q = q.filter(HotspotCluster.evidence_strength == evidence_strength.strip().upper())
+    if inspection_status:
+        q = q.filter(HotspotCluster.inspection_status == inspection_status.strip().upper())
+    if min_incidents is not None:
+        q = q.filter(HotspotCluster.distinct_incident_count >= min_incidents)
+    if date_from:
+        q = q.filter(HotspotCluster.last_incident_date >= date_from.strip())
+    if date_to:
+        q = q.filter(HotspotCluster.first_incident_date <= date_to.strip())
+
+    rows = q.order_by(HotspotCluster.ranking_score.desc()).all()
+    items = [_to_hotspot_dict(r) for r in rows]
+
+    recurring = [x for x in items if x["pattern_type"] == "RECURRING_HOTSPOT"]
+    single = [x for x in items if x["pattern_type"] == "SINGLE_INCIDENT"]
+    cat_counts: Dict[str, int] = {}
+    for x in recurring:
+        key = x["category_name"] or x["category_id"]
+        cat_counts[key] = cat_counts.get(key, 0) + 1
+
+    return {
+        "scope": sc,
+        "config": get_hotspot_config(),
+        "summary": {
+            "total_clusters": len(items),
+            "potential_hotspots": len(recurring),
+            "single_incident_bursts": len(single),
+            "strong_evidence": sum(1 for x in recurring if x["evidence_strength"] == "STRONG"),
+            "with_repair_failures": sum(1 for x in recurring if x["repair_cycles"] > 0),
+            "pending_inspections": sum(1 for x in items if x["inspection_status"] in ("PENDING_REVIEW", "APPROVED", "ASSIGNED", "MODIFIED")),
+            "top_categories": sorted(cat_counts.items(), key=lambda kv: -kv[1])[:5],
+        },
+        "hotspots": items,
+    }
+
+
+@app.post("/api/officer/hotspots/analyze", tags=["Hotspots"])
+async def analyze_production_hotspots(
+    req: HotspotAnalyzeRequest = HotspotAnalyzeRequest(),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Analyse real DB grievance records (excludes synthetic DEMO_A / DEMO_B data)."""
+    from starlette.concurrency import run_in_threadpool
+
+    saved = await run_in_threadpool(run_production_hotspot_analysis, db, req.use_ai)
+    return {
+        "scope": "PRODUCTION",
+        "analyzed_count": len(saved),
+        "hotspots": [_to_hotspot_dict(h) for h in saved],
+    }
+
+
+@app.post("/api/officer/hotspots/demo", tags=["Hotspots"])
+async def run_hotspot_demo_check(
+    req: HotspotDemoRequest = HotspotDemoRequest(),
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Run clearly labelled synthetic DEMO A (1 incident) and DEMO B (recurring hotspot) checks."""
+    from starlette.concurrency import run_in_threadpool
+
+    saved = await run_in_threadpool(run_demo_hotspots, db, req.scope, req.use_ai)
+    return {
+        "scope": req.scope,
+        "synthetic_demo": True,
+        "note": "Demo records are stored ONLY in hotspot_clusters under DEMO_A/DEMO_B and never added to production grievances.",
+        "hotspots": [_to_hotspot_dict(h) for h in saved],
+    }
+
+
+@app.get("/api/officer/hotspots/{hotspot_id}", tags=["Hotspots"])
+def get_hotspot_detail(
+    hotspot_id: str,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    row = db.query(HotspotCluster).filter(HotspotCluster.hotspot_id == hotspot_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Hotspot record not found.")
+    return _to_hotspot_dict(row)
+
+
+@app.patch("/api/officer/hotspots/{hotspot_id}/review", tags=["Hotspots"])
+def review_hotspot_recommendation(
+    hotspot_id: str,
+    req: HotspotReviewRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Officer reviews, approves, rejects, modifies, assigns, or records findings for a preventive inspection."""
+    row = db.query(HotspotCluster).filter(HotspotCluster.hotspot_id == hotspot_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Hotspot record not found.")
+
+    now = utcnow()
+    row.inspection_status = req.inspection_status
+    if req.assigned_inspector is not None:
+        row.assigned_inspector = mask_pii(req.assigned_inspector.strip()) or None
+    if req.recommendation_text is not None:
+        row.recommendation_text = mask_pii(req.recommendation_text.strip())
+    if req.inspection_findings is not None:
+        row.inspection_findings = mask_pii(req.inspection_findings.strip())
+    if req.officer_notes is not None:
+        row.officer_notes = mask_pii(req.officer_notes.strip())
+    row.reviewed_by = user.id
+    row.reviewed_at = now
+    row.updated_at = now
+    db.commit()
+    db.refresh(row)
+
+    # Log audit entry against first linked production grievance when applicable
+    if row.data_scope == "PRODUCTION" and isinstance(row.case_ids_json, list) and row.case_ids_json:
+        log_ai_action(
+            db=db,
+            grievance_id=str(row.case_ids_json[0]),
+            action_type=f"HOTSPOT_REVIEW_{req.inspection_status}",
+            confidence=1.0,
+            reasoning=f"Hotspot {row.hotspot_id} reviewed by {user.email or user.name}: {req.inspection_status}. Inspector: {row.assigned_inspector or 'Unassigned'}.",
+            actor="HUMAN_OFFICER",
+        )
+    return _to_hotspot_dict(row)
