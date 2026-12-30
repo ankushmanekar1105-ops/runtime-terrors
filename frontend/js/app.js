@@ -221,7 +221,7 @@ function chart(solved, progress, waiting, extra = [], national = "", scope = "gl
   return `<div class="chart chart-${esc(scope)}"><svg viewBox="0 0 220 220" role="img" aria-label="${total} complaints">${ring}<text x="110" y="112" class="big" style="${national ? "font-size:30px" : ""}">${national || total}</text><text x="110" y="135">${national ? "complaints" : "registered"}</text></svg>
     <ul>${legendRows.map(([k, n, c]) => `<li><i style="background:${c || "#dde2ea"}"></i><span>${k}</span><b>${esc(typeof n === "number" ? n.toLocaleString("en-IN") : n)}</b></li>`).join("")}</ul></div>`;
 }
-const SERVICES = [["water", "Water supply"], ["garbage", "Cleanliness and garbage"], ["road", "Roads and potholes"], ["light", "Street lights"], ["charging", "EV charging stations"]];
+const SERVICES = [["water", "Water supply"], ["road", "Roads and potholes"], ["garbage", "Cleanliness and garbage"], ["light", "Street lights"], ["charging", "EV charging stations"]];
 const SERVICE_ICONS = {
   water: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7s6.5 7 6.5 11.8a6.5 6.5 0 0 1-13 0C5.5 9.7 12 2.7 12 2.7Z"/></svg>`,
   garbage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5"/></svg>`,
@@ -1160,8 +1160,12 @@ async function showDetail(t) {
       const cForm = $("#citizenReplyForm", followupsBox);
       if (cForm) onSubmit(cForm, async fd => { await api.reply(t.grievance_id, fd.message_text); saved("Reply sent."); });
     }
-    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}</p>` + (d.audit_logs.length
-      ? `<ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
+    const escList = Array.isArray(d.escalations) ? d.escalations : [];
+    const escHtml = escList.length
+      ? `<h4>Escalation History (${escList.length})</h4><ol class="route">${escList.map(ev => `<li><b>${label(ev.reason_code)}</b><span>${date(ev.created_at)} · By: ${esc(ev.escalated_by || "SYSTEM")} · Priority: ${esc(ev.priority_at_trigger || "—")}</span><span>${esc(ev.reason_detail || "")}</span></li>`).join("")}</ol>`
+      : "";
+    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}${d.created_at ? ` · Original filing preserved: ${esc(date(d.created_at))}` : ""}</p>` + escHtml + (d.audit_logs.length
+      ? `<h4>Complete Timeline</h4><ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
       : "<p>No activity recorded yet.</p>");
   });
 }
