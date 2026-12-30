@@ -609,11 +609,12 @@ class HotspotReviewRequest(BaseModel):
 # --- Extension 03: Department Dependencies & Hand-off Loops ---
 
 TaskStatusValue = Literal[
-    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "COMPLETED", "REJECTED", "ESCALATED"
+    "PENDING", "READY", "IN_PROGRESS", "BLOCKED", "ON_HOLD", "PENDING_VERIFICATION", "COMPLETED", "REJECTED", "ESCALATED"
 ]
 
 
 class TaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     task_id: Optional[str] = Field(default=None, max_length=64)
     title: str = Field(..., min_length=2, max_length=255)
     description: str = Field(default="", max_length=2000)
@@ -623,10 +624,18 @@ class TaskCreateRequest(BaseModel):
     priority: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] = "MEDIUM"
     is_mandatory: bool = True
     deadline_hours: int = Field(default=48, ge=1, le=2400)
+    relative_deadline_hours: Optional[int] = Field(default=None, ge=1, le=2400)
     depends_on_task_ids: List[str] = Field(default_factory=list)
 
 
+class TaskVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verified: bool = True
+    verification_notes: str = Field(default="", max_length=2000)
+
+
 class TaskUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: Optional[TaskStatusValue] = None
     completion_remarks: Optional[str] = Field(default=None, max_length=2000)
     progress_notes: Optional[str] = Field(default=None, max_length=2000)
@@ -664,4 +673,4 @@ class ResolveLoopRequest(BaseModel):
 
 
 class TaskDemoRequest(BaseModel):
-    scope: Literal["DEMO_A", "DEMO_B", "BOTH"] = "BOTH"
+    scope: Literal["DEMO_A", "DEMO_B", "BOTH", "GRV_2026_0006"] = "BOTH"

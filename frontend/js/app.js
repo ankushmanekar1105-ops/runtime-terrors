@@ -745,7 +745,6 @@ function fileView() {
       ${photoPreviewHtml}
       ${plannedTasksHtml}
       <h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>
-      ${d.similar_cases.length ? `<h3>How similar cases were resolved</h3>${d.similar_cases.slice(0, 3).map(c => `<div class="box">${esc(c.resolution_text)}<br><span class="muted">${esc(c.resolution_days)} days</span></div>`).join("")}` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
       const { duplicate_count, similar_cases, planned_tasks, policy_version, ...fields } = d;
@@ -934,6 +933,8 @@ async function showDetail(t) {
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
     : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
+    <h3 style="margin-top:1.5rem">Department Task Coordination</h3>
+    <div id="grievanceTasks"></div>
     <h3 style="margin-top:1.5rem">Follow-ups &amp; Reminders</h3>
     <div id="followups"></div>
     <h3 style="margin-top:1.5rem">Field Verification (Before / After Photos)</h3>
@@ -947,9 +948,10 @@ async function showDetail(t) {
   if (dispute) onSubmit(dispute, async data => { await api.dispute(t.grievance_id, data.reason); saved("Complaint reopened."); });
   const history = $("#history");
   const followupsBox = $("#followups");
+  const tasksBox = $("#grievanceTasks");
   const evidenceBox = $("#evidence");
   if (evidenceBox && window.renderEvidencePanel) {
-    window.renderEvidencePanel(evidenceBox, t.grievance_id);
+    window.renderEvidencePanel(evidenceBox, t.grievance_id, () => showDetail(t));
   }
   load(history, async () => {
     const d = await api.detail(t.grievance_id);
@@ -1002,8 +1004,11 @@ async function showDetail(t) {
         ltBox.innerHTML = "";
       }
     }
+    if (tasksBox && window.renderGrievanceTasks) {
+      window.renderGrievanceTasks(tasksBox, d, officer, () => showDetail(t));
+    }
     if (pvEl) pvEl.textContent = d.policy_version || "V1";
-    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
+    if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${d.human_intervention_required ? "HUMAN_INTERVENTION_REQUIRED" : label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
     if (mfBox) {
       const mList = d.missing_fields || [];
       const specs = d.missing_field_specs || {};
@@ -1047,7 +1052,7 @@ async function showDetail(t) {
       const rList = d.reminders || [];
       followupsBox.innerHTML = `
         ${d.awaiting_citizen_reply ? `<div class="conn-banner"><strong>Awaiting citizen response</strong> (Reminders sent: ${esc(d.reminder_count || 0)})</div>` : ""}
-        ${d.needs_human_attention ? `<div class="conn-banner"><strong>Requires human attention:</strong> ${esc(d.escalation_reason || "Flagged for human review")}</div>` : ""}
+        ${d.needs_human_attention ? `<div class="conn-banner"><strong>${d.human_intervention_required ? "HUMAN_INTERVENTION_REQUIRED" : "Requires human attention"}:</strong> ${esc(d.escalation_reason || "Flagged for human review")}</div>` : ""}
         ${fList.length ? fList.map(f => `<div class="box"><b>${esc(f.sender_role)} (${esc(label(f.message_type))})</b> · <span class="muted">${esc(date(f.created_at))}</span><br>${esc(f.message_text)}</div>`).join("") : `<p class="muted">No follow-up messages yet.</p>`}
         ${rList.length ? `<p class="muted">Reminders sent: ${rList.map(r => `#${r.reminder_number} (${date(r.sent_at)})`).join(", ")}</p>` : ""}
         ${officer ? `<form id="followupForm" class="ev-card">

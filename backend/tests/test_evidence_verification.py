@@ -119,7 +119,7 @@ def ext04_env(tmp_path):
     rev, t_rev = mk_user("SENIOR_OFFICER", "Senior Reviewer", email="senior.e4@nanded.gov.in")
 
     filed = datetime(2026, 12, 28, 9, 0, 0)
-    for gid in ("GRV-T-0001", "GRV-T-0002", "GRV-T-0003"):
+    for gid in ("GRV-T-0001", "GRV-T-0002", "GRV-T-0003", "GRV-2026-0007"):
         db.add(
             GrievanceTicket(
                 grievance_id=gid, citizen_user_id=cit1.id, citizen_name=cit1.name,
@@ -342,8 +342,181 @@ def test_security_rejections_and_exact_duplicate(ext04_env):
 
     # Unrelated citizen denied evidence list (404)
     assert client.get("/api/grievances/GRV-T-0001/evidence", headers=_h(tok["cit2"])).status_code == 404
-    # Audit log tracks uploads/reviews when created
+    # Audit log tracks uploads/scans when created
     db = SessionLocal()
     assert db.query(EvidenceReviewHistory).count() == 0
-    assert db.query(AuditLog).count() >= 0
+    assert db.query(AuditLog).filter(AuditLog.action_type == "ATTACHMENT_UPLOADED").count() >= 2
     db.close()
+
+
+def test_grv_2026_0007_missing_exif_resolution_guard_and_audit_history(ext04_env):
+    """Regression test using GRV-2026-0007 (1024x683 BEFORE photo without timestamp/GPS)."""
+    client, tok = ext04_env
+
+    def _make_size_jpeg(width: int, height: int, repaired: bool) -> bytes:
+        im = Image.new("RGB", (width, height), (150, 185, 220))
+        d = ImageDraw.Draw(im)
+        d.rectangle([0, int(height * 0.35), width, height], fill=(82, 86, 92))
+        d.rectangle([int(width * 0.8), 80, int(width * 0.83), int(height * 0.6)], fill=(65, 70, 76))
+        if not repaired:
+            d.ellipse([int(width * 0.3), int(height * 0.55), int(width * 0.65), int(height * 0.82)], fill=(25, 24, 22))
+        else:
+            d.rounded_rectangle([int(width * 0.28), int(height * 0.54), int(width * 0.67), int(height * 0.84)], radius=14, fill=(72, 75, 78))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    b_before_no_exif = _make_size_jpeg(1024, 683, repaired=False)
+    bef_id = _upload_and_scan(client, "GRV-2026-0007", tok["off"], "BEFORE", b_before_no_exif)
+
+    # 1. Inspect metadata: missing timestamp/GPS must be reported honestly, never fabricated
+    ev_list1 = client.get("/api/grievances/GRV-2026-0007/evidence", headers=_h(tok["off"]))
+    assert ev_list1.status_code == 200
+    att0 = ev_list1.json()["attachments"][0]
+    assert att0["attachment_id"] == bef_id
+    assert att0["purpose"] == "BEFORE"
+    assert att0["width"] == 1024 and att0["height"] == 683
+    assert att0["metadata_status"]["has_capture_time"] is False
+    assert att0["metadata_status"]["has_gps"] is False
+    assert att0["metadata_status"]["timestamp_status"] == "MISSING"
+    assert att0["metadata_status"]["gps_status"] == "MISSING"
+    assert len(att0["metadata_status"]["missing_metadata_reasons"]) == 2
+    assert ev_list1.json()["evidence_submissions"] == []
+
+    # 2. Uploading BEFORE or AFTER photo alone must NOT resolve or close GRV-2026-0007
+    b_after_no_exif = _make_size_jpeg(1024, 683, repaired=True)
+    aft_id = _upload_and_scan(client, "GRV-2026-0007", tok["off"], "AFTER", b_after_no_exif)
+    assert client.patch("/api/officer/tickets/GRV-2026-0007", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Trying without evidence bundle"}).status_code == 409
+    assert client.patch("/api/officer/tickets/GRV-2026-0007", headers=_h(tok["rev"]), json={"status": "CLOSED", "resolution_notes": "Trying close without evidence bundle"}).status_code == 409
+
+    # 3. Link BEFORE + AFTER with missing EXIF -> NEEDS_MORE_EVIDENCE (never fraud!), matched landmark, full disclaimer
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        r_ev = client.post(
+            "/api/officer/tickets/GRV-2026-0007/evidence",
+            headers=_h(tok["off"]),
+            json={
+                "rev": _rev_of("GRV-2026-0007"),
+                "baseline_attachment_id": bef_id,
+                "after_attachment_id": aft_id,
+                "work_note": "Resurfaced road patch near landmark",
+                "landmark_confirmed": True,
+            },
+        )
+    assert r_ev.status_code == 201, r_ev.text
+    ev = r_ev.json()
+    assert [f for f in ev["ai_findings"] if f["bucket"] == "suspicious"] == []
+    assert any(f["code"] == "VERDICT" and f["detail"] == "NEEDS_MORE_EVIDENCE" for f in ev["ai_findings"])
+    assert any(f["code"] == "LANDMARK_CONFIRMED_BY_OFFICER" for f in ev["ai_findings"] if f["bucket"] == "matched")
+    assert "An AI assessment alone cannot prove that a repair happened." in (ev["ai_uncertainty"] or "")
+
+    # 4. Independent human review + AuditLog timeline
+    assert client.patch(f"/api/officer/evidence/{ev['evidence_id']}/review", headers=_h(tok["rev"]), json={"decision": "NEEDS_MORE_EVIDENCE", "reason": "Add daytime angle"}).status_code == 200
+    assert client.patch("/api/officer/tickets/GRV-2026-0007", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Still unapproved"}).status_code == 409
+    assert client.patch(f"/api/officer/evidence/{ev['evidence_id']}/review", headers=_h(tok["rev"]), json={"decision": "APPROVED", "reason": "Field supervisor inspected repair"}).status_code == 200
+    assert client.patch("/api/officer/tickets/GRV-2026-0007", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Verified complete"}).status_code == 200
+
+    db = SessionLocal()
+    actions = [a.action_type for a in db.query(AuditLog).filter(AuditLog.grievance_id == "GRV-2026-0007").all()]
+    assert "ATTACHMENT_UPLOADED" in actions
+    assert "ATTACHMENT_SCANNED" in actions
+    assert "EVIDENCE_SUBMITTED" in actions
+    assert "EVIDENCE_NEEDS_MORE_EVIDENCE" in actions
+    assert "EVIDENCE_APPROVED" in actions
+    db.close()
+
+
+def test_flipped_manipulation_and_cross_cycle_reuse(ext04_env):
+    """Detect horizontally mirrored spoofing and cross-cycle reuse after dispute/reopen."""
+    from PIL import ImageOps
+
+    client, tok = ext04_env
+    t0 = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    b_before = _make_road_jpeg(pothole=True, dt=t0, gps=(19.1383, 77.3210), variant=1)
+    with Image.open(io.BytesIO(b_before)) as im:
+        flipped = ImageOps.mirror(im)
+        buf = io.BytesIO()
+        flipped.save(buf, format="JPEG", quality=92)
+        b_flipped = buf.getvalue()
+
+    bef_id = _upload_and_scan(client, "GRV-T-0001", tok["off"], "BEFORE", b_before)
+    aft_flip = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_flipped)
+
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        r_ev = client.post(
+            "/api/officer/tickets/GRV-T-0001/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": bef_id, "after_attachment_id": aft_flip, "work_note": "Mirror test", "landmark_confirmed": True},
+        )
+    assert r_ev.status_code == 201
+    susp_codes = {f["code"] for f in r_ev.json()["ai_findings"] if f["bucket"] == "suspicious"}
+    assert "FLIPPED_COPY_BEFORE_AFTER" in susp_codes or "NEAR_DUPLICATE_BEFORE_AFTER" in susp_codes
+
+    # Approve cycle-1 & resolve -> citizen disputes (cycle 2) -> reusing cycle-1 photo flagged as SUSPICIOUS
+    ev1_id = r_ev.json()["evidence_id"]
+    assert client.patch(f"/api/officer/evidence/{ev1_id}/review", headers=_h(tok["rev"]), json={"decision": "APPROVED", "reason": "Test cycle"}).status_code == 200
+    assert client.patch("/api/officer/tickets/GRV-T-0001", headers=_h(tok["rev"]), json={"status": "RESOLVED", "resolution_notes": "Cycle 1"}).status_code == 200
+    assert client.post("/api/grievances/GRV-T-0001/dispute", headers=_h(tok["cit1"]), json={"reason": "Issue returned"}).status_code == 200
+
+    iss2 = _upload_and_scan(client, "GRV-T-0001", tok["cit1"], "ISSUE", _make_road_jpeg(pothole=True, dt=t0 + timedelta(days=1), gps=(19.1383, 77.3210), variant=0), rev=_rev_of("GRV-T-0001"))
+    aft2_reused = _upload_and_scan(client, "GRV-T-0001", tok["off"], "AFTER", b_before, rev=_rev_of("GRV-T-0001"))
+    with patch("app.evidence_verifier.create_gemini_client", side_effect=RuntimeError("offline")):
+        r_c2 = client.post(
+            "/api/officer/tickets/GRV-T-0001/evidence",
+            headers=_h(tok["off"]),
+            json={"rev": _rev_of("GRV-T-0001"), "baseline_attachment_id": iss2, "after_attachment_id": aft2_reused, "work_note": "Reused cycle 1 photo"},
+        )
+    assert r_c2.status_code == 201
+    c2_codes = {f["code"] for f in r_c2.json()["ai_findings"] if f["bucket"] == "suspicious"}
+    assert "EXACT_REUSE_AFTER" in c2_codes
+
+
+def test_legacy_evidence_schema_migration_preserves_rows(tmp_path):
+    """Ensure `_ensure_evidence_columns()` safely upgrades legacy `evidence_submissions` tables without data loss."""
+    from sqlalchemy import text as sa_text
+    from app.database import _ensure_evidence_columns
+
+    # Create a legacy pre-unification evidence_submissions schema alongside current tables
+    with engine.begin() as conn:
+        conn.execute(sa_text("DROP TABLE IF EXISTS evidence_submissions"))
+        conn.execute(
+            sa_text(
+                """
+                CREATE TABLE evidence_submissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    grievance_id VARCHAR(64) NOT NULL,
+                    evidence_mode VARCHAR(24),
+                    before_submitted_by INTEGER,
+                    before_note_text TEXT,
+                    after_submitted_by INTEGER,
+                    after_note_text TEXT,
+                    ai_source VARCHAR(64),
+                    ai_explanation TEXT,
+                    human_reviewer_id INTEGER,
+                    review_decision VARCHAR(24),
+                    review_notes TEXT,
+                    reviewed_at DATETIME,
+                    created_at DATETIME
+                )
+                """
+            )
+        )
+        conn.execute(
+            sa_text(
+                """
+                INSERT INTO evidence_submissions (grievance_id, evidence_mode, after_submitted_by, after_note_text, review_decision, ai_source, ai_explanation)
+                VALUES ('GRV-LEGACY-1', 'before_after', 2, 'Legacy repair note', 'APPROVED', 'deterministic_only', 'Legacy summary')
+                """
+            )
+        )
+
+    _ensure_evidence_columns()
+
+    with engine.connect() as conn:
+        cols = [r[1] for r in conn.execute(sa_text("PRAGMA table_info(evidence_submissions)")).fetchall()]
+        assert "evidence_id" in cols
+        rows = conn.execute(sa_text("SELECT evidence_id, grievance_id, work_note, review_decision FROM evidence_submissions")).fetchall()
+        assert len(rows) == 1
+        assert rows[0][0] == "EVD-LEGACY-1"
+        assert rows[0][1] == "GRV-LEGACY-1"
+        assert rows[0][2] == "Legacy repair note"
+        assert rows[0][3] == "APPROVED"

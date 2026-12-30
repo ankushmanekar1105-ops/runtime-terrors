@@ -30,6 +30,7 @@ from app.database import (
     InAppNotification,
     PolicySnapshot,
     ReminderLog,
+    User,
     format_iso,
     utcnow,
 )
@@ -60,6 +61,27 @@ def _get_category_escalation_windows(db: Session, ticket: GrievanceTicket) -> tu
     return 24, 12
 
 
+def _find_escalation_owners(db: Session, ticket: GrievanceTicket, owner_role: str) -> List[User]:
+    """Find eligible active staff user(s) for an escalation target role using existing User/Senior Officer records."""
+    if owner_role == "SUPERVISOR":
+        q = db.query(User).filter(User.role == "SUPERVISOR", User.is_active == True)  # noqa: E712
+        if ticket.department_id:
+            dept_matches = q.filter(User.department_id == ticket.department_id).all()
+            if dept_matches:
+                taluka_matches = [u for u in dept_matches if (u.taluka or "").strip().lower() == (ticket.taluka or "").strip().lower()]
+                return taluka_matches or dept_matches
+        return q.all()
+    if owner_role == "SENIOR_OFFICER":
+        q = db.query(User).filter(User.role == "SENIOR_OFFICER", User.is_active == True)  # noqa: E712
+        return q.all()
+    if owner_role == "HUMAN_INTERVENTION":
+        seniors = db.query(User).filter(User.role == "SENIOR_OFFICER", User.is_active == True).all()  # noqa: E712
+        if seniors:
+            return seniors
+        return db.query(User).filter(User.role == "SUPERVISOR", User.is_active == True).all()  # noqa: E712
+    return []
+
+
 def advance_sla_escalation_ladder(
     db: Session,
     ticket: GrievanceTicket,
@@ -72,7 +94,8 @@ def advance_sla_escalation_ladder(
     """
     Advance a grievance 1 rung on the 3-level escalation ladder:
       0 (DUTY_OFFICER) -> 1 (SUPERVISOR, +sup_h) -> 2 (SENIOR_OFFICER, +sen_h) -> 3 (HUMAN_INTERVENTION, deadline=None).
-    Preserves `prior_sla_deadline`, original `created_at`, and uses idempotent `trigger_key`.
+    Preserves `prior_sla_deadline`, original `created_at`, previous assignment context,
+    notifies newly assigned owner(s), and uses idempotent `trigger_key`.
     """
     cur_lvl = int(ticket.escalation_level or 0)
     if cur_lvl >= 3:
@@ -85,6 +108,7 @@ def advance_sla_escalation_ladder(
     sup_h, sen_h = _get_category_escalation_windows(db, ticket)
     base_dt = _to_naive_or_aware(deadline_base or ticket.sla_deadline or now_dt, now_dt) or now_dt
     old_deadline = ticket.sla_deadline
+    prev_owner = ticket.assigned_officer or _ESCALATION_OWNERS[cur_lvl]
     if next_lvl == 1:
         new_deadline = base_dt + timedelta(hours=sup_h)
         code = "ESCALATED_SUPERVISOR" if reason_prefix != "DISPUTE_REOPEN" else "DISPUTE_REOPEN"
@@ -95,9 +119,12 @@ def advance_sla_escalation_ladder(
         new_deadline = None
         code = "HUMAN_INTERVENTION"
 
+    target_owners = _find_escalation_owners(db, ticket, owner_role)
+    new_owner_name = target_owners[0].name if target_owners else owner_role
+
     detail = detail_override or (
         f"Missed SLA deadline ({format_iso(old_deadline) or 'N/A'}) escalated from level {cur_lvl} "
-        f"to level {next_lvl} ({owner_role})."
+        f"({prev_owner}) to level {next_lvl} ({owner_role}: {new_owner_name})."
     )
     did = record_escalation(
         db=db,
@@ -121,9 +148,29 @@ def advance_sla_escalation_ladder(
     if esc_reason.lower() not in {p.lower() for p in existing_parts}:
         existing_parts.append(esc_reason)
     ticket.conflict_reason = "; ".join(existing_parts)
+    if next_lvl in (1, 2) and target_owners:
+        ticket.assigned_officer = target_owners[0].name
     ticket.rev = int(ticket.rev or 1) + 1
     if next_lvl == 3:
         ticket.needs_human_attention = True
+
+    notif_title = (
+        f"HUMAN_INTERVENTION_REQUIRED: {ticket.grievance_id}"
+        if next_lvl == 3
+        else f"Escalated to {owner_role}: {ticket.grievance_id}"
+    )
+    notif_msg = (
+        f"{detail} New deadline: {format_iso(new_deadline) or 'Immediate human intervention required'}."
+    )
+    for owner_user in target_owners:
+        create_notification(
+            db=db,
+            user_id=owner_user.id,
+            grievance_id=ticket.grievance_id,
+            notif_type="ESCALATION",
+            title=notif_title,
+            message=notif_msg,
+        )
     return True
 
 

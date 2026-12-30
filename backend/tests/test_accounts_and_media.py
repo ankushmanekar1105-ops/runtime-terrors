@@ -93,6 +93,7 @@ def test_full_account_lifecycle_and_media_manual_review(monkeypatch):
         raise AssertionError("Visual AI / Gemini must NOT be called during image or review flows!")
 
     import app.agents as agents_mod
+    monkeypatch.setenv("EVIDENCE_ENABLE_AI", "false")
     monkeypatch.setattr(agents_mod, "_try_gemini_intake", forbid_ai)
 
     with TestClient(app) as client:
@@ -136,7 +137,8 @@ def test_full_account_lifecycle_and_media_manual_review(monkeypatch):
         r = client.post(f"/api/staff/{boot['user_id']}/disable", json={"reason": "test lockout"}, headers=admin_hdr)
         assert r.status_code == 409
 
-        # 2. Citizen signup rejects role/admin/scope fields (422) and returns generic 202
+        # 2. Citizen signup rejects role/admin/scope fields (422), creates active account (201),
+        # and rejects duplicate mobile number (409)
         bad = client.post("/api/auth/signup", json={
             "name": "Eve",
             "mobile_number": "9111122222",
@@ -146,18 +148,14 @@ def test_full_account_lifecycle_and_media_manual_review(monkeypatch):
         assert bad.status_code == 422
 
         s1 = client.post("/api/auth/signup", json={"name": "Asha Citizen", "mobile_number": "9111122222", "taluka": "Nanded", "secret": "1234"})
-        assert s1.status_code == 202
+        assert s1.status_code == 201
+        assert s1.json()["access_token"]
+        assert s1.json()["role"] == "CITIZEN"
         s2 = client.post("/api/auth/signup", json={"name": "Asha Duplicate", "mobile_number": "9111122222", "taluka": "Nanded", "secret": "1234"})
-        assert s2.status_code == 202 and s2.json()["message"] == s1.json()["message"]
+        assert s2.status_code == 409
 
-        # Unverified citizen login fails generically (401)
-        assert client.post("/api/auth/login", json={"identifier": "9111122222", "secret": "1234"}).status_code == 401
-
-        db = SessionLocal()
-        cit_inbox = db.query(StaffInvitationInbox).filter(StaffInvitationInbox.recipient_contact == "9111122222").first()
-        cit_tok = cit_inbox.token_once
-        db.close()
-        assert client.post("/api/auth/verify", json={"token": cit_tok}).status_code == 204
+        # Wrong PIN fails (401); valid credentials succeed (200)
+        assert client.post("/api/auth/login", json={"identifier": "9111122222", "secret": "9999"}).status_code == 401
         cit_login = client.post("/api/auth/login", json={"identifier": "9111122222", "secret": "1234"})
         assert cit_login.status_code == 200
         cit_hdr = {"Authorization": f"Bearer {cit_login.json()['access_token']}"}

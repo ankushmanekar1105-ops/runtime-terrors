@@ -93,9 +93,10 @@
           : `<div class="muted" style="font-size:.8rem;padding:.5rem 0">File is ${esc(a.scan_status.toLowerCase())}; preview blocked until scanned.</div>`}
         <div class="muted" style="font-size:.75rem;margin-top:.35rem">
           ${esc(a.attachment_id)} · ${esc(a.width)}×${esc(a.height)} ·
-          ${a.metadata_status?.has_capture_time ? "Time metadata present" : "No timestamp"} ·
-          ${a.metadata_status?.has_gps ? "GPS hint present" : "No GPS"}
+          ${a.metadata_status?.has_capture_time ? "Time metadata present (unverified EXIF)" : "No timestamp (EXIF absent)"} ·
+          ${a.metadata_status?.has_gps ? "GPS hint present (unverified EXIF)" : "No GPS (EXIF absent)"}
         </div>
+        ${(a.metadata_status?.missing_metadata_reasons?.length) ? `<div class="muted" style="font-size:.72rem;margin-top:.2rem">Policy: missing EXIF is treated as uncertain, never fabricated or treated as fraud.</div>` : ""}
         ${a.scan_status === "QUARANTINED" ? `<button type="button" class="ghost" data-scan-att="${esc(a.attachment_id)}" style="margin-top:.35rem;padding:.2rem .6rem;min-height:0">Scan &amp; sanitize</button>` : ""}
       </div>`).join("")}</div>` : `<p class="muted">No photographs uploaded yet for this grievance.</p>`;
 
@@ -127,6 +128,7 @@
         </div>
         <label>Repair notes<textarea name="work_note" style="min-height:60px" placeholder="Describe work completed"></textarea></label>
         <label style="display:flex;gap:.5rem;align-items:center;font-weight:500"><input type="checkbox" name="landmark_confirmed" style="width:auto;margin:0">I confirm the same landmark appears in both photos</label>
+        ${(!cleanBaselines.length || !cleanAfters.length) ? `<p class="muted" style="font-size:.82rem;margin:.35rem 0">${!cleanBaselines.length && !cleanAfters.length ? "Upload a baseline (ISSUE / BEFORE) photo and an AFTER repair photo to submit an evidence bundle." : !cleanAfters.length ? "Baseline photo ready — upload an AFTER repair photo above to verify the repair pair and submit for independent human review." : "AFTER photo ready — upload or select a baseline (ISSUE / BEFORE) photo to submit for review."}</p>` : ""}
         <button type="submit" ${(!cleanBaselines.length || !cleanAfters.length) ? "disabled" : ""}>Verify &amp; submit for human review</button>
       </form>`;
 
@@ -166,7 +168,7 @@
       </div>`;
     }).join("") : `<p class="muted">No evidence bundles submitted for review yet.</p>`;
 
-    const histHtml = revHist.length ? `<ol class="route" style="margin-top:.6rem">${revHist.map(h => `<li><b>${esc(h.evidence_id)} → ${esc(label(h.decision))}</b><span>${esc(date(h.created_at))}</span><span>${esc(h.reason)}</span></li>`).join("")}</ol>` : "";
+    const histHtml = revHist.length ? `<h4 style="margin:.85rem 0 .25rem">Evidence Review Audit History</h4><ol class="route" style="margin-top:.3rem">${revHist.map(h => `<li><b>${esc(h.evidence_id)} → ${esc(label(h.decision))}</b><span>${esc(date(h.created_at))}</span><span>${esc(h.reason)}</span></li>`).join("")}</ol>` : "";
 
     container.innerHTML = `${attGrid}${uploadForm}${evCards}${histHtml}`;
     hydratePreviews(container);

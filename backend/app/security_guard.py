@@ -316,7 +316,13 @@ def run_ext02_demo_check(db=None) -> Dict[str, Any]:
     loc, span = extract_locality_with_span(topic_only, topic_only.lower(), "Nanded")
     cid, conf, _ = _classify_offline(topic_only, cats, span)
     cat_obj = next((c for c in cats if c.category_id == cid), cats[0])
-    rag_out = run_rag_agent(topic_only)
+    related_ids = [
+        c.category_id
+        for c in cats
+        if getattr(c, "department_id", None) == getattr(cat_obj, "department_id", None)
+        and c.category_id != cat_obj.category_id
+    ]
+    rag_out = run_rag_agent(topic_only, category_id=cat_obj.category_id, related_category_ids=related_ids, taluka="Nanded")
     gate = run_policy_and_predictive_gate(cat_obj, conf, "High", "Neighborhood", rag_out["avg_resolution_days"], 1)
 
     if db is not None:

@@ -191,11 +191,13 @@ def get_object_bytes(object_key: str) -> bytes:
     if cfg is not None:
         try:
             from botocore.exceptions import ClientError
-
+        except ImportError:
+            ClientError = ()  # type: ignore[misc,assignment]
+        try:
             client = _get_s3_client(cfg)
             resp = client.get_object(Bucket=cfg["bucket"], Key=object_key)
             return resp["Body"].read()
-        except ClientError as exc:
+        except ClientError as exc:  # type: ignore[misc]
             code = str(exc.response.get("Error", {}).get("Code", ""))
             if code in ("NoSuchKey", "404", "NotFound"):
                 raise FileNotFoundError(f"Object not found: {object_key}") from exc

@@ -51,7 +51,7 @@ def _bundle(z: zipfile.ZipFile, v: int, bad_master: str | None = None) -> list[b
 
 @pytest.mark.skipif(Config is None, reason="alembic package not installed in this venv")
 def test_single_backend_frontend_engine_and_migration_chain():
-    # Single Alembic head descending linearly 0001 -> 0002 -> 0003
+    # Single Alembic head descending linearly 0001 -> ... -> 0006
     cfg = Config(str(ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "backend" / "alembic"))
     sd = ScriptDirectory.from_config(cfg)
