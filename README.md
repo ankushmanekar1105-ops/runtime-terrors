@@ -186,7 +186,7 @@
 
 **Langfuse** is integrated into Sukrut to make AI classification, precedent retrieval, evidence verification, and hotspot analysis observable and auditable **without** leaking citizen PII.
 
-- **Access:** [Langfuse Dashboard (`LANGFUSE_PUBLIC_URL`)](LANGFUSE_PUBLIC_URL) — *Restricted access (requires authorized Langfuse login unless a public share link is configured).*
+- **Access:** [Langfuse Dashboard (`LANGFUSE_PUBLIC_URL`)](https://cloud.langfuse.com) — *Restricted access (requires authorized Langfuse login unless a public share link is configured).*
 - **Verified Instrumented Spans (7 actual `@_safe_observe` decorators in source):**
 
 | Trace / Span Name | Module | Purpose |
@@ -218,10 +218,10 @@ flowchart LR
 
 | Service | Platform | Live URL | Status |
 |---|---|---|---|
-| **Frontend** | Static SPA (replace with live host) | [LIVE_FRONTEND_URL](LIVE_FRONTEND_URL) | Placeholder — add verified URL |
+| **Frontend** | Static SPA (replace with live host) | [LIVE_FRONTEND_URL](https://ankushmanekar1105-ops.github.io/runtime-terrors/frontend/index.html) | Placeholder — add verified URL |
 | **Backend API** | Render (`render.yaml`, `rootDir: backend`) | [https://hackfusion04.onrender.com](https://hackfusion04.onrender.com) | Configured in `frontend/js/config.js` (free tier may cold-start) |
 | **API Docs (Swagger)** | Render (FastAPI) | [https://hackfusion04.onrender.com/docs](https://hackfusion04.onrender.com/docs) | Derived from live backend |
-| **AI Observability** | Langfuse Cloud | [LANGFUSE_PUBLIC_URL](LANGFUSE_PUBLIC_URL) | Restricted access — requires credentials/public share link |
+| **AI Observability** | Langfuse Cloud | [LANGFUSE_PUBLIC_URL](https://cloud.langfuse.com) | Restricted access — requires credentials/public share link |
 | **Database** | PostgreSQL (Neon Lakebase) | *Private* | Not publicly exposed |
 | **Object Storage** | Neon Object Storage (S3-compatible) | *Private* | Authenticated proxy / presigned URLs |
 
