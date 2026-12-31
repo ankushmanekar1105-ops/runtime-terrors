@@ -1277,7 +1277,8 @@ def create_staff_invitation(
 
     role_label = target_role.replace("_", " ").title()
     base_url = _resolve_frontend_base(req.frontend_origin, request)
-    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}"
+    role_qs = f"&role={quote(target_role, safe='')}"
+    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}{role_qs}"
     expires_str = format_iso(expires_at) or ""
     scope_bits = [f"District: {inv_district}"]
     if dept_id:
@@ -1285,13 +1286,18 @@ def create_staff_invitation(
     if taluka:
         scope_bits.append(f"Taluka: {taluka}")
     subject = f"Sukrut Grievance Portal — {role_label} Invite ({inv_district})"
+    setup_line = (
+        "On the activation page, enter your name and create your password (min 10 characters). No MFA code is required.\n"
+        if target_role == "DUTY_OFFICER"
+        else "On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+    )
     message_text = (
         f"Hello,\n\n"
         f"You have been invited as a {role_label} on the Sukrut Grievance Redressal Portal.\n"
         f"{', '.join(scope_bits)}\n"
         f"Official Email (Login ID): {contact_norm}\n\n"
         f"Tap to activate your account (valid for 24 hours):\n{activation_url}\n\n"
-        f"On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+        f"{setup_line}"
         f"Invite ID: {inv_id}"
     )
     whatsapp_url = f"https://wa.me/?text={quote(message_text, safe='')}"
@@ -1434,7 +1440,11 @@ def accept_staff_invitation(
         actor_label=new_user.role,
         target_user_id=new_user.id,
         invitation_id=inv.invitation_id,
-        detail=f"Activated {new_user.role} with MFA enrolled.",
+        detail=(
+            f"Activated {new_user.role} with MFA enrolled."
+            if requires_mfa
+            else f"Activated {new_user.role} (no MFA required)."
+        ),
     )
     sync_hf_principal_if_present(db, new_user)
     db.commit()
@@ -1576,7 +1586,8 @@ def resend_staff_invitation(
 
     role_label = inv.target_role.replace("_", " ").title()
     base_url = _resolve_frontend_base(None, request)
-    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}"
+    role_qs = f"&role={quote(inv.target_role, safe='')}"
+    activation_url = f"{base_url}/#accept-invite?token={quote(raw_tok, safe='')}{role_qs}"
     expires_str = format_iso(inv.expires_at) or ""
     scope_bits = [f"District: {inv.district}"]
     if inv.department_id:
@@ -1584,13 +1595,18 @@ def resend_staff_invitation(
     if inv.taluka:
         scope_bits.append(f"Taluka: {inv.taluka}")
     subject = f"Sukrut Grievance Portal — {role_label} Invite ({inv.district})"
+    setup_line = (
+        "On the activation page, enter your name and create your password (min 10 characters). No MFA code is required.\n"
+        if inv.target_role == "DUTY_OFFICER"
+        else "On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+    )
     message_text = (
         f"Hello,\n\n"
         f"Your {role_label} invitation link has been refreshed on the Sukrut Grievance Redressal Portal.\n"
         f"{', '.join(scope_bits)}\n"
         f"Official Email (Login ID): {inv.contact_normalized}\n\n"
         f"Tap to activate your account (valid for 24 hours):\n{activation_url}\n\n"
-        f"On the activation page, set your password (min 10 characters) and link your 6-digit authenticator app (MFA).\n"
+        f"{setup_line}"
         f"Invite ID: {inv.invitation_id}"
     )
     whatsapp_url = f"https://wa.me/?text={quote(message_text, safe='')}"

@@ -389,7 +389,8 @@
     const buildAcceptUrl = (base, tokenPart = "") => {
       const cleaned = String(base || defaultOrigin).trim().replace(/\/+$/, "");
       const sep = /\.html?$/i.test(cleaned) ? "" : "/";
-      return `${cleaned}${sep}#accept-invite${tokenPart ? `?token=${tokenPart}` : ""}`;
+      const rolePart = tokenPart ? `&role=${encodeURIComponent(targetRole)}` : `?role=${encodeURIComponent(targetRole)}`;
+      return `${cleaned}${sep}#accept-invite${tokenPart ? `?token=${tokenPart}${rolePart}` : rolePart}`;
     };
 
     const getShareOrigin = () => {
@@ -415,7 +416,9 @@
         : /127\.0\.0\.1|localhost/.test(activationUrl)
           ? `<div class="conn-banner" style="margin:.5rem 0"><strong>Heads up:</strong> This link uses <code>localhost / 127.0.0.1</code> — it will only open on <b>this computer</b>. To open it on a phone via WhatsApp, paste your deployed website URL (or same-Wi-Fi LAN URL) into <b>Shareable Portal URL</b> above, then click <b>Resend</b>.</div>`
           : "";
-      const openHereHref = tokenMatch ? `#accept-invite?token=${tokenMatch[1]}` : "#accept-invite";
+      const openHereHref = tokenMatch
+        ? `#accept-invite?token=${tokenMatch[1]}&role=${encodeURIComponent(targetRole)}`
+        : `#accept-invite?role=${encodeURIComponent(targetRole)}`;
       $("#staffInviteResult").innerHTML = `<div class="conn-banner ok">
         <strong>Invitation Ready: <code>${esc(res.invitation_id)}</code></strong>
         <p style="margin:.3rem 0 .45rem;font-size:.88rem">
@@ -452,7 +455,7 @@
         <p style="margin:.35rem 0 0;font-size:.9rem">
           1) Fill the form below and click <b>Send ${esc(targetLabel)} Invitation</b>.
           2) Click <b>Share on WhatsApp</b> or <b>Copy Activation Link</b> — the link automatically includes the one-time token (valid 24 hours).
-          3) The ${esc(targetLabel)} taps the link, sets their password (10+ chars) + 6-digit MFA code, and signs in on the Officer tab.
+          3) The ${esc(targetLabel)} taps the link, sets their password (10+ chars)${isSupervisorTarget ? " + 6-digit MFA code" : ""}, and signs in on the Officer tab.
         </p>
         <div class="row" style="margin-top:.65rem;align-items:end">
           <label style="margin:0;flex:1;min-width:260px">Shareable Portal URL (used inside WhatsApp/Email links)
@@ -571,7 +574,9 @@
       `Tap to activate your account (valid for 24 hours):`,
       activationUrl,
       ``,
-      `Set your password (min 10 characters) and link your 6-digit authenticator app (MFA).`
+      rec.target_role === "DUTY_OFFICER"
+        ? `Set your password (min 10 characters) — no MFA code required.`
+        : `Set your password (min 10 characters) and link your 6-digit authenticator app (MFA).`
     ].filter(x => x !== null).join("\n");
 
     const drawInvites = async () => {
@@ -600,7 +605,7 @@
               <td><b>${esc(o.name)}</b><br><span class="muted" style="font-size:.84rem">${esc(o.email || "—")}</span></td>
               <td>${esc(o.department_id ? getDepartmentPostLabel(o.department_id) : "All Departments")}<br><span class="muted" style="font-size:.82rem">${esc(o.taluka || "—")}, ${esc(o.district || dist)}</span></td>
               <td><span class="pa-chip ${o.is_active ? "pa-chip-add" : "pa-chip-rem"}">${o.is_active ? "ACTIVE" : "DISABLED"}</span></td>
-              <td><span class="pa-chip ${o.mfa_enabled ? "pa-chip-std" : "pa-chip-chg"}">${o.mfa_enabled ? "MFA ON" : "MFA OFF"}</span></td>
+              <td><span class="pa-chip ${o.mfa_enabled ? "pa-chip-std" : "pa-chip-chg"}">${targetRole === "DUTY_OFFICER" ? "Not required" : (o.mfa_enabled ? "MFA ON" : "MFA OFF")}</span></td>
               <td class="pa-num">${esc(date(o.created_at))}</td>
             </tr>`).join("")}</tbody>
           </table></div>`;
@@ -784,7 +789,10 @@
   /* Public Activation Page for Invited Supervisors & Duty Officers */
   window.renderAcceptInviteView = function renderAcceptInviteView() {
     const hashQuery = (location.hash.split("?")[1] || "");
-    const prefillToken = new URLSearchParams(hashQuery).get("token") || "";
+    const params = new URLSearchParams(hashQuery);
+    const prefillToken = params.get("token") || "";
+    const urlRole = String(params.get("role") || "").trim().toUpperCase();
+    const startsWithoutMfa = urlRole === "DUTY_OFFICER";
 
     app.innerHTML = `<div class="off-accept-wrap">
       <section class="panel">
@@ -792,8 +800,8 @@
           <h1 style="font-size:1.75rem;margin-bottom:.25rem">Activate Staff Account</h1>
           <a href="#" class="muted" style="font-size:.88rem">← Back to Sign in</a>
         </div>
-        <p class="muted">For invited <b>Supervisors</b>, <b>Duty Officers</b>, and <b>Senior Officers</b>. Complete the 3 quick steps below to activate your login.</p>
-        ${prefillToken ? `<div class="conn-banner ok" style="margin:.6rem 0"><strong>Invitation token detected automatically!</strong> You don't need to copy any token — just fill in your name, password, and MFA code below.</div>` : ""}
+        <p class="muted" id="acceptInviteSubtitle">${startsWithoutMfa ? "Activate your <b>Duty Officer</b> account with your name and password (no MFA required)." : "For invited <b>Global Supervisors</b>, <b>Duty Officers</b>, and <b>Senior Officers</b>. Complete the steps below to activate your login."}</p>
+        ${prefillToken ? `<div class="conn-banner ok" style="margin:.6rem 0"><strong>Invitation token detected automatically!</strong> You don't need to copy any token — just fill in your name and password below${startsWithoutMfa ? " (no MFA required)." : "."}</div>` : ""}
         <form id="acceptInviteForm">
           <label>1. One-time Invitation Token<input name="token" id="inviteTokenInput" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled from your invite link, or paste token" autocomplete="off"></label>
           <div id="inviteRoleNotice" class="conn-banner ok" hidden style="margin:.4rem 0"></div>
@@ -825,7 +833,7 @@
     const secretInput = $("#mfaSecretInput");
     const totpInput = $("#inviteTotpInput");
     const uriBox = $("#mfaUriBox");
-    let mfaRequired = true;
+    let mfaRequired = !startsWithoutMfa;
 
     const applyMfaVisibility = (reqFlag, roleLabel = "") => {
       mfaRequired = Boolean(reqFlag);
@@ -850,6 +858,7 @@
         }
       }
     };
+    if (startsWithoutMfa) applyMfaVisibility(false, "Duty Officer");
 
     const probeInviteRole = async () => {
       const tok = String(tokenInput?.value || "").trim();
@@ -858,11 +867,14 @@
         const info = await api.staffInviteInfo(tok);
         applyMfaVisibility(info.mfa_required !== false, info.target_role === "DUTY_OFFICER" ? "Duty Officer" : info.target_role);
       } catch {
-        // Keep default visible if token cannot be looked up yet
+        // Keep startsWithoutMfa state if backend lookup is unavailable
       }
     };
     if (prefillToken) probeInviteRole();
-    if (tokenInput) tokenInput.addEventListener("change", probeInviteRole);
+    if (tokenInput) {
+      tokenInput.addEventListener("change", probeInviteRole);
+      tokenInput.addEventListener("blur", probeInviteRole);
+    }
 
     const updateUri = () => {
       const s = secretInput.value.trim().toUpperCase().replace(/\s+/g, "");
