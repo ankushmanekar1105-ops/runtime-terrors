@@ -40,6 +40,32 @@
 | E1-T24 | Simultaneous submit + policy update | Zero `500`, valid status codes | ThreadPool(2) passed (`200/201` + `200/409`) | **PASS** | Concurrency test |
 | E1-T25 | Audit log verification | `POLICY_REEVALUATED`, `PolicyImpactLog`, `AccountAuditEvent` | All 3 tables populated | **PASS** | DB assertions |
 
+## Individual Grievance Rescheduling & Overrides (E1-G01–E1-G28)
+
+- **Functionality Added:** Extended the **Live Policy & Schema Update (Instant — No Restart)** form to support **3 strictly separated update scopes**: `GRIEVANCE` (single complaint by Grievance ID), `CATEGORY_TALUKA`, and `CATEGORY`.
+- **Endpoints:**
+  - `GET /api/admin/grievances/{grievance_id}/summary` — fetches current ticket metadata, department, assigned officer, original filing timestamp, SLA days, deadline, remaining time, and override history.
+  - `POST /api/admin/policy-versions/live-patch/preview` — returns exact scope, affected complaint count, and before/after diff prior to applying.
+  - `POST /api/admin/policy-versions/live-patch` — atomically applies individual or bulk updates with mandatory `reason`, mutually exclusive `sla_days` vs `new_deadline`, optimistic concurrency (`expected_rev`), idempotent `idempotency_key`, closed-ticket guard (`409`), and no silent fallback from an invalid Grievance ID to bulk.
+- **Database Columns & Audit Table:** Added `individual_override_active`, `override_deadline`, `override_sla_days`, `override_field_specs_json` on `grievance_tickets`, plus append-only `grievance_override_history` (with unique nullable `idempotency_key`). Bulk/snapshot activations respect `individual_override_active`.
+- **Real Bugs Caught & Fixed During Verification:**
+  1. Missing `pick_least_loaded_duty_officer` import in `backend/app/main.py` caused `500 NameError` during individual department reassignment.
+  2. `POLICY_ADMIN` lacked read-only metadata access to `GET /api/grievances/{grievance_id}` (returning `403` when inspecting `override_history`); granted read-only access inside `get_grievance_detail()` only without widening `_ticket_in_staff_scope()` (keeping private attachment bytes restricted).
+  3. Removed a misplaced `override_history` reference to undefined `override_hist_rows` inside `dispute_grievance()`.
+  4. Restored `_effective_role(user.role) in _STAFF_ROLES` inside `submit_missing_policy_answers()`.
+
+### Verification Results
+
+| Suite | Result | Key Evidence |
+|-------|--------|--------------|
+| `backend/tests/test_e1_individual_grievance_override.py` (`E1-G01`–`E1-G28` + Critical Isolation) | **PASS** (1/1 bundle) | `GRV-101`→7d, `GRV-102`→5d, `GRV-103`→5d, new `GRV-104`→5d; dept reassignment, individual-only dynamic field, closed `409`, stale `expected_rev` `409`, double-click idempotency, bulk protection |
+| `backend/tests/test_policy_lifecycle.py` (regression) | **PASS** (3/3) | Combined run: **4 passed in 38.79s** |
+| Real Chrome Playwright (`backend/tests/run_ui_e1_individual_override.py`) | **PASS** (`E1_INDIVIDUAL_UI_DEMO_PASS`) | `GRV-2026-0001=7d, GRV-2026-0002=5d, GRV-2026-0003=5d, GRV-2026-0004=5d` |
+
+### Real Chrome UI Screenshots
+- [e1g_01_before_reschedule.png](UI-Screenshots/e1g_01_before_reschedule.png) — Grievance fetched with `INDIVIDUAL GRIEVANCE` scope banner (`5 days` SLA).
+- [e1g_02_confirmation_preview.png](UI-Screenshots/e1g_02_confirmation_preview.png) — Locked `Category ID`/`Taluka` + confirmation preview modal (`5 Days → 7 Days`, `Affected Complaints: 1`).
+- [e1g_03_after_reschedule.png](UI-Screenshots/e1g_03_after_reschedule.png) — Updated to `OPEN · OVERRIDDEN`, `7 days` SLA, `168h left`.
+
 ## Remaining Limitations
-- Frontend Policy Admin UI currently provides the V2–V4 CSV upload panel; a dedicated visual form for `POST /api/admin/policy-versions/live-patch` can be added as a small follow-up if desired for judges.
-- Browser UI screenshots are marked `BLOCKED` (Playwright not installed).
+- Individual override columns and `grievance_override_history` auto-create via idempotent startup `_ensure_grievance_columns()` / `Base.metadata.create_all()`; Neon `production` has **not** been modified locally and will receive them on next deploy.

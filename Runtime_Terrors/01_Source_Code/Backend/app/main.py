@@ -74,6 +74,7 @@ from app.database import (
     EvidenceReviewHistory,
     EvidenceSubmission,
     FollowUpMessage,
+    GrievanceOverrideHistory,
     GrievanceTicket,
     HotspotCluster,
     IS_SQLITE,
@@ -145,6 +146,7 @@ from app.routing_service import (
     is_department_active,
     list_active_department_duty_officers,
     pick_global_supervisor,
+    pick_least_loaded_duty_officer,
     record_assignment_history,
     report_incorrect_assignment,
     supervisor_assign_ticket,
@@ -3021,7 +3023,11 @@ def get_grievance_detail(
                 }
         raise HTTPException(status_code=404, detail="Grievance not found.")
     eff_role = _effective_role(user.role)
-    if eff_role in _STAFF_ROLES:
+    is_staff_or_admin = eff_role in _STAFF_ROLES or eff_role == "POLICY_ADMIN"
+    if eff_role == "POLICY_ADMIN":
+        # Policy Admin has read-only access to grievance metadata/override history (not private attachment bytes).
+        pass
+    elif eff_role in _STAFF_ROLES:
         if not _ticket_in_staff_scope(user, ticket, db=db):
             raise HTTPException(status_code=403, detail="You do not have access to this grievance.")
     elif ticket.citizen_user_id != user.id:
@@ -3062,10 +3068,21 @@ def get_grievance_detail(
     missing_list = list(ticket.missing_fields_json or [])
     field_specs: Dict[str, Any] = {}
     _, _, active_tables = _get_active_policy_tables(db)
+    override_specs = dict(ticket.override_field_specs_json or {})
     if active_tables is not None and missing_list:
         for fk in missing_list:
             if fk in active_tables[1]:
                 field_specs[fk] = active_tables[1][fk]
+    for fk in missing_list:
+        if fk in override_specs and fk not in field_specs:
+            field_specs[fk] = override_specs[fk]
+    override_hist_rows = (
+        db.query(GrievanceOverrideHistory)
+        .filter(GrievanceOverrideHistory.grievance_id == grievance_id)
+        .order_by(GrievanceOverrideHistory.created_at.desc(), GrievanceOverrideHistory.id.desc())
+        .limit(50)
+        .all()
+    )
 
     dept_task_rows = (
         db.query(DepartmentTask)
@@ -3076,7 +3093,7 @@ def get_grievance_detail(
     linked_task_rows = dept_task_rows
     incomplete_mandatory = [t.task_id for t in dept_task_rows if t.is_mandatory and not is_task_verified_complete(t)]
     serialized_dept_tasks = [
-        serialize_task(db, t) if _effective_role(user.role) in _STAFF_ROLES else serialize_citizen_task(db, t)
+        serialize_task(db, t) if is_staff_or_admin else serialize_citizen_task(db, t)
         for t in dept_task_rows
     ]
 
@@ -3095,16 +3112,16 @@ def get_grievance_detail(
         "category_id": ticket.category_id,
         "department_id": ticket.department_id or "",
         "department": ticket.department,
-        "assigned_to_user_id": ticket.assigned_to_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
-        "assigned_officer": ticket.assigned_officer if _effective_role(user.role) in _STAFF_ROLES else None,
+        "assigned_to_user_id": ticket.assigned_to_user_id if is_staff_or_admin else None,
+        "assigned_officer": ticket.assigned_officer if is_staff_or_admin else None,
         "assigned_role": ticket.assigned_role,
         "assigned_at": format_iso(ticket.assigned_at),
-        "has_conflict": bool(ticket.has_conflict) if _effective_role(user.role) in _STAFF_ROLES else False,
-        "conflict_reason": ticket.conflict_reason if _effective_role(user.role) in _STAFF_ROLES else None,
+        "has_conflict": bool(ticket.has_conflict) if is_staff_or_admin else False,
+        "conflict_reason": ticket.conflict_reason if is_staff_or_admin else None,
         "evidence_attempt_count": int(ticket.evidence_attempt_count or 0),
         "max_evidence_attempts": int(ticket.max_evidence_attempts or 5),
-        "evidence_locked_for_user_id": ticket.evidence_locked_for_user_id if _effective_role(user.role) in _STAFF_ROLES else None,
-        "blocked_duty_officer_ids": get_blocked_duty_officer_ids(ticket) if _effective_role(user.role) in _STAFF_ROLES else [],
+        "evidence_locked_for_user_id": ticket.evidence_locked_for_user_id if is_staff_or_admin else None,
+        "blocked_duty_officer_ids": get_blocked_duty_officer_ids(ticket) if is_staff_or_admin else [],
         "ai_suggested_department": ticket.ai_suggested_department,
         "ai_suggested_department_id": ticket.ai_suggested_department_id,
         "ai_confidence": ticket.ai_confidence,
@@ -3155,6 +3172,21 @@ def get_grievance_detail(
             or int(ticket.escalation_level or 0) >= 3
         ),
         "prior_sla_deadline": format_iso(ticket.prior_sla_deadline),
+        "individual_override_active": bool(ticket.individual_override_active),
+        "override_sla_days": ticket.override_sla_days,
+        "override_deadline": format_iso(ticket.override_deadline),
+        "override_history": [
+            {
+                "id": oh.id,
+                "scope": oh.scope,
+                "admin_email": oh.admin_email,
+                "previous_values": dict(oh.previous_values_json or {}),
+                "updated_values": dict(oh.updated_values_json or {}),
+                "reason": oh.reason,
+                "created_at": format_iso(oh.created_at) or "",
+            }
+            for oh in override_hist_rows
+        ],
         "suggested_sop": ticket.suggested_sop or "",
         "policy_gate_reason": ticket.policy_gate_reason,
         "duplicate_cluster_id": ticket.incident_cluster_id,
@@ -3244,7 +3276,8 @@ def submit_missing_policy_answers(
         raise HTTPException(status_code=409, detail="Cannot answer fields on a resolved or closed grievance.")
 
     vid, _, tables = _get_active_policy_tables(db)
-    if tables is None or ticket.category_id not in tables[2]:
+    override_specs = dict(ticket.override_field_specs_json or {})
+    if (tables is None or ticket.category_id not in tables[2]) and not override_specs:
         raise HTTPException(status_code=409, detail="Active policy schema does not define dynamic fields for this category.")
 
     missing = set(ticket.missing_fields_json or [])
@@ -3257,7 +3290,8 @@ def submit_missing_policy_answers(
             detail=f"Only requested missing fields may be answered ({', '.join(bad_keys)} not requested).",
         )
 
-    field_defs = tables[1]
+    field_defs: Dict[str, Any] = dict(tables[1]) if tables is not None else {}
+    field_defs.update(override_specs)
     for fk, val in req.answers.items():
         if fk not in field_defs:
             raise HTTPException(status_code=422, detail=f"Unknown policy field: {fk}")
@@ -3270,7 +3304,17 @@ def submit_missing_policy_answers(
     merged_answers = dict(ticket.answers_json or {})
     merged_answers.update(req.answers)
     submitted_at = _utc_aware(ticket.created_at) or datetime.now(timezone.utc)
-    ev = policy_mod.evaluate(tables, ticket.category_id, ticket.taluka or "Nanded", submitted_at, merged_answers)
+    policy_missing: List[str] = []
+    if tables is not None and ticket.category_id in tables[2]:
+        ev = policy_mod.evaluate(tables, ticket.category_id, ticket.taluka or "Nanded", submitted_at, merged_answers)
+        policy_missing = list(ev["missing"])
+    else:
+        ev = {"missing": []}
+    for ok_k in override_specs:
+        if ok_k not in merged_answers or merged_answers[ok_k] in (None, ""):
+            if ok_k not in policy_missing:
+                policy_missing.append(ok_k)
+    ev["missing"] = policy_missing
 
     now = utcnow()
     ticket.answers_json = merged_answers
@@ -5307,13 +5351,23 @@ def activate_policy_snapshot(
         new_dept_name = tables[0][ev["dept"]]["name"] if ev["dept"] in tables[0] else old_dept
         new_due = ev["due"].replace(tzinfo=None) if IS_SQLITE else ev["due"]
         tk.policy_version = vid
-        tk.department_id = ev["dept"]
-        tk.department = new_dept_name
-        tk.sla_deadline = new_due
-        if new_due is not None and _utc_aware(new_due) < _utc_aware(now):
-            tk.sla_breach_risk = True
-            tk.sla_risk_reason = f"Recalculated SLA deadline ({format_iso(new_due)}) is already in the past after policy {vid} update."
-        tk.missing_fields_json = ev["missing"]
+        if not bool(tk.individual_override_active):
+            tk.department_id = ev["dept"]
+            tk.department = new_dept_name
+            tk.sla_deadline = new_due
+            if new_due is not None and _utc_aware(new_due) < _utc_aware(now):
+                tk.sla_breach_risk = True
+                tk.sla_risk_reason = f"Recalculated SLA deadline ({format_iso(new_due)}) is already in the past after policy {vid} update."
+        else:
+            new_dept_name = tk.department
+            new_due = tk.sla_deadline
+        ov_specs = dict(tk.override_field_specs_json or {})
+        merged_missing = list(ev["missing"])
+        ans_map = dict(tk.answers_json or {})
+        for ok_k in ov_specs:
+            if (ok_k not in ans_map or ans_map[ok_k] in (None, "")) and ok_k not in merged_missing:
+                merged_missing.append(ok_k)
+        tk.missing_fields_json = merged_missing
         if ev["review"] and tk.status == "OPEN":
             tk.status = "HUMAN_REVIEW"
         tk.rev = int(tk.rev or 1) + 1
@@ -5373,51 +5427,112 @@ def activate_policy_snapshot(
     return {"active_version": vid, "noop": False, "affected_count": affected, "content_digest": digest}
 
 
-@app.post("/api/admin/policy-versions/live-patch", tags=["Policy Admin"])
-def apply_live_policy_patch(
-    req: LivePolicyPatchRequest,
+def _parse_override_deadline(raw: str) -> datetime:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="new_deadline must be a valid ISO date-time string.")
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"Invalid new_deadline format: {raw!r}. Use ISO date-time (e.g. 2027-01-12T17:00).")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    return dt_utc.replace(tzinfo=None) if IS_SQLITE else dt_utc
+
+
+def _compute_current_sla_days(tk: GrievanceTicket) -> Optional[int]:
+    if tk.override_sla_days is not None:
+        return int(tk.override_sla_days)
+    if tk.created_at and tk.sla_deadline:
+        diff_h = (_utc_aware(tk.sla_deadline) - _utc_aware(tk.created_at)).total_seconds() / 3600.0
+        if diff_h > 0:
+            return max(1, int(round(diff_h / 24.0)))
+    if tk.estimated_sla_hours:
+        return max(1, int(round(float(tk.estimated_sla_hours) / 24.0)))
+    return None
+
+
+@app.get("/api/admin/grievances/{grievance_id}/summary", tags=["Policy Admin"])
+def admin_fetch_grievance_summary(
+    grievance_id: str,
     admin: User = Depends(require_policy_admin),
     db: Session = Depends(get_db),
 ):
-    """Apply a live runtime policy/schema override without server restart or code change.
+    """Fetch a single grievance summary for Policy Admin individual rescheduling/override."""
+    del admin
+    gid = grievance_id.strip()
+    tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid).first()
+    if not tk:
+        raise HTTPException(status_code=404, detail=f"Grievance '{gid}' not found.")
+    cat = db.query(CategoryMaster).filter(CategoryMaster.category_id == tk.category_id).first()
+    hist_rows = (
+        db.query(GrievanceOverrideHistory)
+        .filter(GrievanceOverrideHistory.grievance_id == gid)
+        .order_by(GrievanceOverrideHistory.created_at.desc(), GrievanceOverrideHistory.id.desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "grievance_id": tk.grievance_id,
+        "summary": tk.ai_summary or (tk.masked_text or "")[:120],
+        "category_id": tk.category_id or "",
+        "category_name": cat.category_name if cat else (tk.category_id or ""),
+        "taluka": tk.taluka or "",
+        "department_id": tk.department_id or "",
+        "department": tk.department or "",
+        "assigned_to_user_id": tk.assigned_to_user_id,
+        "assigned_officer": tk.assigned_officer or "Unassigned",
+        "assigned_role": tk.assigned_role or "",
+        "created_at": format_iso(tk.created_at),
+        "current_sla_days": _compute_current_sla_days(tk),
+        "sla_deadline": format_iso(tk.sla_deadline),
+        "prior_sla_deadline": format_iso(tk.prior_sla_deadline),
+        "status": tk.status or "OPEN",
+        "is_closed": (tk.status or "").upper() in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"),
+        "remaining_hours": _remaining_hours(tk.sla_deadline),
+        "sla_breach_risk": bool(tk.sla_breach_risk),
+        "rev": int(tk.rev or 1),
+        "missing_fields": list(tk.missing_fields_json or []),
+        "individual_override_active": bool(tk.individual_override_active),
+        "override_history": [
+            {
+                "id": h.id,
+                "scope": h.scope,
+                "admin_email": h.admin_email,
+                "previous_values": dict(h.previous_values_json or {}),
+                "updated_values": dict(h.updated_values_json or {}),
+                "reason": h.reason,
+                "created_at": format_iso(h.created_at) or "",
+            }
+            for h in hist_rows
+        ],
+    }
 
-    Atomically updates the active PolicySnapshot and re-evaluates only matching OPEN/IN_PROGRESS/HUMAN_REVIEW
-    grievances (preserving ID, original submission timestamp, evidence, and complete history).
-    """
-    import copy
-    import hashlib
-    import json
-    from app.extensions import policy as policy_mod
 
-    _ensure_v1_snapshot(db)
-    active_snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
-    if not active_snap or not active_snap.snapshot_json:
-        raise HTTPException(status_code=409, detail="No active policy snapshot available.")
-
-    # Require at least one actual mutation
+def _validate_live_patch_common(req: LivePolicyPatchRequest, depts: dict, cats: dict) -> None:
+    if not (req.reason or "").strip() or len((req.reason or "").strip()) < 3:
+        raise HTTPException(status_code=422, detail="A mandatory update reason (min 3 characters) is required.")
+    if req.sla_days is not None and req.new_deadline is not None and str(req.new_deadline).strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Conflicting deadline inputs: specify either New SLA Days or New Deadline, not both.",
+        )
     if (
         req.department_id is None
         and req.sla_days is None
+        and not (req.new_deadline and str(req.new_deadline).strip())
         and req.require_review is None
         and not req.add_required_fields
     ):
         raise HTTPException(
             status_code=422,
-            detail="Live patch must specify at least one of: department_id, sla_days, require_review, add_required_fields.",
+            detail="Live patch must specify at least one of: department_id, sla_days, new_deadline, require_review, add_required_fields.",
         )
-
-    snap_copy = copy.deepcopy(active_snap.snapshot_json)
-    depts = snap_copy.setdefault("departments", {})
-    fields = snap_copy.setdefault("fields", {})
-    cats = snap_copy.setdefault("categories", {})
-    local_rules = snap_copy.setdefault("local_rules", {})
-
-    if req.category_id not in cats:
-        raise HTTPException(status_code=422, detail=f"Unknown category_id: {req.category_id}")
     if req.department_id is not None and req.department_id not in depts:
         raise HTTPException(status_code=422, detail=f"Unknown department_id: {req.department_id}")
-
-    # Validate field constraints strictly before mutating anything
     for fd in req.add_required_fields:
         if fd.kind == "integer":
             if not re.fullmatch(r"-?\d{1,9}\.\.-?\d{1,9}", fd.rule):
@@ -5431,15 +5546,390 @@ def apply_live_policy_patch(
                 raise HTTPException(status_code=422, detail=f"Invalid enum rule for '{fd.field_id}': {fd.rule}")
         elif fd.rule:
             raise HTTPException(status_code=422, detail=f"Field '{fd.field_id}' ({fd.kind}) must not define a constraint rule.")
+    if not (req.grievance_id and req.grievance_id.strip()):
+        if not req.category_id or req.category_id not in cats:
+            raise HTTPException(status_code=422, detail=f"Unknown or missing category_id: {req.category_id}")
+
+
+@app.post("/api/admin/policy-versions/live-patch/preview", tags=["Policy Admin"])
+def preview_live_policy_patch(
+    req: LivePolicyPatchRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Preview impact of an individual grievance override or bulk category/taluka policy update."""
+    del admin
+    _ensure_v1_snapshot(db)
+    active_snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    snap_json = (active_snap.snapshot_json if active_snap else {}) or {}
+    depts = snap_json.get("departments", {})
+    cats = snap_json.get("categories", {})
+    _validate_live_patch_common(req, depts, cats)
+
+    gid = (req.grievance_id or "").strip()
+    if gid:
+        tk = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid).first()
+        if not tk:
+            raise HTTPException(status_code=404, detail=f"Grievance '{gid}' not found. Preview aborted (no bulk fallback).")
+        if (tk.status or "").upper() in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+            raise HTTPException(status_code=409, detail=f"Grievance '{gid}' is already {tk.status} and cannot be modified.")
+        submitted_at = _utc_aware(tk.created_at) or datetime.now(timezone.utc)
+        new_due = tk.sla_deadline
+        new_sla_days = _compute_current_sla_days(tk)
+        if req.new_deadline and str(req.new_deadline).strip():
+            new_due = _parse_override_deadline(req.new_deadline)
+            new_sla_days = max(1, int(round((_utc_aware(new_due) - submitted_at).total_seconds() / 86400.0)))
+        elif req.sla_days is not None:
+            new_sla_dt = submitted_at + timedelta(days=int(req.sla_days))
+            new_due = new_sla_dt.replace(tzinfo=None) if IS_SQLITE else new_sla_dt
+            new_sla_days = int(req.sla_days)
+        new_dept_id = req.department_id or tk.department_id
+        new_dept_name = depts.get(new_dept_id, {}).get("name") or tk.department
+        if new_dept_id and new_dept_id != tk.department_id:
+            _, _, dn = get_department_info(db, new_dept_id)
+            if dn:
+                new_dept_name = dn
+        return {
+            "scope": "GRIEVANCE",
+            "grievance_id": tk.grievance_id,
+            "affected_count": 1,
+            "current": {
+                "department_id": tk.department_id,
+                "department": tk.department,
+                "sla_days": _compute_current_sla_days(tk),
+                "sla_deadline": format_iso(tk.sla_deadline),
+                "assigned_officer": tk.assigned_officer or "Unassigned",
+                "status": tk.status,
+                "missing_fields": list(tk.missing_fields_json or []),
+            },
+            "proposed": {
+                "department_id": new_dept_id,
+                "department": new_dept_name,
+                "sla_days": new_sla_days,
+                "sla_deadline": format_iso(new_due),
+                "require_review": req.require_review,
+                "add_required_fields": [fd.field_id for fd in req.add_required_fields],
+            },
+            "past_due": bool(new_due is not None and _utc_aware(new_due) < datetime.now(timezone.utc)),
+            "reason": req.reason.strip(),
+            "rev": int(tk.rev or 1),
+        }
+
+    # Bulk preview (CATEGORY + TALUKA or CATEGORY)
+    if req.new_deadline and str(req.new_deadline).strip():
+        raise HTTPException(status_code=422, detail="Explicit New Deadline is only supported for an individual Grievance ID.")
+    taluka_clean = req.taluka.strip() if req.taluka else None
+    q = db.query(GrievanceTicket).filter(
+        GrievanceTicket.category_id == req.category_id,
+        GrievanceTicket.status.notin_(["RESOLVED", "AUTO_RESOLVED", "CLOSED"]),
+    )
+    if taluka_clean:
+        q = q.filter(func.lower(GrievanceTicket.taluka) == taluka_clean.lower())
+    all_open = q.all()
+    skipped_overridden = sum(1 for t in all_open if bool(t.individual_override_active))
+    cat_entry = cats.get(req.category_id, {})
+    return {
+        "scope": "CATEGORY_TALUKA" if taluka_clean else "CATEGORY",
+        "grievance_id": None,
+        "category_id": req.category_id,
+        "taluka": taluka_clean,
+        "affected_count": len(all_open) - skipped_overridden,
+        "skipped_individual_overrides": skipped_overridden,
+        "current": {
+            "department_id": cat_entry.get("dept"),
+            "department": depts.get(cat_entry.get("dept"), {}).get("name") or cat_entry.get("dept"),
+            "sla_days": cat_entry.get("days"),
+        },
+        "proposed": {
+            "department_id": req.department_id or cat_entry.get("dept"),
+            "department": depts.get(req.department_id or cat_entry.get("dept"), {}).get("name") or (req.department_id or cat_entry.get("dept")),
+            "sla_days": req.sla_days if req.sla_days is not None else cat_entry.get("days"),
+            "add_required_fields": [fd.field_id for fd in req.add_required_fields],
+        },
+        "reason": req.reason.strip(),
+    }
+
+
+@app.post("/api/admin/policy-versions/live-patch", tags=["Policy Admin"])
+def apply_live_policy_patch(
+    req: LivePolicyPatchRequest,
+    admin: User = Depends(require_policy_admin),
+    db: Session = Depends(get_db),
+):
+    """Apply a live policy/schema update at runtime without server restart.
+
+    Three strictly separated scopes:
+    - GRIEVANCE (when `grievance_id` provided): overrides ONLY that single complaint;
+      never touches global PolicySnapshot or other/future complaints; invalid ID never falls back to bulk.
+    - CATEGORY_TALUKA (no `grievance_id`, `category_id` + `taluka`): taluka-isolated policy update.
+    - CATEGORY (no `grievance_id`, `category_id` only): category-wide policy update.
+    """
+    import copy
+    import hashlib
+    import json
+    from app.extensions import policy as policy_mod
+
+    _ensure_v1_snapshot(db)
+    active_snap = db.query(PolicySnapshot).filter(PolicySnapshot.is_active == True).first()  # noqa: E712
+    if not active_snap or not active_snap.snapshot_json:
+        raise HTTPException(status_code=409, detail="No active policy snapshot available.")
+
+    snap_copy = copy.deepcopy(active_snap.snapshot_json)
+    depts = snap_copy.setdefault("departments", {})
+    fields = snap_copy.setdefault("fields", {})
+    cats = snap_copy.setdefault("categories", {})
+    local_rules = snap_copy.setdefault("local_rules", {})
+
+    _validate_live_patch_common(req, depts, cats)
+
+    gid = (req.grievance_id or "").strip()
+    now = utcnow()
+
+    # =========================================================================
+    # SCOPE 1: INDIVIDUAL GRIEVANCE OVERRIDE (strictly isolated to 1 ticket!)
+    # =========================================================================
+    if gid:
+        if req.idempotency_key:
+            dup_ov = (
+                db.query(GrievanceOverrideHistory)
+                .filter(GrievanceOverrideHistory.idempotency_key == req.idempotency_key.strip())
+                .first()
+            )
+            if dup_ov:
+                return {
+                    "scope": "GRIEVANCE",
+                    "grievance_id": dup_ov.grievance_id,
+                    "active_version": active_snap.version_id,
+                    "noop": True,
+                    "affected_count": 0,
+                    "message": "Duplicate individual update ignored (already applied).",
+                }
+
+        tq = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == gid)
+        if not IS_SQLITE:
+            tq = tq.with_for_update()
+        tk = tq.first()
+        if not tk:
+            raise HTTPException(status_code=404, detail=f"Grievance '{gid}' not found. Update aborted (no bulk fallback).")
+        if (tk.status or "").upper() in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
+            raise HTTPException(status_code=409, detail=f"Grievance '{gid}' is already {tk.status} and cannot be modified.")
+        if req.expected_rev is not None and int(tk.rev or 1) != int(req.expected_rev):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Stale revision for {gid} (expected rev {req.expected_rev}, current rev {int(tk.rev or 1)}). Please refresh.",
+            )
+
+        prev_vals = {
+            "department_id": tk.department_id,
+            "department": tk.department,
+            "assigned_to_user_id": tk.assigned_to_user_id,
+            "assigned_officer": tk.assigned_officer,
+            "assigned_role": tk.assigned_role,
+            "sla_days": _compute_current_sla_days(tk),
+            "sla_deadline": format_iso(tk.sla_deadline),
+            "status": tk.status,
+            "missing_fields": list(tk.missing_fields_json or []),
+        }
+        submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)
+        old_due = tk.sla_deadline
+        old_dept_id = tk.department_id
+        old_uid = tk.assigned_to_user_id
+        old_officer_label = tk.assigned_officer
+
+        # Deadline / SLA recalculation from ORIGINAL submission timestamp (never resets age!)
+        if req.new_deadline and str(req.new_deadline).strip():
+            new_due = _parse_override_deadline(req.new_deadline)
+            tk.prior_sla_deadline = old_due
+            tk.sla_deadline = new_due
+            tk.override_deadline = new_due
+            tk.override_sla_days = max(1, int(round((_utc_aware(new_due) - submitted_at).total_seconds() / 86400.0)))
+        elif req.sla_days is not None:
+            new_due_aware = submitted_at + timedelta(days=int(req.sla_days))
+            new_due = new_due_aware.replace(tzinfo=None) if IS_SQLITE else new_due_aware
+            tk.prior_sla_deadline = old_due
+            tk.sla_deadline = new_due
+            tk.override_sla_days = int(req.sla_days)
+            tk.override_deadline = None
+
+        past_due = bool(tk.sla_deadline is not None and _utc_aware(tk.sla_deadline) < _utc_aware(now))
+        if past_due:
+            tk.sla_breach_risk = True
+            tk.sla_risk_reason = f"Individual override deadline ({format_iso(tk.sla_deadline)}) is already in the past."
+        # NOTE: NEVER erase existing sla_breach_risk or EscalationEvent rows when extending deadlines!
+
+        # Optional Department reassignment (auto-assigns least-loaded eligible Duty Officer or Global Supervisor!)
+        dept_changed = bool(req.department_id and req.department_id != tk.department_id)
+        if dept_changed:
+            new_dept_id = req.department_id.strip().upper()
+            d_exists, d_active, d_name = get_department_info(db, new_dept_id)
+            if not d_exists:
+                raise HTTPException(status_code=422, detail=f"Department '{new_dept_id}' does not exist.")
+            if not d_active:
+                raise HTTPException(status_code=422, detail=f"Department '{new_dept_id}' is inactive.")
+            tk.department_id = new_dept_id
+            tk.department = d_name or depts.get(new_dept_id, {}).get("name") or new_dept_id
+            new_off = pick_least_loaded_duty_officer(db, new_dept_id, tk.taluka)
+            if new_off is not None:
+                tk.assigned_to_user_id = new_off.id
+                tk.assigned_officer = new_off.email or new_off.name
+                tk.assigned_role = "DUTY_OFFICER"
+                tk.pending_assignment = False
+                create_notification(
+                    db=db,
+                    user_id=new_off.id,
+                    grievance_id=tk.grievance_id,
+                    notif_type="ASSIGNMENT",
+                    title=f"Reassigned by Policy Admin: {tk.grievance_id}",
+                    message=f"Moved from {old_dept_id} to {tk.department}. Reason: {req.reason.strip()}",
+                )
+            else:
+                gs = pick_global_supervisor(db)
+                tk.assigned_role = "SUPERVISOR"
+                tk.pending_assignment = True
+                tk.supervisor_queue_category = "NO_AVAILABLE_OFFICER"
+                tk.has_conflict = True
+                tk.conflict_reason = f"Admin reassigned {tk.grievance_id} to {new_dept_id} with no active duty officer."
+                if gs is not None:
+                    tk.assigned_to_user_id = gs.id
+                    tk.assigned_officer = gs.email or gs.name
+                    create_notification(
+                        db=db,
+                        user_id=gs.id,
+                        grievance_id=tk.grievance_id,
+                        notif_type="CONFLICT_REVIEW",
+                        title=f"Manual Assignment Required: {tk.grievance_id}",
+                        message=tk.conflict_reason,
+                    )
+                else:
+                    tk.assigned_to_user_id = None
+                    tk.assigned_officer = "Pending Global Supervisor"
+            tk.assigned_at = now
+            if old_uid and old_uid != tk.assigned_to_user_id:
+                create_notification(
+                    db=db,
+                    user_id=old_uid,
+                    grievance_id=tk.grievance_id,
+                    notif_type="REASSIGNED_AWAY",
+                    title=f"Complaint Reassigned: {tk.grievance_id}",
+                    message=f"Admin moved this complaint to {tk.department}. Reason: {req.reason.strip()}",
+                )
+            record_assignment_history(
+                db,
+                grievance_id=tk.grievance_id,
+                event_type="REASSIGNED",
+                from_department_id=old_dept_id,
+                to_department_id=new_dept_id,
+                from_user_id=old_uid,
+                to_user_id=tk.assigned_to_user_id,
+                from_label=old_officer_label,
+                to_label=tk.assigned_officer,
+                actor_user_id=admin.id,
+                actor_role="POLICY_ADMIN",
+                actor_label=admin.email or admin.name,
+                reason=f"Individual Admin Override: {req.reason.strip()}",
+                now=now,
+            )
+
+        # Individual-only required dynamic fields (never modifies global PolicySnapshot!)
+        if req.add_required_fields:
+            ov_specs = dict(tk.override_field_specs_json or {})
+            cur_missing = list(tk.missing_fields_json or [])
+            cur_answers = dict(tk.answers_json or {})
+            for fd in req.add_required_fields:
+                ov_specs[fd.field_id] = {"prompt": fd.prompt.strip(), "kind": fd.kind, "rule": fd.rule.strip()}
+                already_answered = fd.field_id in cur_answers and cur_answers[fd.field_id] not in (None, "")
+                if not already_answered and fd.field_id not in cur_missing:
+                    cur_missing.append(fd.field_id)
+            tk.override_field_specs_json = ov_specs
+            tk.missing_fields_json = cur_missing
+
+        if req.require_review and tk.status == "OPEN":
+            tk.status = "HUMAN_REVIEW"
+            tk.needs_human_attention = True
+
+        tk.individual_override_active = True
+        tk.rev = int(tk.rev or 1) + 1
+        tk.updated_at = now
+
+        if tk.citizen_user_id:
+            create_notification(
+                db=db,
+                user_id=tk.citizen_user_id,
+                grievance_id=tk.grievance_id,
+                notif_type="GRIEVANCE_UPDATED",
+                title=f"Complaint Updated: {tk.grievance_id}",
+                message=f"Updated schedule/routing ({tk.department}, due {format_iso(tk.sla_deadline)}). Reason: {req.reason.strip()}",
+            )
+
+        updated_vals = {
+            "department_id": tk.department_id,
+            "department": tk.department,
+            "assigned_to_user_id": tk.assigned_to_user_id,
+            "assigned_officer": tk.assigned_officer,
+            "assigned_role": tk.assigned_role,
+            "sla_days": _compute_current_sla_days(tk),
+            "sla_deadline": format_iso(tk.sla_deadline),
+            "status": tk.status,
+            "missing_fields": list(tk.missing_fields_json or []),
+            "past_due": past_due,
+        }
+        db.add(
+            GrievanceOverrideHistory(
+                grievance_id=tk.grievance_id,
+                admin_user_id=admin.id,
+                admin_email=admin.email,
+                scope="GRIEVANCE",
+                idempotency_key=(req.idempotency_key.strip() if req.idempotency_key else None),
+                previous_values_json=prev_vals,
+                updated_values_json=updated_vals,
+                reason=req.reason.strip(),
+                created_at=now,
+            )
+        )
+        db.add(
+            AuditLog(
+                grievance_id=tk.grievance_id,
+                action_type="INDIVIDUAL_GRIEVANCE_OVERRIDE",
+                actor=admin.email or "POLICY_ADMIN",
+                model="policy-engine",
+                confidence=1.0,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reasoning=(
+                    f"Individual override applied ({req.reason.strip()}): "
+                    f"dept={prev_vals['department']}->{tk.department}, "
+                    f"due={prev_vals['sla_deadline']}->{format_iso(tk.sla_deadline)}, "
+                    f"missing={tk.missing_fields_json}."
+                ),
+            )
+        )
+        db.commit()
+        db.refresh(tk)
+        return {
+            "scope": "GRIEVANCE",
+            "grievance_id": tk.grievance_id,
+            "active_version": active_snap.version_id,
+            "noop": False,
+            "affected_count": 1,
+            "affected_cases": [updated_vals | {"grievance_id": tk.grievance_id}],
+            "rev": int(tk.rev or 1),
+            "message": f"Individual override applied to {tk.grievance_id}. Global policy & other complaints untouched.",
+        }
+
+    # =========================================================================
+    # SCOPE 2 & 3: CATEGORY + TALUKA / CATEGORY BULK LIVE POLICY PATCH
+    # =========================================================================
+    if req.new_deadline and str(req.new_deadline).strip():
+        raise HTTPException(status_code=422, detail="Explicit New Deadline is only supported for an individual Grievance ID.")
 
     # Compute deterministic patch digest for idempotent duplicate-patch prevention
-    patch_payload = req.model_dump(mode="json")
+    patch_payload = req.model_dump(mode="json", exclude={"idempotency_key", "expected_rev"})
     patch_digest = hashlib.sha256(
         json.dumps(patch_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     applied_digests = list(snap_copy.get("_applied_patch_digests") or [])
     if patch_digest in applied_digests:
         return {
+            "scope": "CATEGORY_TALUKA" if req.taluka else "CATEGORY",
             "active_version": active_snap.version_id,
             "noop": True,
             "affected_count": 0,
@@ -5511,6 +6001,8 @@ def apply_live_policy_patch(
         open_tickets = q.order_by(GrievanceTicket.grievance_id.asc()).all()
 
         for tk in open_tickets:
+            if bool(tk.individual_override_active):
+                continue
             old_dept = tk.department
             old_due = tk.sla_deadline
             submitted_at = _utc_aware(tk.created_at) or _utc_aware(now)

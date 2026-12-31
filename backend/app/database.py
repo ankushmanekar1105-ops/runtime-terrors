@@ -278,6 +278,12 @@ class GrievanceTicket(Base):
     routing_source = Column(String(48), nullable=True)
     pending_assignment = Column(Boolean, nullable=False, default=False, index=True)
 
+    # E1 Individual Grievance Override & Rescheduling
+    individual_override_active = Column(Boolean, nullable=False, default=False, index=True)
+    override_deadline = Column(DateTime(timezone=True), nullable=True)
+    override_sla_days = Column(Integer, nullable=True)
+    override_field_specs_json = Column(JSON, default=dict)
+
 
 class RagCase(Base):
     """Persistent resolved precedents for TF-IDF RAG."""
@@ -827,6 +833,22 @@ class AssignmentHistory(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class GrievanceOverrideHistory(Base):
+    """Append-only history of E1 individual grievance & bulk live policy overrides."""
+
+    __tablename__ = "grievance_override_history"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    grievance_id = Column(String(64), nullable=False, index=True)
+    admin_user_id = Column(Integer, nullable=True)
+    admin_email = Column(String(255), nullable=True)
+    scope = Column(String(32), nullable=False, default="GRIEVANCE")
+    idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
+    previous_values_json = Column(JSON, default=dict)
+    updated_values_json = Column(JSON, default=dict)
+    reason = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -1050,6 +1072,10 @@ def _ensure_grievance_columns() -> None:
         ("supervisor_queue_category", "VARCHAR(48)"),
         ("routing_source", "VARCHAR(48)"),
         ("pending_assignment", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("individual_override_active", "BOOLEAN NOT NULL DEFAULT FALSE" if not IS_SQLITE else "BOOLEAN NOT NULL DEFAULT 0"),
+        ("override_deadline", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("override_sla_days", "INTEGER"),
+        ("override_field_specs_json", "JSON" if not IS_SQLITE else "TEXT"),
     ]
     with engine.begin() as conn:
         if IS_SQLITE:

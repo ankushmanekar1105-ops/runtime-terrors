@@ -629,13 +629,17 @@ class LivePolicyFieldDef(BaseModel):
 
 class LivePolicyPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    category_id: str = Field(..., pattern="^C[0-9]{3}$")
+    grievance_id: Optional[str] = Field(default=None, min_length=3, max_length=64)
+    category_id: Optional[str] = Field(default=None, pattern="^C[0-9]{3}$")
     taluka: Optional[str] = Field(default=None, min_length=2, max_length=64)
     department_id: Optional[str] = Field(default=None, pattern="^D[0-9]{3}$")
     sla_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    new_deadline: Optional[str] = Field(default=None, max_length=64)
     require_review: Optional[bool] = None
     add_required_fields: List[LivePolicyFieldDef] = Field(default_factory=list)
-    reason: str = Field(default="Live runtime policy update", min_length=3, max_length=400)
+    reason: str = Field(..., min_length=3, max_length=400)
+    expected_rev: Optional[int] = Field(default=None, ge=1)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 # --- AI Chatbot ---

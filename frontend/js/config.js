@@ -41,6 +41,8 @@ const ROUTES = {
   policyValidate: "/api/admin/policy-versions/validate",
   policyActivate: "/api/admin/policy-versions/activate",
   policyLivePatch: "/api/admin/policy-versions/live-patch",
+  policyLivePatchPreview: "/api/admin/policy-versions/live-patch/preview",
+  adminGrievanceSummary: "/api/admin/grievances/{id}/summary",
   policyPreview: "/api/admin/policy-versions/{id}",
   policyCompare: "/api/admin/policy-versions/compare",
   policyImpact: "/api/admin/policy-versions/{id}/impact",

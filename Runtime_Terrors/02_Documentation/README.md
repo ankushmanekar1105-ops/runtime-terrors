@@ -65,7 +65,7 @@
 
 | Extension | Feature | Implementation | UI Tested (Chrome) | Status |
 |---|---|---|---|---|
-| **E1** | Live Policy & Schema Changes (`V1→V4` + `live-patch`) | `01_Source_Code/Backend/app/extensions/policy.py` | ✅ `UI-E1` (×2 runs) | **PASS** |
+| **E1** | Live Policy, Schema & Individual Grievance Override (`V1→V4` + `live-patch` + `GRIEVANCE` scope) | `01_Source_Code/Backend/app/extensions/policy.py` | ✅ `UI-E1` (×2) + `UI-E1G` | **PASS** |
 | **E2** | Adversarial Inputs & Prompt Injection | `01_Source_Code/Backend/app/security_guard.py` | ✅ `UI-E2` (×2 runs) | **PASS** |
 | **E3** | Department Dependencies & Hand-off Loops | `01_Source_Code/Backend/app/task_service.py` | ✅ `UI-E3` (×2 runs) | **PASS** |
 | **E4** | Field Verification, Anti-Spoofing & 5-Attempt Cap | `01_Source_Code/Backend/app/evidence_verifier.py` | ✅ `UI-E4` (×2 runs) | **PASS** |
@@ -136,8 +136,8 @@ Full instructions: [../06_Setup_Instructions/Installation_Guide.md](../06_Setup_
 
 ## 8. Testing & Quality Assurance
 
-- **Backend `pytest` (isolated SQLite):** **58 / 58 PASS (100.0%)** (`51` E1–E5 + Global Supervisor + API Contracts + `7` E6/E7 smoke).
-- **Real Chrome Playwright UI:** **6/6 E1–E5 (×2 runs) + 5/5 Global Supervisor Demos 1–3 = 11/11 PASS**.
+- **Backend `pytest` (isolated SQLite):** **59 / 59 PASS (100.0%)** (`52` E1–E5 incl. Individual Override + Global Supervisor + API Contracts + `7` E6/E7 smoke).
+- **Real Chrome Playwright UI:** **6/6 E1–E5 (×2 runs) + 1/1 E1 Individual Override + 5/5 Global Supervisor Demos 1–3 = 12/12 PASS**.
 - **E4 Deterministic Image Benchmark (19 pairs, AI disabled):** **18/19 exact verdict match** (`94.74%` accuracy, `92.31%` precision, `100.0%` recall).
 
 ---

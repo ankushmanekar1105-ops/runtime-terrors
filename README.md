@@ -128,7 +128,7 @@
 ### 🛡️ Policy Admin Features
 - Global Supervisor creation, duplicate block (`409`), safe replacement, and legacy supervisor migration.
 - Duty Officer creation (mandatory valid active department validation) & department active/inactive toggle.
-- Instant **Live Policy & Schema Update** (`live-patch`) & `V1→V4` CSV snapshot validation/activation.
+- Instant **Live Policy & Schema Update** (`live-patch`) with **3 strict scopes** (Individual Grievance Override with confirmation preview, Category + Taluka, Category-wide) & `V1→V4` CSV snapshot validation/activation.
 - Side-by-side policy diff comparison, affected-case impact view, and isolated demo reset (`HF_DEMO_RESET=1`).
 - Senior Officer invitation with WhatsApp/Email activation links & MFA enrollment.
 - Security & prompt-injection audit event viewer (`security_events`).
@@ -158,7 +158,7 @@
 
 | Extension | Feature | Implementation | UI Tested (Chrome) | Status |
 |---|---|---|---|---|
-| **E1** | Live Policy & Schema Changes (`V1→V4` + `live-patch`) | `extensions/policy.py`, `main.py`, `app.js` | ✅ `UI-E1` (×2 runs) | **PASS** |
+| **E1** | Live Policy, Schema & Individual Grievance Override (`V1→V4` + `live-patch` + `GRIEVANCE` scope) | `extensions/policy.py`, `main.py`, `app.js` | ✅ `UI-E1` (×2) + `UI-E1G` | **PASS** |
 | **E2** | Adversarial Inputs & Prompt Injection | `security_guard.py`, `agents.py` | ✅ `UI-E2` (×2 runs) | **PASS** |
 | **E3** | Department Dependencies & Hand-off Loops | `task_service.py`, `tasks.js` | ✅ `UI-E3` (×2 runs) | **PASS** |
 | **E4** | Field Verification, Anti-Spoofing & 5-Attempt Cap | `evidence_verifier.py`, `routing_service.py`, `evidence.js` | ✅ `UI-E4` (×2 runs) | **PASS** |
@@ -170,7 +170,7 @@
 <details>
 <summary><b>Expand Extension Details (E1–E7)</b></summary>
 
-- **E1 — Live Policy & Schema Changes:** Runtime department reassignment, SLA reduction/extension, taluka-specific overrides, dynamic required fields, `V2→V3→V4` sequential conversion, atomic rejection rollback, digest idempotency, past-due `sla_breach_risk` flagging, and full preservation of `grievance_id`, timestamps, and history.
+- **E1 — Live Policy, Schema & Individual Grievance Override:** Runtime department reassignment, SLA reduction/extension, taluka-specific overrides, dynamic required fields, `V2→V3→V4` sequential conversion, atomic rejection rollback, digest idempotency, past-due `sla_breach_risk` flagging, **individual single-grievance rescheduling/override** (`GRIEVANCE` scope with confirmation preview, `grievance_override_history`, `expected_rev`, `idempotency_key`, closed-case `409`, bulk protection), and full preservation of `grievance_id`, timestamps, and history.
 - **E2 — Adversarial Inputs & Prompt Injection:** Untrusted boundary framing for complaint & RAG text, unauthorized admin/closure instruction neutralization, `mask_pii()` scrubbing, RBAC enforced independently of AI, and append-only `security_events`.
 - **E3 — Department Dependencies & Hand-off Loops:** Multi-department decomposition (Water & Electricity parallel, Road blocked until Water completes), DFS cycle guard, verification lifecycle, unchanged `A→B→A` & `A→B→C→A` loop detection, transfer lock, and mandatory Senior Officer escalation.
 - **E4 — Field Verification & Anti-Spoofing:** SHA-256 + pHash/dHash + 90°/180°/270° rotation + 7 crop boxes + structural correlation/NMAE + EXIF timestamp/GPS/blur/darkness checks. Missing EXIF/blur/dark treated as `UNCERTAIN` (not fraud). 5th suspicious attempt blocks officer, sets `E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED`, escalates to Global Supervisor, and blocks reassignment back to that officer.
@@ -494,6 +494,7 @@ Full guide: [Environment_Configuration.md](Runtime_Terrors/06_Setup_Instructions
 | Module / Suite | Total | Passed | Failed | Blocked | Pass Rate |
 |---|---:|---:|---:|---:|---:|
 | E1 — Live Policy & Schema (`test_policy_lifecycle.py` + matrix) | 4 | 4 | 0 | 0 | **100.0%** |
+| E1 — Individual Grievance Override (`test_e1_individual_grievance_override.py`, `E1-G01`–`G28`) | 1 bundle | 1 | 0 | 0 | **100.0%** |
 | E2 — Security & Injection (`test_ext02_*`) | 17 | 17 | 0 | 0 | **100.0%** |
 | E3 — Multi-Dept Tasks & Loops (`test_ext03_tasks.py` + matrix) | 5 | 5 | 0 | 0 | **100.0%** |
 | E4 — Evidence Verification & 5-Attempt Cap | 9 | 9 | 0 | 0 | **100.0%** |
@@ -503,8 +504,9 @@ Full guide: [Environment_Configuration.md](Runtime_Terrors/06_Setup_Instructions
 | E7 — Reopening & Escalation Smoke (`test_ext07_reopen_escalation.py`) | 3 | 3 | 0 | 0 | **100.0%** |
 | Global Supervisor (`test_global_supervisor_sup_t01_t50.py`) | 3 bundles | 3 | 0 | 0 | **100.0%** |
 | API Contract & S3 Storage (`test_api_contract.py`) | 8 | 8 | 0 | 0 | **100.0%** |
-| **Combined Backend `pytest` Total** | **58** | **58** | **0** | **0** | **100.0%** |
+| **Combined Backend `pytest` Total** | **59** | **59** | **0** | **0** | **100.0%** |
 | Real Chrome Playwright — E1–E5 UI (`run_ui_e1_to_e5.py`) | 6 (×2 runs) | 6 (×2) | 0 | 0 | **100.0%** |
+| Real Chrome Playwright — E1 Individual Override (`run_ui_e1_individual_override.py`) | 1 | 1 | 0 | 0 | **100.0%** |
 | Real Chrome Playwright — Global Supervisor Demos 1–3 | 5 | 5 | 0 | 0 | **100.0%** |
 
 ```powershell

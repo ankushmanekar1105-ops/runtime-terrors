@@ -1171,7 +1171,11 @@ async function showDetail(t) {
     const escHtml = escList.length
       ? `<h4>Escalation History (${escList.length})</h4><ol class="route">${escList.map(ev => `<li><b>${label(ev.reason_code)}</b><span>${date(ev.created_at)} · By: ${esc(ev.escalated_by || "SYSTEM")} · Priority: ${esc(ev.priority_at_trigger || "—")}</span><span>${esc(ev.reason_detail || "")}</span></li>`).join("")}</ol>`
       : "";
-    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}${d.created_at ? ` · Original filing preserved: ${esc(date(d.created_at))}` : ""}</p>` + escHtml + (d.audit_logs.length
+    const ovList = Array.isArray(d.override_history) ? d.override_history : [];
+    const ovHtml = ovList.length
+      ? `<h4>Schedule &amp; Override History (${ovList.length})</h4><ol class="route">${ovList.map(ov => `<li><b>${esc(ov.scope)} OVERRIDE</b><span>${date(ov.created_at)} · By: ${esc(ov.admin_email || "POLICY_ADMIN")}</span><span>SLA: ${esc(ov.previous_values?.sla_days ?? "—")}d → ${esc(ov.updated_values?.sla_days ?? "—")}d · Due: ${esc(date(ov.previous_values?.sla_deadline))} → ${esc(date(ov.updated_values?.sla_deadline))} · Reason: ${esc(ov.reason)}</span></li>`).join("")}</ol>`
+      : "";
+    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}${d.created_at ? ` · Original filing preserved: ${esc(date(d.created_at))}` : ""}${d.individual_override_active ? ` · <b>Individual Override Active</b>` : ""}</p>` + ovHtml + escHtml + (d.audit_logs.length
       ? `<h4>Complete Timeline</h4><ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
       : "<p>No activity recorded yet.</p>");
   });
@@ -1198,13 +1202,27 @@ function policyAdminView() {
     </section>
     <section class="panel" style="margin-top:1.25rem">
       <h2>Live Policy &amp; Schema Update (Instant — No Restart)</h2>
-      <p class="muted">Reassign a category's department, adjust SLA days, isolate by taluka, or add a required dynamic field at runtime. Open grievances keep their original ID, timestamp, evidence, and history.</p>
+      <p class="muted">Apply rules to <b>one specific grievance</b> (by Grievance ID), a <b>Category + Taluka</b>, or an entire <b>Category</b>. Individual overrides never alter global policy or affect other complaints.</p>
       <form id="pa-live-patch">
+        <div class="box" style="margin-bottom:.85rem">
+          <div class="row" style="align-items:end;gap:.5rem;flex-wrap:wrap">
+            <label style="flex:2;min-width:240px;margin:0">Grievance ID (Optional — Apply to a single complaint)
+              <input name="grievance_id" id="lpGrievanceId" placeholder="e.g. GRV-2026-0001">
+            </label>
+            <button type="button" class="ghost" id="lpFetchBtn" style="min-height:42px">Search / Fetch Grievance</button>
+            <button type="button" class="ghost" id="lpClearBtn" hidden style="min-height:42px">Clear Selection</button>
+          </div>
+          <div id="lpScopeBanner" class="muted" style="font-size:.84rem;margin-top:.45rem">Scope: <b>Category-level bulk policy update</b> (leave Grievance ID empty).</div>
+          <div id="lpGrievanceCard" hidden style="margin-top:.65rem"></div>
+        </div>
         <div class="row">
-          <label>Category ID<input name="category_id" required pattern="C[0-9]{3}" placeholder="e.g. C001" value="C001"></label>
-          <label>Taluka (optional — blank for all)<input name="taluka" placeholder="e.g. Nanded"></label>
-          <label>New Department ID (optional)<input name="department_id" pattern="D[0-9]{3}" placeholder="e.g. D003 or D021"></label>
-          <label>New SLA Days (optional)<input name="sla_days" type="number" min="1" max="3650" placeholder="e.g. 4"></label>
+          <label>Category ID<input name="category_id" id="lpCategoryId" required pattern="C[0-9]{3}" placeholder="e.g. C001" value="C001"></label>
+          <label>Taluka (optional — blank for all)<input name="taluka" id="lpTaluka" placeholder="e.g. Nanded"></label>
+          <label>New Department ID (optional)<input name="department_id" id="lpDeptId" pattern="D[0-9]{3}" placeholder="e.g. D003 or D021"></label>
+        </div>
+        <div class="row">
+          <label>New SLA Days (optional — from original filing)<input name="sla_days" id="lpSlaDays" type="number" min="1" max="3650" placeholder="e.g. 7"></label>
+          <label>New Deadline (date &amp; time, individual only)<input name="new_deadline" id="lpNewDeadline" type="datetime-local"></label>
         </div>
         <div class="row">
           <label>Add Required Field ID (optional)<input name="field_id" pattern="[a-z][a-z0-9_]{0,47}" placeholder="e.g. nearest_landmark"></label>
@@ -1212,9 +1230,10 @@ function policyAdminView() {
           <label>Field Type<select name="field_kind"><option value="text">text</option><option value="integer">integer</option><option value="boolean">boolean</option><option value="enum">enum</option></select></label>
           <label>Constraint (for int/enum)<input name="field_rule" placeholder="e.g. 1..100 or a|b"></label>
         </div>
-        <label>Reason for update<input name="reason" required minlength="3" value="Live runtime policy update"></label>
-        <button type="submit">Apply Live Policy Update</button>
+        <label>Reason for update (mandatory)<input name="reason" id="lpReason" required minlength="3" placeholder="e.g. Additional repair work required"></label>
+        <button type="submit" id="lpPreviewBtn">Preview &amp; Apply Update</button>
       </form>
+      <div id="pa-live-patch-preview" style="margin-top:1rem"></div>
       <div id="pa-live-patch-result" style="margin-top:1rem"></div>
     </section>
     <section class="panel" style="margin-top:1.25rem">
@@ -1765,37 +1784,187 @@ function policyAdminView() {
   refreshGlobalSup();
   refresh();
   const lpForm = $("#pa-live-patch");
-  if (lpForm) onSubmit(lpForm, async fd => {
+  if (lpForm) {
+    const gidEl = $("#lpGrievanceId");
+    const fetchBtn = $("#lpFetchBtn");
+    const clearBtn = $("#lpClearBtn");
+    const catEl = $("#lpCategoryId");
+    const talEl = $("#lpTaluka");
+    const slaEl = $("#lpSlaDays");
+    const dlEl = $("#lpNewDeadline");
+    const scopeBanner = $("#lpScopeBanner");
+    const cardBox = $("#lpGrievanceCard");
+    const prevBox = $("#pa-live-patch-preview");
     const out = $("#pa-live-patch-result");
-    const payload = {
-      category_id: String(fd.category_id || "").trim().toUpperCase(),
-      reason: String(fd.reason || "Live runtime policy update").trim()
-    };
-    if (String(fd.taluka || "").trim()) payload.taluka = String(fd.taluka).trim();
-    if (String(fd.department_id || "").trim()) payload.department_id = String(fd.department_id).trim().toUpperCase();
-    if (String(fd.sla_days || "").trim()) payload.sla_days = parseInt(fd.sla_days, 10);
-    if (String(fd.field_id || "").trim()) {
-      payload.add_required_fields = [{
-        field_id: String(fd.field_id).trim(),
-        prompt: String(fd.field_prompt || fd.field_id).trim(),
-        kind: fd.field_kind || "text",
-        rule: String(fd.field_rule || "").trim()
-      }];
-    }
-    try {
-      const res = await api.policyLivePatch(payload);
-      if (out) {
-        out.innerHTML = res.noop
-          ? `<div class="conn-banner ok"><strong>Idempotent no-op:</strong> This exact live patch was already applied (0 duplicate updates).</div>`
-          : `<div class="conn-banner ok"><strong>Live patch applied!</strong> Active version: <code>${esc(res.active_version)}</code> · Migrated open cases: <b>${esc(res.affected_count)}</b>${(res.affected_cases || []).length ? `<br><span class="muted" style="font-size:.84rem">${res.affected_cases.map(c => `${esc(c.grievance_id)} → ${esc(c.department)} (missing: ${esc((c.missing_fields || []).join(", ") || "none")}${c.past_due ? ", PAST DUE" : ""})`).join(" · ")}</span>` : ""}</div>`;
+    let selectedGrv = null;
+
+    const syncScopeText = () => {
+      if (selectedGrv) {
+        scopeBanner.innerHTML = `Scope: <span class="pa-chip pa-chip-prot">INDIVIDUAL GRIEVANCE</span> <b>${esc(selectedGrv.grievance_id)}</b> — global policy &amp; other complaints will NOT change.`;
+      } else if (String(talEl?.value || "").trim()) {
+        scopeBanner.innerHTML = `Scope: <span class="pa-chip pa-chip-chg">CATEGORY + TALUKA</span> — updates matching open complaints in <b>${esc(talEl.value.trim())}</b>.`;
+      } else {
+        scopeBanner.innerHTML = `Scope: <span class="pa-chip">CATEGORY</span> — updates global category policy for <b>${esc(catEl?.value || "")}</b>.`;
       }
-      toast(res.noop ? "Duplicate patch ignored." : `Live policy applied (${res.affected_count} case(s) migrated).`);
-      refresh();
-    } catch (err) {
-      if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Rejected:</strong> ${esc(err.message)}</div>`;
-      throw err;
-    }
-  });
+    };
+
+    const clearSelection = () => {
+      selectedGrv = null;
+      if (gidEl) gidEl.value = "";
+      if (catEl) { catEl.readOnly = false; catEl.required = true; }
+      if (talEl) { talEl.readOnly = false; }
+      if (clearBtn) clearBtn.hidden = true;
+      if (cardBox) { cardBox.hidden = true; cardBox.innerHTML = ""; }
+      if (prevBox) prevBox.innerHTML = "";
+      syncScopeText();
+    };
+
+    const renderGrvSummary = (g) => {
+      const remTxt = g.remaining_hours === null || g.remaining_hours === undefined
+        ? "—"
+        : (g.remaining_hours < 0 ? `${Math.abs(g.remaining_hours)}h overdue` : `${g.remaining_hours}h left`);
+      cardBox.hidden = false;
+      cardBox.innerHTML = `<div class="conn-banner ${g.is_closed ? "" : "ok"}" style="margin:0;${g.is_closed ? "border-color:var(--bad);background:#fef6f5;color:#7a1c14" : ""}">
+        <div class="row" style="justify-content:space-between;align-items:baseline">
+          <strong>${esc(g.grievance_id)} — ${esc(g.summary)}</strong>
+          <span class="pa-chip">${esc(g.status)}${g.individual_override_active ? " · OVERRIDDEN" : ""}</span>
+        </div>
+        <div class="muted" style="font-size:.84rem;margin-top:.35rem">
+          <b>Category:</b> ${esc(g.category_id)} (${esc(g.category_name)}) ·
+          <b>Taluka:</b> ${esc(g.taluka)} ·
+          <b>Department:</b> ${esc(g.department)} (${esc(g.department_id)}) ·
+          <b>Duty Officer:</b> ${esc(g.assigned_officer || "Unassigned")}<br>
+          <b>Filed:</b> ${esc(date(g.created_at))} ·
+          <b>Current SLA:</b> ${esc(g.current_sla_days ?? "—")} days ·
+          <b>Deadline:</b> ${esc(date(g.sla_deadline))} ·
+          <b>Remaining:</b> <b>${esc(remTxt)}</b>
+          ${g.is_closed ? `<br><strong>Note:</strong> This grievance is already closed/resolved and cannot be modified.` : ""}
+        </div>
+      </div>`;
+    };
+
+    if (fetchBtn) fetchBtn.onclick = () => busy(fetchBtn, async () => {
+      const gid = String(gidEl?.value || "").trim();
+      if (!gid) { clearSelection(); throw new Error("Please enter a Grievance ID to fetch."); }
+      if (prevBox) prevBox.innerHTML = "";
+      if (out) out.innerHTML = "";
+      try {
+        const g = await api.adminGrievanceSummary(gid);
+        selectedGrv = g;
+        catEl.value = g.category_id;
+        catEl.readOnly = true;
+        talEl.value = g.taluka;
+        talEl.readOnly = true;
+        clearBtn.hidden = false;
+        renderGrvSummary(g);
+        syncScopeText();
+      } catch (err) {
+        selectedGrv = null;
+        catEl.readOnly = false;
+        talEl.readOnly = false;
+        clearBtn.hidden = true;
+        cardBox.hidden = false;
+        cardBox.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Not found:</strong> ${esc(err.message)} (Will NOT fall back to bulk update.)</div>`;
+        syncScopeText();
+        throw err;
+      }
+    });
+    if (clearBtn) clearBtn.onclick = clearSelection;
+    if (catEl) catEl.addEventListener("input", syncScopeText);
+    if (talEl) talEl.addEventListener("input", syncScopeText);
+    if (slaEl) slaEl.addEventListener("input", () => { if (slaEl.value && dlEl) dlEl.value = ""; });
+    if (dlEl) dlEl.addEventListener("input", () => { if (dlEl.value && slaEl) slaEl.value = ""; });
+
+    onSubmit(lpForm, async fd => {
+      if (out) out.innerHTML = "";
+      if (prevBox) prevBox.innerHTML = "";
+      const typedGid = String(fd.grievance_id || "").trim();
+      if (typedGid && (!selectedGrv || selectedGrv.grievance_id !== typedGid)) {
+        // Never allow stale/unfetched invalid Grievance ID to fall back to bulk!
+        throw new Error(`Please click "Search / Fetch Grievance" to load ${typedGid} first (no bulk fallback).`);
+      }
+      const hasSla = String(fd.sla_days || "").trim() !== "";
+      const hasDl = String(fd.new_deadline || "").trim() !== "";
+      if (hasSla && hasDl) {
+        throw new Error("Conflicting deadline inputs: provide either New SLA Days or New Deadline, not both.");
+      }
+      const payload = {
+        reason: String(fd.reason || "").trim()
+      };
+      if (typedGid) {
+        payload.grievance_id = typedGid;
+        payload.expected_rev = selectedGrv?.rev ?? null;
+      } else {
+        payload.category_id = String(fd.category_id || "").trim().toUpperCase();
+        if (String(fd.taluka || "").trim()) payload.taluka = String(fd.taluka).trim();
+      }
+      if (String(fd.department_id || "").trim()) payload.department_id = String(fd.department_id).trim().toUpperCase();
+      if (hasSla) payload.sla_days = parseInt(fd.sla_days, 10);
+      if (hasDl) payload.new_deadline = String(fd.new_deadline).trim();
+      if (String(fd.field_id || "").trim()) {
+        payload.add_required_fields = [{
+          field_id: String(fd.field_id).trim(),
+          prompt: String(fd.field_prompt || fd.field_id).trim(),
+          kind: fd.field_kind || "text",
+          rule: String(fd.field_rule || "").trim()
+        }];
+      }
+
+      try {
+        const pv = await api.policyLivePatchPreview(payload);
+        const cur = pv.current || {};
+        const prop = pv.proposed || {};
+        const scopeLabel = pv.scope === "GRIEVANCE"
+          ? `Individual Grievance (${pv.grievance_id})`
+          : pv.scope === "CATEGORY_TALUKA"
+            ? `Category + Taluka (${pv.category_id} / ${pv.taluka})`
+            : `Category-Wide (${pv.category_id})`;
+        const idemKey = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        prevBox.innerHTML = `<div class="ev-card" id="lpConfirmCard" style="border:2px solid var(--brand)">
+          <h3 style="margin-top:0">Confirm Update Preview</h3>
+          <dl>
+            <dt>Update Scope</dt><dd><b>${esc(scopeLabel)}</b></dd>
+            <dt>Affected Complaints</dt><dd><b>${esc(pv.affected_count)}</b>${pv.skipped_individual_overrides ? ` <span class="muted">(${esc(pv.skipped_individual_overrides)} individually overridden skipped)</span>` : ""}</dd>
+            <dt>Department</dt><dd>${esc(cur.department || cur.department_id || "—")} → <b>${esc(prop.department || prop.department_id || "—")}</b></dd>
+            <dt>SLA Days</dt><dd>${esc(cur.sla_days ?? "—")} Days → <b>${esc(prop.sla_days ?? "—")} Days</b></dd>
+            ${pv.scope === "GRIEVANCE" ? `<dt>Deadline</dt><dd>${esc(date(cur.sla_deadline))} → <b>${esc(date(prop.sla_deadline))}</b>${pv.past_due ? ` <span class="pa-chip pa-chip-rem">PAST DUE</span>` : ""}</dd>` : ""}
+            ${(prop.add_required_fields || []).length ? `<dt>Required Field(s)</dt><dd>${esc(prop.add_required_fields.join(", "))}</dd>` : ""}
+            <dt>Reason</dt><dd>${esc(pv.reason)}</dd>
+          </dl>
+          <div class="row" style="gap:.5rem;margin-top:.75rem">
+            <button type="button" class="ghost" id="lpCancelBtn">Cancel</button>
+            <button type="button" id="lpConfirmApplyBtn">Confirm and Apply Update</button>
+          </div>
+        </div>`;
+        $("#lpCancelBtn", prevBox).onclick = () => { prevBox.innerHTML = ""; };
+        $("#lpConfirmApplyBtn", prevBox).onclick = e => busy(e.target, async () => {
+          const finalPayload = { ...payload, idempotency_key: idemKey };
+          try {
+            const res = await api.policyLivePatch(finalPayload);
+            prevBox.innerHTML = "";
+            if (out) {
+              out.innerHTML = res.noop
+                ? `<div class="conn-banner ok"><strong>Idempotent no-op:</strong> This update was already applied (0 duplicate updates).</div>`
+                : `<div class="conn-banner ok"><strong>${pv.scope === "GRIEVANCE" ? "Individual Override Applied!" : "Live Policy Patch Applied!"}</strong> Scope: <code>${esc(res.scope)}</code> · Affected: <b>${esc(res.affected_count)}</b>${(res.affected_cases || []).length ? `<br><span class="muted" style="font-size:.84rem">${res.affected_cases.map(c => `${esc(c.grievance_id)} → ${esc(c.department)}${c.sla_days ? ` (${esc(c.sla_days)}d)` : ""} (missing: ${esc((c.missing_fields || []).join(", ") || "none")}${c.past_due ? ", PAST DUE" : ""})`).join(" · ")}</span>` : ""}</div>`;
+            }
+            toast(res.noop ? "Duplicate update ignored." : `Update applied (${res.affected_count} complaint(s)).`);
+            if (pv.scope === "GRIEVANCE" && selectedGrv) {
+              const refreshed = await api.adminGrievanceSummary(selectedGrv.grievance_id);
+              selectedGrv = refreshed;
+              renderGrvSummary(refreshed);
+            }
+            refresh();
+          } catch (err2) {
+            if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Rejected:</strong> ${esc(err2.message)}</div>`;
+            throw err2;
+          }
+        });
+      } catch (err) {
+        if (out) out.innerHTML = `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Rejected:</strong> ${esc(err.message)}</div>`;
+        throw err;
+      }
+    });
+  }
   const secBtn = $("#pa-sec-demo");
   if (secBtn) secBtn.onclick = () => busy(secBtn, async () => {
     const res = await api.runSecurityDemo();

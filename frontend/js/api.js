@@ -160,6 +160,8 @@ const api = {
   policyValidate: body => post("policyValidate", body),
   policyActivate: body => post("policyActivate", body),
   policyLivePatch: body => post("policyLivePatch", body),
+  policyLivePatchPreview: body => post("policyLivePatchPreview", body),
+  adminGrievanceSummary: async gid => request(route("adminGrievanceSummary", gid)),
   policyPreview: async v => request(route("policyPreview", v)),
   policyCompare: async (fromV, toV) => request(`${route("policyCompare")}?from_v=${encodeURIComponent(fromV)}&to_v=${encodeURIComponent(toV)}`),
   policyImpact: async v => request(route("policyImpact", v)),
