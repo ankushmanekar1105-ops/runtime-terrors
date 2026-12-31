@@ -3,7 +3,7 @@
  * open the portal, draft reports, and queue submissions in IndexedDB.
  * Never caches /api/ responses so submission status is always honest.
  */
-const CACHE_NAME = "sukrut-shell-v31";
+const CACHE_NAME = "sukrut-shell-v32";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -17,7 +17,7 @@ const SHELL_ASSETS = [
   "./js/i18n.js?v=20261231j",
   "./js/app.js?v=20261231j",
   "./js/officers.js?v=20261231j",
-  "./js/evidence.js?v=20261231j",
+  "./js/evidence.js?v=20261231k",
   "./js/hotspots.js?v=20261231j",
   "./js/tasks.js?v=20261231j",
   "./js/chatbot.js?v=20261231j"
