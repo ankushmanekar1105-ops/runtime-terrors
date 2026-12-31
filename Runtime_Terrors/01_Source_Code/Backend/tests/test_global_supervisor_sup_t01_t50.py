@@ -456,7 +456,9 @@ def test_sup_t21_to_t50_manual_conflict_loops_multidept_and_edge_cases():
         by_dept = {t.department_id: t for t in tasks}
         assert by_dept["D002"].assigned_officer_id == w_id
         assert by_dept["D005"].assigned_officer_id == e_id
-        assert by_dept["D001"].assigned_officer_id == r_id
+        # Road task starts BLOCKED until BOTH Water & Electricity complete; never pre-assigned prematurely.
+        assert by_dept["D001"].status == "BLOCKED"
+        assert by_dept["D001"].assigned_officer_id is None
         db.close()
 
         # SUP-T35 & SUP-T36: E3 A -> B -> A loop detected and Senior Officer escalation preserved

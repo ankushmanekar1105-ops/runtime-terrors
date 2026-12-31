@@ -1220,6 +1220,9 @@
         const catChip = t.supervisor_queue_category
           ? `<span class="pa-chip pa-chip-prot">${esc(t.supervisor_queue_category)}</span>`
           : "";
+        const multiChip = (t.is_multi_department || Number(t.total_mandatory_tasks || 0) >= 2)
+          ? `<span class="pa-chip pa-chip-chg">Tasks: ${esc(t.completed_mandatory_tasks ?? 0)}/${esc(t.total_mandatory_tasks ?? 0)} (${esc(t.progress_percent ?? 0)}%)</span>`
+          : "";
         return `<article class="panel" style="padding:1rem" data-sup-card="${esc(t.grievance_id)}">
           <div class="row" style="justify-content:space-between;align-items:baseline;gap:.5rem">
             <div>
@@ -1227,6 +1230,7 @@
               <div class="row" style="gap:.35rem;margin-top:.3rem;flex-wrap:wrap">
                 <span class="tag ${esc(t.status)}">${label(t.status)}</span>
                 <span class="pa-chip">${esc(label(t.priority))}</span>
+                ${multiChip}
                 ${catChip}
                 ${hasMaxE4 ? `<span class="pa-chip pa-chip-rem" style="font-weight:700">E4_MAX_EVIDENCE_ATTEMPTS_EXCEEDED</span>` : ""}
                 ${t.conflict_reason ? `<span class="pa-chip pa-chip-rem">${esc(t.conflict_reason)}</span>` : ""}

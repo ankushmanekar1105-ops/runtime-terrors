@@ -248,7 +248,7 @@ _CATEGORY_KEYWORDS: Dict[str, List[str]] = {
     "C026": ["threat", "weapon", "violence", "attack", "assault", "murder", "extortion", "public safety", "unsafe crowd", "bomb", "धमकी", "हिंसा"],
     "C010": ["exposed wire", "live wire", "electric shock", "electrocution", "sparking transformer", "short circuit", "electrical hazard", "open cable", "उघडी तार", "खुली तार", "करंट"],
     "C027": ["flood", "flooding", "storm damage", "cyclone", "landslide", "collapsed house", "waterlogging emergency", "पूर", "बाढ़"],
-    "C003": ["pipeline leak", "pipe leak", "water leak", "water is leaking", "leaking continuously", "burst pipe", "pipe burst", "water pipe", "broken pipe", "पाणी गळती", "पाइप लीक"],
+    "C003": ["pipeline leak", "pipe leak", "water leak", "water is leaking", "leaking continuously", "burst pipe", "pipe burst", "water main", "burst water main", "main burst", "waterline", "water line", "water pipe", "broken pipe", "पाणी गळती", "पाइप लीक"],
     "C004": ["water supply", "no water", "irregular water", "water stopped", "drinking water", "water shortage", "tanker", "पाणी पुरवठा", "पाणी नाही", "पानी नहीं", "पानी की समस्या"],
     "C005": ["dirty water", "contaminated water", "water quality", "muddy water", "smelly water", "दूषित पाणी", "गंदा पानी"],
     "C001": ["pothole", "potholes", "damaged road", "broken road", "road repair", "crater", "खड्डा", "खड्डे", "रस्ता खराब", "गड्ढा", "सड़क खराब"],
@@ -518,8 +518,27 @@ def _try_gemini_intake(
         '  "confidence": 0.0 to 1.0,\n'
         '  "ai_summary": "concise 1-sentence summary in citizen language",\n'
         '  "english_summary": "concise 1-sentence English summary for cross-lingual RAG",\n'
-        '  "missing_details": ["list of missing helpful facts in citizen language"]\n'
+        '  "missing_details": ["list of missing helpful facts in citizen language"],\n'
+        '  "is_multi_department": false,\n'
+        '  "tasks": [\n'
+        '    {\n'
+        '      "task_id": "T1",\n'
+        '      "department_id": "D002",\n'
+        '      "department": "Water Supply Department",\n'
+        '      "title": "Short actionable task title",\n'
+        '      "description": "Independent work item description",\n'
+        '      "priority": "CRITICAL|HIGH|MEDIUM|LOW",\n'
+        '      "depends_on": [],\n'
+        '      "readiness_condition": null\n'
+        '    }\n'
+        '  ]\n'
         "}\n"
+        "For multi-department complaints (e.g., burst water main damaging road and streetlight):\n"
+        "- Set is_multi_department=true and list ALL affected departments as separate tasks (T1, T2, T3...).\n"
+        "- Independent tasks (like water repair and electrical safety inspection) MUST have depends_on: [] so they run in parallel.\n"
+        "- Road resurfacing or restoration that requires prior utility repairs MUST list ALL prerequisite task_ids in depends_on (e.g. [\"T1\",\"T2\"] when both water and electrical pole/wire are affected).\n"
+        "- If the complaint mentions a physical readiness condition like 'once dry' or 'when safe', put it in readiness_condition (e.g. 'Road is dry and safe').\n"
+        "- For single-department complaints, set is_multi_department=false and tasks=[].\n"
     )
     if masked_text:
         from app.security_guard import wrap_untrusted
@@ -641,6 +660,8 @@ def run_intake_agent(
         missing = [str(x).strip() for x in missing if str(x).strip()]
         if locality == "Unspecified" and not any("local" in m.lower() or "ward" in m.lower() for m in missing):
             missing.append("Please share the specific ward or locality name.")
+        raw_ai_tasks = gemini_result.get("tasks") if isinstance(gemini_result.get("tasks"), list) else []
+        is_multi_ai = bool(gemini_result.get("is_multi_department")) or len(raw_ai_tasks) >= 2
         return {
             "masked_text": canonical_input or masked_input or transcript,
             "original_complaint_text": masked_input or transcript,
@@ -661,6 +682,8 @@ def run_intake_agent(
             "english_summary": english_summary,
             "detected_language": detected_language,
             "missing_details": missing,
+            "is_multi_department": is_multi_ai,
+            "ai_tasks": raw_ai_tasks,
             "ai_offline": False,
             "draft_source": "gemini",
             "ai_warning": None,

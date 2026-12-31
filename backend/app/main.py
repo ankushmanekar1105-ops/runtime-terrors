@@ -120,11 +120,14 @@ from app.task_service import (
     _record_status_change,
     add_dependency,
     auto_create_multi_dept_tasks,
+    compute_grievance_task_progress,
+    confirm_task_readiness,
     detect_multi_departments,
     get_incomplete_mandatory_tasks,
     get_incomplete_prerequisites,
     get_loop_threshold,
     is_task_verified_complete,
+    reopen_department_task,
     resolve_department,
     resolve_loop_escalation,
     seed_grv_2026_0006_demo,
@@ -133,6 +136,7 @@ from app.task_service import (
     setup_demo_ext03,
     transfer_task,
     unlock_dependent_tasks,
+    validate_ai_task_plan,
     verify_department_task,
 )
 from app.evidence_verifier import AI_DISCLAIMER, verify_attachment_pair
@@ -239,9 +243,12 @@ from app.schemas import (
     SupervisorDutyOfficerListResponse,
     SweepRequest,
     TaskAssignRequest,
+    TaskCompleteRequest,
     TaskCreateRequest,
     TaskDemoRequest,
     TaskDependencyRequest,
+    TaskReadinessRequest,
+    TaskReopenRequest,
     TaskTransferRequest,
     TaskUpdateRequest,
     TaskVerifyRequest,
@@ -592,17 +599,22 @@ def _ticket_in_staff_scope(user: User, ticket: GrievanceTicket, db: Optional[Ses
     return False
 
 
-def _assert_task_department_access(user: User, task: DepartmentTask) -> None:
-    """Enforce department task ownership: Senior Officers can intervene across depts; dept officers own their dept."""
+def _assert_task_department_access(user: User, task: DepartmentTask, require_assignee: bool = False) -> None:
+    """Enforce department task ownership: Senior Officers & Global Supervisor can manage across depts; duty officers own their assigned dept task."""
     eff = _effective_role(user.role)
-    if eff == "SENIOR_OFFICER":
+    if eff in ("SENIOR_OFFICER", "SUPERVISOR"):
         return
     if user.role == "OFFICER" and not user.department_id:
         return
-    if user.department_id and task.department_id != user.department_id:
+    if user.department_id and not departments_match(user.department_id, task.department_id):
         raise HTTPException(
             status_code=403,
-            detail=f"Only officers assigned to {task.department_name} ({task.department_id}) or a Senior Officer can modify this task.",
+            detail=f"Only officers assigned to {task.department_name} ({task.department_id}) or a Supervisor/Senior Officer can modify this task.",
+        )
+    if require_assignee and eff == "DUTY_OFFICER" and task.assigned_officer_id is not None and task.assigned_officer_id != user.id:
+        raise HTTPException(
+            status_code=403,
+            detail=f"This task is assigned to another duty officer ({task.assigned_officer_name}).",
         )
 
 
@@ -757,7 +769,8 @@ def _redact_contact_for_response(contact: Optional[str]) -> str:
     return str(contact)
 
 
-def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
+def _to_citizen_item(t: GrievanceTicket, progress: Optional[Dict[str, Any]] = None) -> CitizenTicketItem:
+    pr = progress or {}
     return CitizenTicketItem(
         grievance_id=t.grievance_id,
         summary=t.ai_summary or "",
@@ -786,6 +799,11 @@ def _to_citizen_item(t: GrievanceTicket) -> CitizenTicketItem:
         translated_complaint_text=t.translated_complaint_text,
         translation_status=t.translation_status or "NOT_NEEDED",
         translation_provider=t.translation_provider or "none",
+        is_multi_department=bool(pr.get("is_multi_department", False)),
+        total_mandatory_tasks=int(pr.get("total_mandatory_tasks", 0)),
+        completed_mandatory_tasks=int(pr.get("completed_mandatory_tasks", 0)),
+        progress_percent=int(pr.get("progress_percent", 0)),
+        eligible_for_closure=bool(pr.get("eligible_for_closure", True)),
     )
 
 
@@ -797,7 +815,8 @@ def _remaining_hours(deadline: Optional[datetime]) -> Optional[float]:
     return round(diff, 1)
 
 
-def _to_officer_item(t: GrievanceTicket, ev_count: int = 0) -> OfficerTicketItem:
+def _to_officer_item(t: GrievanceTicket, ev_count: int = 0, progress: Optional[Dict[str, Any]] = None) -> OfficerTicketItem:
+    pr = progress or {}
     return OfficerTicketItem(
         grievance_id=t.grievance_id,
         citizen_name="Protected Citizen" if str(t.citizen_contact or "").startswith("HIDDEN:") else (t.citizen_name or "Anonymous Citizen"),
@@ -854,6 +873,11 @@ def _to_officer_item(t: GrievanceTicket, ev_count: int = 0) -> OfficerTicketItem
         translated_complaint_text=t.translated_complaint_text,
         translation_status=t.translation_status or "NOT_NEEDED",
         translation_provider=t.translation_provider or "none",
+        is_multi_department=bool(pr.get("is_multi_department", False)),
+        total_mandatory_tasks=int(pr.get("total_mandatory_tasks", 0)),
+        completed_mandatory_tasks=int(pr.get("completed_mandatory_tasks", 0)),
+        progress_percent=int(pr.get("progress_percent", 0)),
+        eligible_for_closure=bool(pr.get("eligible_for_closure", True)),
     )
 
 
@@ -2258,35 +2282,60 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
                 eff_sla_hours = due_delta_h
 
     # Preview linked multi-department tasks (Extension 03) right on the Review screen.
-    multi_specs = detect_multi_departments(
-        f"{intake['masked_text']} {intake.get('ai_summary', '')}",
-        eff_dept_id,
-    )
+    validated_ai_plan, _ = validate_ai_task_plan(db, intake.get("ai_tasks"))
     planned_tasks: List[Dict[str, Any]] = []
-    if multi_specs:
-        blocker_spec = next((s for s in multi_specs if s["group"] == "water"), None) or next(
-            (s for s in multi_specs if s["group"] == "drainage"), None
-        )
-        blocker_dname = (
-            resolve_department(db, blocker_spec["department_id"], eff_dept_name if blocker_spec["department_id"] == eff_dept_id else None)[1]
-            if blocker_spec
-            else None
-        )
-        for s in multi_specs:
-            sdid, sdname = resolve_department(
-                db,
-                s["department_id"],
-                eff_dept_name if s["department_id"] == eff_dept_id else None,
-            )
-            is_blocked = bool(s["group"] == "road" and blocker_spec and blocker_spec["department_id"] != sdid)
+    if len(validated_ai_plan) >= 2:
+        id_to_dept = {}
+        for p in validated_ai_plan:
+            pdid, pdname = resolve_department(db, p["department_id"])
+            id_to_dept[p["local_id"]] = pdname
+        for p in validated_ai_plan:
+            sdid, sdname = resolve_department(db, p["department_id"])
+            dep_names = [id_to_dept[d] for d in p["depends_on"] if d in id_to_dept]
             planned_tasks.append({
+                "task_id": p["local_id"],
                 "department_id": sdid,
                 "department_name": sdname,
-                "title": s["title"],
-                "priority": s["priority"],
-                "status": "BLOCKED" if is_blocked else "READY",
-                "blocked_by_department": blocker_dname if is_blocked else None,
+                "title": p["title"],
+                "description": p["description"],
+                "priority": p["priority"],
+                "status": "BLOCKED" if p["depends_on"] else "READY",
+                "depends_on": list(p["depends_on"]),
+                "blocked_by_departments": dep_names,
+                "blocked_by_department": " & ".join(dep_names) if dep_names else None,
+                "readiness_condition": p.get("readiness_condition"),
             })
+    else:
+        multi_specs = detect_multi_departments(
+            f"{intake['masked_text']} {intake.get('ai_summary', '')}",
+            eff_dept_id,
+        )
+        if multi_specs:
+            grp_to_name: Dict[str, str] = {}
+            grp_to_local: Dict[str, str] = {}
+            for idx, s in enumerate(multi_specs, start=1):
+                _, sdname = resolve_department(db, s["department_id"], eff_dept_name if s["department_id"] == eff_dept_id else None)
+                grp_to_name[s["group"]] = sdname
+                grp_to_local[s["group"]] = f"T{idx}"
+            for idx, s in enumerate(multi_specs, start=1):
+                sdid, sdname = resolve_department(db, s["department_id"], eff_dept_name if s["department_id"] == eff_dept_id else None)
+                dep_grps = s.get("depends_on_groups") or []
+                dep_ids = [grp_to_local[g] for g in dep_grps if g in grp_to_local]
+                dep_names = [grp_to_name[g] for g in dep_grps if g in grp_to_name]
+                is_blocked = bool(dep_ids)
+                planned_tasks.append({
+                    "task_id": f"T{idx}",
+                    "department_id": sdid,
+                    "department_name": sdname,
+                    "title": s["title"],
+                    "description": s["description"],
+                    "priority": s["priority"],
+                    "status": "BLOCKED" if is_blocked else "READY",
+                    "depends_on": dep_ids,
+                    "blocked_by_departments": dep_names,
+                    "blocked_by_department": " & ".join(dep_names) if dep_names else None,
+                    "readiness_condition": s.get("readiness_condition"),
+                })
 
     return GrievanceDraftResponse(
         masked_text=intake["masked_text"],
@@ -2311,6 +2360,7 @@ def _build_draft_payload(intake: Dict[str, Any], db: Session, categories: list) 
         ai_warning=intake.get("ai_warning"),
         secondary_category_id=intake.get("secondary_category_id"),
         policy_version=policy_ver_used,
+        is_multi_department=len(planned_tasks) >= 2,
         planned_tasks=planned_tasks,
         original_complaint_text=intake.get("original_complaint_text"),
         original_language=intake.get("original_language") or intake.get("detected_language", "English"),
@@ -2678,7 +2728,7 @@ def submit_grievance(
             outcome="IGNORED_UNTRUSTED_INSTRUCTIONS",
         )
 
-    linked_tasks = auto_create_multi_dept_tasks(db, ticket)
+    linked_tasks = auto_create_multi_dept_tasks(db, ticket, ai_tasks=req.ai_planned_tasks)
     ai_dept_id_val = (req.ai_suggested_department_id or "").strip().upper() or category.department_id
     ai_dept_name_val = (req.ai_suggested_department or "").strip() or category.department_name or req.department
     ai_dept_exists, _, _ = get_department_info(db, ai_dept_id_val)
@@ -2742,7 +2792,7 @@ def my_grievances(user: User = Depends(require_citizen), db: Session = Depends(g
     )
     return CitizenTicketListResponse(
         total=len(tickets),
-        tickets=[_to_citizen_item(t) for t in tickets],
+        tickets=[_to_citizen_item(t, progress=compute_grievance_task_progress(db, t.grievance_id)) for t in tickets],
     )
 
 
@@ -3091,6 +3141,7 @@ def get_grievance_detail(
         .all()
     )
     linked_task_rows = dept_task_rows
+    task_progress = compute_grievance_task_progress(db, ticket.grievance_id)
     incomplete_mandatory = [t.task_id for t in dept_task_rows if t.is_mandatory and not is_task_verified_complete(t)]
     serialized_dept_tasks = [
         serialize_task(db, t) if is_staff_or_admin else serialize_citizen_task(db, t)
@@ -3100,6 +3151,12 @@ def get_grievance_detail(
     return {
         "grievance_id": ticket.grievance_id,
         "linked_tasks": [serialize_task(db, lt) for lt in linked_task_rows],
+        "is_multi_department": task_progress["is_multi_department"],
+        "total_mandatory_tasks": task_progress["total_mandatory_tasks"],
+        "completed_mandatory_tasks": task_progress["completed_mandatory_tasks"],
+        "progress_percent": task_progress["progress_percent"],
+        "eligible_for_closure": task_progress["eligible_for_closure"],
+        "any_needs_review": task_progress["any_needs_review"],
         "citizen_name": "Protected Citizen" if str(ticket.citizen_contact or "").startswith("HIDDEN:") else ticket.citizen_name,
         "citizen_contact": _redact_contact_for_response(ticket.citizen_contact),
         "summary": ticket.ai_summary or "",
@@ -3673,7 +3730,7 @@ def upload_case_image(
         if purpose_up != "ISSUE":
             raise HTTPException(status_code=403, detail="Citizens may only upload ISSUE images.")
     elif eff_role in _STAFF_ROLES:
-        if not _ticket_in_staff_scope(user, ticket):
+        if not _ticket_in_staff_scope(user, ticket, db=db):
             raise HTTPException(status_code=404, detail="Grievance not found.")
         if purpose_up not in ("BEFORE", "AFTER"):
             raise HTTPException(status_code=422, detail="Officers must specify purpose BEFORE or AFTER.")
@@ -3851,7 +3908,7 @@ def list_grievance_evidence(
         if ticket.citizen_user_id != user.id:
             raise HTTPException(status_code=404, detail="Grievance not found.")
     elif eff in _STAFF_ROLES:
-        if not _ticket_in_staff_scope(user, ticket):
+        if not _ticket_in_staff_scope(user, ticket, db=db):
             raise HTTPException(status_code=404, detail="Grievance not found.")
     else:
         raise HTTPException(status_code=403, detail="Role not permitted to view grievance evidence.")
@@ -3959,7 +4016,7 @@ def submit_ticket_evidence(
     db: Session = Depends(get_db),
 ):
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
-    if not ticket or not _ticket_in_staff_scope(user, ticket):
+    if not ticket or not _ticket_in_staff_scope(user, ticket, db=db):
         raise HTTPException(status_code=404, detail="Grievance not found.")
     if ticket.status in ("RESOLVED", "CLOSED", "AUTO_RESOLVED"):
         raise HTTPException(status_code=409, detail="Case is already resolved or closed.")
@@ -4257,14 +4314,25 @@ def list_officer_tickets(
                 )
             ]
     else:
-        # DUTY_OFFICER: tickets assigned directly to this officer, or unassigned non-conflict in their department.
+        # DUTY_OFFICER: tickets assigned directly to this officer, OR grievances where this officer
+        # holds an actionable (non-BLOCKED) DepartmentTask (E3 parallel multi-department visibility!).
         if user.role == "OFFICER" and not user.department_id:
             scoped = [t for t in tickets if _ticket_in_staff_scope(user, t, db=db)]
         else:
+            my_task_gids = {
+                r[0]
+                for r in db.query(DepartmentTask.grievance_id)
+                .filter(
+                    DepartmentTask.assigned_officer_id == user.id,
+                    DepartmentTask.status != "BLOCKED",
+                )
+                .all()
+            }
             scoped = [
                 t for t in tickets
                 if (
                     t.assigned_to_user_id == user.id
+                    or t.grievance_id in my_task_gids
                     or (
                         t.assigned_to_user_id is None
                         and not bool(t.has_conflict)
@@ -4303,7 +4371,14 @@ def list_officer_tickets(
 
     return OfficerTicketListResponse(
         total=total_scoped,
-        tickets=[_to_officer_item(t, ev_count=ev_counts.get(t.grievance_id, 0)) for t in scoped],
+        tickets=[
+            _to_officer_item(
+                t,
+                ev_count=ev_counts.get(t.grievance_id, 0),
+                progress=compute_grievance_task_progress(db, t.grievance_id),
+            )
+            for t in scoped
+        ],
     )
 
 
@@ -5014,7 +5089,7 @@ def update_officer_ticket(
     db: Session = Depends(get_db),
 ):
     ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == grievance_id).first()
-    if not ticket or not _ticket_in_staff_scope(user, ticket):
+    if not ticket or not _ticket_in_staff_scope(user, ticket, db=db):
         raise HTTPException(status_code=404, detail="Grievance not found.")
 
     if req.status in ("RESOLVED", "CLOSED"):
@@ -5024,6 +5099,21 @@ def update_officer_ticket(
             raise HTTPException(
                 status_code=409,
                 detail=f"Cannot close/resolve grievance while mandatory linked tasks are incomplete: {summary_list}",
+            )
+        review_flagged = (
+            db.query(DepartmentTask)
+            .filter(
+                DepartmentTask.grievance_id == grievance_id,
+                DepartmentTask.is_mandatory == True,  # noqa: E712
+                DepartmentTask.needs_review == True,  # noqa: E712
+            )
+            .all()
+        )
+        if review_flagged:
+            names = ", ".join(t.task_id for t in review_flagged)
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot close/resolve grievance while dependent task(s) require review after reopen: {names}",
             )
 
     if req.status in ("RESOLVED", "CLOSED"):
@@ -6965,6 +7055,12 @@ def list_department_tasks(
         q = q.filter((DepartmentTask.status == "ESCALATED") | (DepartmentTask.loop_flagged == True))  # noqa: E712
 
     rows = q.order_by(DepartmentTask.created_at.asc()).all()
+    eff_role = _effective_role(user.role)
+    if eff_role == "DUTY_OFFICER" and sc == "PRODUCTION" and user.department_id:
+        rows = [
+            t for t in rows
+            if t.assigned_officer_id == user.id or departments_match(user.department_id, t.department_id)
+        ]
     items = [serialize_task(db, t) for t in rows]
     if overdue_only:
         items = [x for x in items if x["overdue"]]
@@ -7036,6 +7132,8 @@ def create_department_task(
         verification_status="UNVERIFIED",
         deadline=now + timedelta(hours=int(req.deadline_hours)),
         relative_deadline_hours=req.relative_deadline_hours,
+        readiness_condition=(mask_pii(req.readiness_condition.strip()) if req.readiness_condition else None),
+        readiness_confirmed=False,
         created_at=now,
         updated_at=now,
     )
@@ -7084,10 +7182,16 @@ def list_grievance_department_tasks(
         .all()
     )
     incomplete = [t.task_id for t in rows if t.is_mandatory and not is_task_verified_complete(t)]
+    prog = compute_grievance_task_progress(db, grievance_id)
     return {
         "grievance_id": grievance_id,
         "grievance_status": ticket.status,
-        "eligible_for_closure": len(incomplete) == 0,
+        "is_multi_department": prog["is_multi_department"],
+        "total_mandatory_tasks": prog["total_mandatory_tasks"],
+        "completed_mandatory_tasks": prog["completed_mandatory_tasks"],
+        "progress_percent": prog["progress_percent"],
+        "any_needs_review": prog["any_needs_review"],
+        "eligible_for_closure": prog["eligible_for_closure"],
         "remaining_mandatory_tasks": incomplete,
         "tasks": [serialize_task(db, r) for r in rows],
     }
@@ -7199,7 +7303,11 @@ def update_department_task(
     task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
-    _assert_task_department_access(user, task)
+    _assert_task_department_access(
+        user,
+        task,
+        require_assignee=bool(req.status and req.status.upper() in ("IN_PROGRESS", "PENDING_VERIFICATION", "COMPLETED")),
+    )
 
     now = utcnow()
     if req.progress_notes is not None:
@@ -7316,6 +7424,136 @@ def verify_department_task_route(
     return out
 
 
+@app.post("/api/officer/tasks/{task_id}/complete", tags=["Department Tasks"])
+def complete_department_task_route(
+    task_id: str,
+    req: TaskCompleteRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Complete ONLY this specific task (equivalent to completeTask(grievanceId, taskId, officerId)).
+
+    Never resolves sibling parallel tasks, blocked dependent tasks, or the parent grievance.
+    """
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if req.grievance_id and req.grievance_id.strip() != task.grievance_id:
+        raise HTTPException(status_code=400, detail=f"Task {task_id} does not belong to grievance {req.grievance_id}.")
+    _assert_task_department_access(user, task, require_assignee=True)
+    if task.transfer_blocked:
+        raise HTTPException(status_code=409, detail="Task is ESCALATED in a hand-off loop; Senior Officer must resolve ownership first.")
+    if is_task_verified_complete(task):
+        raise HTTPException(status_code=409, detail="Task is already completed and verified.")
+    if task.status == "COMPLETED" and (task.verification_status or "") == "PENDING_VERIFICATION":
+        raise HTTPException(status_code=409, detail="Task completion already submitted and awaiting verification.")
+
+    blockers = get_incomplete_prerequisites(db, task.task_id)
+    if blockers:
+        names = ", ".join(f"{b['task_id']} ({b['department_name']}: {b['status']})" for b in blockers)
+        raise HTTPException(status_code=409, detail=f"Task {task.task_id} is BLOCKED waiting for prerequisite task(s): {names}")
+
+    now = utcnow()
+    prev = task.status
+    task.status = "COMPLETED"
+    task.completed_at = now
+    task.has_meaningful_progress = True
+    task.verification_status = "PENDING_VERIFICATION"
+    task.submitted_for_verification_by_id = user.id
+    if req.completion_remarks:
+        task.completion_remarks = mask_pii(req.completion_remarks.strip())
+    if req.progress_notes is not None:
+        task.progress_notes = mask_pii(req.progress_notes.strip())
+    task.updated_at = now
+
+    _record_status_change(
+        db, task, prev, "COMPLETED", user.id, user.name,
+        task.completion_remarks or f"Task completed by {user.name}; awaiting independent verification.",
+        event_type="WORK_COMPLETED",
+    )
+    # Notify Global Supervisor to independently verify this completed task
+    gs = pick_global_supervisor(db)
+    if gs and gs.id != user.id:
+        create_notification(
+            db=db,
+            user_id=gs.id,
+            grievance_id=task.grievance_id,
+            notif_type="TASK_VERIFICATION_NEEDED",
+            title=f"Verify Completed Task: {task.task_id}",
+            message=f"{task.department_name} completed '{task.title}'. Review & verify to unlock dependent work.",
+        )
+
+    # Ensure parent grievance stays IN_PROGRESS (never auto-closed!)
+    parent = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == task.grievance_id).first()
+    if parent and parent.status == "OPEN":
+        parent.status = "IN_PROGRESS"
+        parent.updated_at = now
+
+    db.commit()
+    db.refresh(task)
+    if task.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=task.grievance_id,
+            action_type="TASK_COMPLETED_AWAITING_VERIFICATION",
+            confidence=1.0,
+            reasoning=f"Task {task.task_id} ({task.department_id}) completed by {user.name}. Sibling tasks and parent grievance remain open.",
+            actor="HUMAN_OFFICER",
+        )
+    prog = compute_grievance_task_progress(db, task.grievance_id)
+    out = serialize_task(db, task)
+    out["progress"] = prog
+    out["grievance_eligible_for_closure"] = prog["eligible_for_closure"]
+    out["message"] = (
+        "This action completes only your assigned department task. "
+        "The grievance will remain open until all required tasks are completed and verified."
+    )
+    return out
+
+
+@app.post("/api/officer/tasks/{task_id}/confirm-readiness", tags=["Department Tasks"])
+def confirm_task_readiness_route(
+    task_id: str,
+    req: TaskReadinessRequest,
+    user: User = Depends(require_officer),
+    db: Session = Depends(get_db),
+):
+    """Confirm physical readiness condition (e.g. 'Road is dry and safe') to unlock a waiting dependent task."""
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
+    try:
+        updated, unlocked = confirm_task_readiness(db, task, user, notes=req.notes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    prog = compute_grievance_task_progress(db, updated.grievance_id)
+    out = serialize_task(db, updated)
+    out["unlocked"] = unlocked
+    out["progress"] = prog
+    return out
+
+
+@app.post("/api/officer/tasks/{task_id}/reopen", tags=["Department Tasks"])
+def reopen_department_task_route(
+    task_id: str,
+    req: TaskReopenRequest,
+    user: User = Depends(require_reviewer),
+    db: Session = Depends(get_db),
+):
+    """Supervisor or Senior Officer reopens a task and recalculates dependent tasks without erasing evidence."""
+    task = db.query(DepartmentTask).filter(DepartmentTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    _assert_task_department_access(user, task)
+    try:
+        result = reopen_department_task(db, task, user, reason=req.reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    result["progress"] = compute_grievance_task_progress(db, task.grievance_id)
+    return result
+
+
 @app.post("/api/officer/tasks/{task_id}/assign", tags=["Department Tasks"])
 def assign_department_task(
     task_id: str,
@@ -7345,13 +7583,43 @@ def assign_department_task(
         task.department_id = did
         task.department_name = dname
     prev_owner = task.assigned_officer_name or "Unassigned"
+    prev_uid = task.assigned_officer_id
+    prev_dept = task.department_id
     task.assigned_officer_id = req.assigned_officer_id
     task.assigned_officer_name = mask_pii(req.assigned_officer_name.strip())
+    task.pending_assignment = False
+    task.assigned_at = utcnow()
     task.updated_at = utcnow()
     _record_status_change(
         db, task, task.status, task.status, user.id, user.name,
         f"Reassigned from {prev_owner} to {task.assigned_officer_name} ({task.department_name}). Reason: {req.reason}",
     )
+    record_assignment_history(
+        db,
+        grievance_id=task.grievance_id,
+        task_id=task.task_id,
+        event_type="TASK_REASSIGNED",
+        from_department_id=prev_dept,
+        to_department_id=task.department_id,
+        from_user_id=prev_uid,
+        to_user_id=task.assigned_officer_id,
+        from_label=prev_owner,
+        to_label=task.assigned_officer_name,
+        actor_user_id=user.id,
+        actor_role=_effective_role(user.role),
+        actor_label=user.name or user.email,
+        reason=req.reason,
+        now=task.updated_at,
+    )
+    if req.assigned_officer_id:
+        create_notification(
+            db=db,
+            user_id=req.assigned_officer_id,
+            grievance_id=task.grievance_id,
+            notif_type="TASK_REASSIGNED",
+            title=f"Task Assigned: {task.task_id}",
+            message=f"{task.title} assigned to you by {user.name}. Reason: {req.reason}",
+        )
     db.commit()
     db.refresh(task)
     if task.data_scope == "PRODUCTION":

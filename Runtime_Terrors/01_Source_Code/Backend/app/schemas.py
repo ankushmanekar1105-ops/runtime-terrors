@@ -190,6 +190,7 @@ class GrievanceDraftResponse(BaseModel):
     ai_warning: Optional[str] = None
     secondary_category_id: Optional[str] = None
     policy_version: str = "V1"
+    is_multi_department: bool = False
     planned_tasks: List[Dict[str, Any]] = Field(default_factory=list)
     original_complaint_text: Optional[str] = None
     original_language: str = "English"
@@ -225,6 +226,7 @@ class GrievanceSubmitRequest(BaseModel):
     ai_suggested_department_id: Optional[str] = Field(default=None, max_length=32)
     ai_suggested_department: Optional[str] = Field(default=None, max_length=255)
     ai_error: Optional[bool] = False
+    ai_planned_tasks: Optional[List[Dict[str, Any]]] = None
     original_complaint_text: Optional[str] = None
     original_language: Optional[str] = None
     translated_complaint_text: Optional[str] = None
@@ -279,6 +281,11 @@ class CitizenTicketItem(BaseModel):
     translated_complaint_text: Optional[str] = None
     translation_status: str = "NOT_NEEDED"
     translation_provider: str = "none"
+    is_multi_department: bool = False
+    total_mandatory_tasks: int = 0
+    completed_mandatory_tasks: int = 0
+    progress_percent: int = 0
+    eligible_for_closure: bool = True
 
 
 class CitizenTicketListResponse(BaseModel):
@@ -344,6 +351,11 @@ class OfficerTicketItem(BaseModel):
     translated_complaint_text: Optional[str] = None
     translation_status: str = "NOT_NEEDED"
     translation_provider: str = "none"
+    is_multi_department: bool = False
+    total_mandatory_tasks: int = 0
+    completed_mandatory_tasks: int = 0
+    progress_percent: int = 0
+    eligible_for_closure: bool = True
 
 
 class OfficerTicketListResponse(BaseModel):
@@ -759,12 +771,30 @@ class TaskCreateRequest(BaseModel):
     deadline_hours: int = Field(default=48, ge=1, le=2400)
     relative_deadline_hours: Optional[int] = Field(default=None, ge=1, le=2400)
     depends_on_task_ids: List[str] = Field(default_factory=list)
+    readiness_condition: Optional[str] = Field(default=None, max_length=500)
 
 
 class TaskVerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     verified: bool = True
     verification_notes: str = Field(default="", max_length=2000)
+
+
+class TaskReadinessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notes: str = Field(default="", max_length=1000)
+
+
+class TaskReopenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
+class TaskCompleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    grievance_id: Optional[str] = Field(default=None, max_length=64)
+    completion_remarks: str = Field(default="", max_length=2000)
+    progress_notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 class TaskUpdateRequest(BaseModel):

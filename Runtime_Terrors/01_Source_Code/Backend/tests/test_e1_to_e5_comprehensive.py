@@ -561,19 +561,27 @@ def test_e3_dependencies_parallel_loops_and_edge_cases(monkeypatch, tmp_path):
     assert r1["loop_detected"] is False and r2["loop_detected"] is False and r3["loop_detected"] is True
     db.close()
 
-    # E3-T06/T21: Complete & verify Water -> Road unlocks -> Complete & verify Road & Elec -> Parent closes
+    # E3-T06/T21: Strict AND dependency — Water alone keeps Road BLOCKED until Electricity also completes & verifies!
     assert client.patch(f"/api/officer/tasks/{water_id}", headers=do_d2_h, json={"status": "COMPLETED", "completion_remarks": "Pipe replaced"}).status_code == 200
     assert client.post(f"/api/officer/tasks/{water_id}/verify", headers=sup_d2_h, json={"verified": True, "verification_notes": "Pressure OK"}).status_code == 200
 
     db = SessionLocal()
-    assert db.query(DepartmentTask).filter_by(task_id=road_id).first().status == "READY"
+    assert db.query(DepartmentTask).filter_by(task_id=road_id).first().status == "BLOCKED"
     db.close()
 
-    assert client.patch(f"/api/officer/tasks/{road_id}", headers=do_d1a_h, json={"status": "COMPLETED", "completion_remarks": "Asphalt patched"}).status_code == 200
-    assert client.post(f"/api/officer/tasks/{road_id}/verify", headers=users["sup_d1"][1], json={"verified": True, "verification_notes": "Smooth surface"}).status_code == 200
     assert client.patch(f"/api/officer/tasks/{elec_id}", headers=do_d5_h, json={"status": "COMPLETED", "completion_remarks": "Lamp restored"}).status_code == 200
-    # Verify elec via senior officer
     assert client.post(f"/api/officer/tasks/{elec_id}/verify", headers=so_h, json={"verified": True, "verification_notes": "Light working"}).status_code == 200
+
+    db = SessionLocal()
+    rtk = db.query(DepartmentTask).filter_by(task_id=road_id).first()
+    assert rtk.status == "READY"
+    road_assignee_id = rtk.assigned_officer_id
+    db.close()
+
+    # Complete & verify Road via its assigned duty officer -> Parent eligible for closure
+    road_hdr = do_d1a_h if (road_assignee_id is None or road_assignee_id == users["do_d1a"][0].id) else users["do_d1b"][1]
+    assert client.patch(f"/api/officer/tasks/{road_id}", headers=road_hdr, json={"status": "COMPLETED", "completion_remarks": "Asphalt patched"}).status_code == 200
+    assert client.post(f"/api/officer/tasks/{road_id}/verify", headers=users["sup_d1"][1], json={"verified": True, "verification_notes": "Smooth surface"}).status_code == 200
 
     assert client.patch(f"/api/officer/tickets/{mgid}", headers=so_h, json={"status": "RESOLVED", "resolution_notes": "All 3 tasks completed & verified"}).status_code == 200
 
@@ -848,6 +856,7 @@ def test_cross_extension_integration_e1_to_e5(monkeypatch, tmp_path):
     assert dr.status_code in (200, 201)
     assert client.post("/api/admin/policy-versions/live-patch", headers=pa_h, json={
         "category_id": "C001", "taluka": "Nanded", "sla_days": 3,
+        "reason": "Cross-extension E1 live patch test",
         "add_required_fields": [{"field_id": "landmark_ref", "prompt": "Nearest landmark", "kind": "text", "rule": ""}],
     }).status_code == 200
     # Draft isolation between c1 and c2

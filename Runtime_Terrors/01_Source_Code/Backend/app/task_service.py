@@ -203,58 +203,414 @@ def add_dependency(
     return edge
 
 
+def _assign_and_notify_task_officer(
+    db: Session,
+    task: DepartmentTask,
+    taluka: Optional[str],
+    now: datetime,
+    reason: str,
+    event_type: str = "TASK_AUTO_ASSIGNED",
+) -> Optional[User]:
+    """Assign least-loaded eligible Duty Officer to an actionable task and notify exactly once.
+
+    If no officer is available for this department, mark ONLY this task pending_assignment
+    and notify the Global Supervisor (never blocking other parallel tasks).
+    """
+    from app.routing_service import pick_global_supervisor, pick_least_loaded_duty_officer, record_assignment_history
+
+    matched_officer = pick_least_loaded_duty_officer(db, task.department_id, taluka)
+    if matched_officer is not None:
+        task.assigned_officer_id = matched_officer.id
+        task.assigned_officer_name = matched_officer.name or matched_officer.email or f"user-{matched_officer.id}"
+        task.assigned_at = task.assigned_at or now
+        task.pending_assignment = False
+        if task.assignment_notified_at is None:
+            task.assignment_notified_at = now
+            create_notification(
+                db=db,
+                user_id=matched_officer.id,
+                grievance_id=task.grievance_id,
+                notif_type="TASK_ASSIGNED",
+                title=f"New Task Assigned: {task.task_id} ({task.department_id})",
+                message=f"{task.title} — {reason}",
+            )
+        record_assignment_history(
+            db,
+            grievance_id=task.grievance_id,
+            task_id=task.task_id,
+            event_type=event_type,
+            to_department_id=task.department_id,
+            to_user_id=matched_officer.id,
+            to_label=task.assigned_officer_name,
+            actor_role="ROUTING_ENGINE",
+            actor_label="ROUTING_ENGINE",
+            reason=reason,
+            now=now,
+        )
+        return matched_officer
+
+    # No active duty officer in this department -> route ONLY this task to Global Supervisor.
+    task.assigned_officer_id = None
+    task.assigned_officer_name = "Pending Global Supervisor Assignment"
+    task.pending_assignment = True
+    gs = pick_global_supervisor(db)
+    if gs is not None and task.assignment_notified_at is None:
+        task.assignment_notified_at = now
+        create_notification(
+            db=db,
+            user_id=gs.id,
+            grievance_id=task.grievance_id,
+            notif_type="TASK_NO_OFFICER",
+            title=f"Manual Task Assignment Needed: {task.task_id}",
+            message=f"No active Duty Officer in {task.department_name} ({task.department_id}) for '{task.title}'.",
+        )
+    record_assignment_history(
+        db,
+        grievance_id=task.grievance_id,
+        task_id=task.task_id,
+        event_type="TASK_PENDING_NO_OFFICER",
+        to_department_id=task.department_id,
+        to_user_id=(gs.id if gs else None),
+        to_label=(gs.name if gs else "Pending Global Supervisor"),
+        actor_role="ROUTING_ENGINE",
+        actor_label="ROUTING_ENGINE",
+        reason=f"No active Duty Officer in {task.department_id}; routed task {task.task_id} to Global Supervisor.",
+        now=now,
+    )
+    return None
+
+
+def _try_unlock_single_task(
+    db: Session,
+    child: DepartmentTask,
+    trigger_label: str,
+    actor_id: Optional[int],
+    actor_name: str,
+    now: datetime,
+) -> bool:
+    """Unlock one BLOCKED/PENDING task iff ALL prereqs are COMPLETED+VERIFIED AND readiness is satisfied."""
+    if child.status not in ("BLOCKED", "PENDING"):
+        return False
+    remaining = get_incomplete_prerequisites(db, child.task_id)
+    if remaining:
+        return False
+
+    # Readiness gate: keep BLOCKED until mandatory physical condition (e.g. 'Road is dry and safe') is confirmed.
+    if child.readiness_condition and not bool(child.readiness_confirmed):
+        already_logged = (
+            db.query(TaskStatusHistory.id)
+            .filter(
+                TaskStatusHistory.task_id == child.task_id,
+                TaskStatusHistory.event_type == "READINESS_PENDING",
+            )
+            .first()
+            is not None
+        )
+        if not already_logged:
+            _record_status_change(
+                db, child, child.status, child.status, actor_id, actor_name,
+                f"All prerequisite tasks verified ({trigger_label}); waiting for readiness confirmation: {child.readiness_condition}.",
+                event_type="READINESS_PENDING",
+            )
+            try:
+                from app.routing_service import pick_global_supervisor
+                gs = pick_global_supervisor(db)
+                if gs is not None:
+                    create_notification(
+                        db=db,
+                        user_id=gs.id,
+                        grievance_id=child.grievance_id,
+                        notif_type="READINESS_CONFIRMATION_REQUIRED",
+                        title=f"Confirm Readiness: {child.task_id}",
+                        message=f"All prerequisites done. Confirm '{child.readiness_condition}' to unlock {child.department_name}.",
+                    )
+            except Exception:
+                pass
+        return False
+
+    # Atomic compare-and-swap guarantees exactly-once unlock under concurrent completion of T1 & T2!
+    prev = child.status
+    prior_dl = format_iso(child.deadline) if child.deadline else "unset"
+    rows = (
+        db.query(DepartmentTask)
+        .filter(
+            DepartmentTask.task_id == child.task_id,
+            DepartmentTask.status.in_(["BLOCKED", "PENDING"]),
+        )
+        .update(
+            {
+                "status": "READY",
+                "unlocked_at": now,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+    )
+    if rows != 1:
+        return False
+
+    db.expire(child)
+    child = db.query(DepartmentTask).filter(DepartmentTask.task_id == child.task_id).first()
+    if child is None:
+        return False
+
+    _record_status_change(
+        db, child, prev, "READY", actor_id, actor_name,
+        f"All prerequisites completed and verified (unlocked by {trigger_label}).",
+        event_type="TASK_UNLOCKED",
+    )
+    if child.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=child.grievance_id,
+            action_type="TASK_UNLOCKED",
+            confidence=1.0,
+            reasoning=f"Task {child.task_id} automatically unlocked (BLOCKED -> READY) after {trigger_label}.",
+            actor="AI_SYSTEM",
+        )
+    if child.relative_deadline_hours:
+        child.deadline = now + timedelta(hours=int(child.relative_deadline_hours))
+        _record_status_change(
+            db, child, "READY", "READY", actor_id, actor_name,
+            f"Relative SLA deadline recalculated ({child.relative_deadline_hours}h from unlock; prior={prior_dl}, new={format_iso(child.deadline)}).",
+            event_type="DEADLINE_RECALCULATED",
+        )
+        if child.data_scope == "PRODUCTION":
+            log_ai_action(
+                db=db,
+                grievance_id=child.grievance_id,
+                action_type="TASK_DEADLINE_RECALCULATED",
+                confidence=1.0,
+                reasoning=f"Task {child.task_id} relative deadline set to {child.relative_deadline_hours}h from unlock ({format_iso(child.deadline)}; prior={prior_dl}).",
+                actor="AI_SYSTEM",
+            )
+
+    # Auto-assign eligible Duty Officer ONLY now that the task is unlocked (if not already assigned).
+    if child.assigned_officer_id is None and child.data_scope == "PRODUCTION":
+        ticket = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == child.grievance_id).first()
+        taluka = ticket.taluka if ticket else None
+        _assign_and_notify_task_officer(
+            db, child, taluka, now,
+            f"Unlocked after {trigger_label}; ready for {child.department_name} action.",
+            event_type="TASK_UNLOCKED_ASSIGNED",
+        )
+    elif child.assigned_officer_id is not None and child.assignment_notified_at is None:
+        child.assignment_notified_at = now
+        create_notification(
+            db=db,
+            user_id=child.assigned_officer_id,
+            grievance_id=child.grievance_id,
+            notif_type="TASK_UNLOCKED",
+            title=f"Task Unlocked: {child.task_id}",
+            message=f"{child.title} is now READY (unlocked by {trigger_label}).",
+        )
+    return True
+
+
 def unlock_dependent_tasks(
     db: Session,
     completed_task_id: str,
     actor_id: Optional[int],
     actor_name: str,
 ) -> List[str]:
-    """Check all child tasks depending on `completed_task_id`; mark READY if all prerequisites are COMPLETED and VERIFIED."""
+    """Check all child tasks depending on `completed_task_id`; unlock atomically when ALL prereqs & readiness pass."""
     child_edges = db.query(TaskDependency).filter(TaskDependency.depends_on_task_id == completed_task_id).all()
     unlocked: List[str] = []
     now = utcnow()
     for edge in child_edges:
         child = db.query(DepartmentTask).filter(DepartmentTask.task_id == edge.task_id).first()
-        if not child or child.status not in ("BLOCKED", "PENDING"):
+        if not child:
             continue
-        remaining = get_incomplete_prerequisites(db, child.task_id)
-        if not remaining:
-            prev = child.status
-            prior_dl = format_iso(child.deadline) if child.deadline else "unset"
-            child.status = "READY"
-            child.updated_at = now
-            _record_status_change(
-                db, child, prev, "READY", actor_id, actor_name,
-                f"All prerequisites completed and verified (unlocked by {completed_task_id}).",
-                event_type="TASK_UNLOCKED",
-            )
-            if child.data_scope == "PRODUCTION":
-                log_ai_action(
-                    db=db,
-                    grievance_id=child.grievance_id,
-                    action_type="TASK_UNLOCKED",
-                    confidence=1.0,
-                    reasoning=f"Task {child.task_id} automatically unlocked (BLOCKED -> READY) after verification of {completed_task_id}.",
-                    actor="AI_SYSTEM",
-                )
-            if child.relative_deadline_hours:
-                child.deadline = now + timedelta(hours=int(child.relative_deadline_hours))
-                _record_status_change(
-                    db, child, "READY", "READY", actor_id, actor_name,
-                    f"Relative SLA deadline recalculated ({child.relative_deadline_hours}h from verification; prior={prior_dl}, new={format_iso(child.deadline)}).",
-                    event_type="DEADLINE_RECALCULATED",
-                )
-                if child.data_scope == "PRODUCTION":
-                    log_ai_action(
-                        db=db,
-                        grievance_id=child.grievance_id,
-                        action_type="TASK_DEADLINE_RECALCULATED",
-                        confidence=1.0,
-                        reasoning=f"Task {child.task_id} relative deadline set to {child.relative_deadline_hours}h from verification ({format_iso(child.deadline)}; prior={prior_dl}).",
-                        actor="AI_SYSTEM",
-                    )
+        if _try_unlock_single_task(db, child, completed_task_id, actor_id, actor_name, now):
             unlocked.append(child.task_id)
     return unlocked
+
+
+def confirm_task_readiness(
+    db: Session,
+    task: DepartmentTask,
+    actor: User,
+    notes: str = "",
+) -> Tuple[DepartmentTask, bool]:
+    """Confirm physical readiness condition (e.g. 'Road is dry and safe') and unlock if all prereqs are done."""
+    if not task.readiness_condition:
+        raise ValueError(f"Task {task.task_id} does not have a pending readiness condition.")
+    if task.readiness_confirmed:
+        return task, False
+
+    now = utcnow()
+    safe_notes = mask_pii((notes or "").strip())
+    task.readiness_confirmed = True
+    task.readiness_confirmed_by_id = actor.id
+    task.readiness_confirmed_by_name = actor.name or actor.email or f"user-{actor.id}"
+    task.readiness_confirmed_at = now
+    task.updated_at = now
+    _record_status_change(
+        db, task, task.status, task.status, actor.id, task.readiness_confirmed_by_name,
+        f"Readiness condition confirmed ('{task.readiness_condition}'). {safe_notes}".strip(),
+        event_type="READINESS_CONFIRMED",
+    )
+    db.flush()
+    unlocked = _try_unlock_single_task(
+        db, task, f"readiness confirmation ({task.readiness_condition})", actor.id, task.readiness_confirmed_by_name, now
+    )
+    if task.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=task.grievance_id,
+            action_type="TASK_READINESS_CONFIRMED",
+            confidence=1.0,
+            reasoning=f"Readiness confirmed for {task.task_id} by {task.readiness_confirmed_by_name}; unlocked={unlocked}.",
+            actor="HUMAN_OFFICER",
+        )
+    db.commit()
+    db.refresh(task)
+    return task, unlocked
+
+
+def reopen_department_task(
+    db: Session,
+    task: DepartmentTask,
+    actor: User,
+    reason: str,
+) -> Dict[str, Any]:
+    """Reopen a completed task and recalculate affected dependents WITHOUT erasing prior evidence or history."""
+    safe_reason = mask_pii((reason or "").strip())
+    if len(safe_reason) < 3:
+        raise ValueError("A reopen reason (at least 3 characters) is required.")
+    now = utcnow()
+    prev_status = task.status
+    task.status = "IN_PROGRESS"
+    task.verification_status = "REJECTED"
+    task.verification_reason = f"Reopened: {safe_reason}"
+    task.needs_review = False
+    task.updated_at = now
+    _record_status_change(
+        db, task, prev_status, "IN_PROGRESS", actor.id, actor.name,
+        f"Prerequisite task reopened by {actor.name}: {safe_reason}. Prior evidence preserved.",
+        event_type="TASK_REOPENED",
+    )
+    if task.assigned_officer_id:
+        create_notification(
+            db=db,
+            user_id=task.assigned_officer_id,
+            grievance_id=task.grievance_id,
+            notif_type="TASK_REOPENED",
+            title=f"Task Reopened: {task.task_id}",
+            message=f"{task.title} was reopened: {safe_reason}",
+        )
+
+    # Recalculate direct & transitive downstream dependents (BFS).
+    reblocked: List[str] = []
+    flagged_review: List[str] = []
+    queue = [task.task_id]
+    seen = {task.task_id}
+    while queue:
+        cur_id = queue.pop(0)
+        for edge in db.query(TaskDependency).filter(TaskDependency.depends_on_task_id == cur_id).all():
+            dep = db.query(DepartmentTask).filter(DepartmentTask.task_id == edge.task_id).first()
+            if not dep or dep.task_id in seen:
+                continue
+            seen.add(dep.task_id)
+            if dep.status in ("READY", "PENDING"):
+                old_s = dep.status
+                dep.status = "BLOCKED"
+                dep.updated_at = now
+                reblocked.append(dep.task_id)
+                _record_status_change(
+                    db, dep, old_s, "BLOCKED", actor.id, actor.name,
+                    f"Re-blocked because prerequisite {task.task_id} was reopened.",
+                    event_type="DEPENDENCY_REBLOCKED",
+                )
+                if dep.assigned_officer_id:
+                    create_notification(
+                        db=db,
+                        user_id=dep.assigned_officer_id,
+                        grievance_id=dep.grievance_id,
+                        notif_type="TASK_REBLOCKED",
+                        title=f"Task Blocked: {dep.task_id}",
+                        message=f"Paused because prerequisite {task.task_id} was reopened.",
+                    )
+            elif dep.status in ("IN_PROGRESS", "PENDING_VERIFICATION", "COMPLETED"):
+                # Preserve existing work & evidence; flag for supervisor/officer review!
+                dep.needs_review = True
+                dep.updated_at = now
+                flagged_review.append(dep.task_id)
+                _record_status_change(
+                    db, dep, dep.status, dep.status, actor.id, actor.name,
+                    f"Flagged for review because prerequisite {task.task_id} was reopened. Existing work/evidence preserved.",
+                    event_type="DEPENDENT_FLAGGED_FOR_REVIEW",
+                )
+                if dep.assigned_officer_id:
+                    create_notification(
+                        db=db,
+                        user_id=dep.assigned_officer_id,
+                        grievance_id=dep.grievance_id,
+                        notif_type="TASK_NEEDS_REVIEW",
+                        title=f"Review Required: {dep.task_id}",
+                        message=f"Prerequisite {task.task_id} was reopened; review your work on {dep.task_id}.",
+                    )
+            queue.append(dep.task_id)
+
+    parent = db.query(GrievanceTicket).filter(GrievanceTicket.grievance_id == task.grievance_id).first()
+    if parent and parent.status in ("RESOLVED", "CLOSED", "OPEN"):
+        parent.status = "IN_PROGRESS"
+        parent.resolved_at = None
+        parent.updated_at = now
+        parent.rev = int(parent.rev or 1) + 1
+
+    if task.data_scope == "PRODUCTION":
+        log_ai_action(
+            db=db,
+            grievance_id=task.grievance_id,
+            action_type="TASK_REOPENED_CASCADE",
+            confidence=1.0,
+            reasoning=f"Task {task.task_id} reopened by {actor.name}. Re-blocked={reblocked}, flagged_review={flagged_review}.",
+            actor="HUMAN_OFFICER",
+        )
+    db.commit()
+    db.refresh(task)
+    return {
+        "task": serialize_task(db, task),
+        "reblocked_tasks": reblocked,
+        "flagged_for_review_tasks": flagged_review,
+    }
+
+
+def compute_grievance_task_progress(db: Session, grievance_id: str) -> Dict[str, Any]:
+    """Compute exact mandatory child-task completion progress for a parent grievance."""
+    tasks = (
+        db.query(DepartmentTask)
+        .filter(DepartmentTask.grievance_id == grievance_id)
+        .all()
+    )
+    if not tasks:
+        return {
+            "is_multi_department": False,
+            "total_tasks": 0,
+            "total_mandatory_tasks": 0,
+            "completed_mandatory_tasks": 0,
+            "progress_percent": 0,
+            "all_mandatory_completed": True,
+            "any_needs_review": False,
+            "eligible_for_closure": True,
+        }
+    mandatory = [t for t in tasks if t.is_mandatory]
+    total_m = len(mandatory)
+    done_m = sum(1 for t in mandatory if is_task_verified_complete(t))
+    any_review = any(bool(t.needs_review) for t in mandatory)
+    pct = int(round((done_m / total_m) * 100)) if total_m > 0 else 100
+    all_done = total_m == done_m
+    return {
+        "is_multi_department": len(tasks) >= 2,
+        "total_tasks": len(tasks),
+        "total_mandatory_tasks": total_m,
+        "completed_mandatory_tasks": done_m,
+        "progress_percent": pct,
+        "all_mandatory_completed": all_done,
+        "any_needs_review": any_review,
+        "eligible_for_closure": all_done and not any_review,
+    }
 
 
 def get_incomplete_mandatory_tasks(db: Session, grievance_id: str) -> List[DepartmentTask]:
@@ -757,7 +1113,14 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         overdue = dl_cmp < now_cmp
     rem_sec, rem_label = _remaining_info(dl, task.relative_deadline_hours, task.status, now)
 
+    if child_blockers := get_incomplete_prerequisites(db, task.task_id):
+        pass
     is_loop = bool(task.loop_flagged or task.status == "ESCALATED")
+    from app.database import Attachment, EvidenceSubmission
+    ev_cnt = (
+        db.query(EvidenceSubmission.evidence_id).filter(EvidenceSubmission.task_id == task.task_id).count()
+        + db.query(Attachment.attachment_id).filter(Attachment.task_id == task.task_id).count()
+    )
     return {
         "task_id": task.task_id,
         "grievance_id": task.grievance_id,
@@ -790,6 +1153,15 @@ def serialize_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         "overdue": overdue,
         "completed_at": format_iso(task.completed_at),
         "completion_remarks": task.completion_remarks or "",
+        "readiness_condition": task.readiness_condition,
+        "readiness_confirmed": bool(task.readiness_confirmed),
+        "readiness_confirmed_by_name": task.readiness_confirmed_by_name,
+        "readiness_confirmed_at": format_iso(task.readiness_confirmed_at),
+        "needs_review": bool(task.needs_review),
+        "pending_assignment": bool(task.pending_assignment),
+        "assigned_at": format_iso(task.assigned_at),
+        "unlocked_at": format_iso(task.unlocked_at),
+        "evidence_count": ev_cnt,
         "dependencies": prereqs,
         "blocked_by": blockers,
         "transfer_count": len(transfers),
@@ -808,8 +1180,11 @@ def serialize_citizen_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
     elif full["verification_status"] == "REJECTED":
         progress = "Verification returned for rework by department."
     elif full["status"] == "BLOCKED":
-        wait_names = ", ".join(b["department_name"] for b in full["blocked_by"]) or "prerequisite task"
-        progress = f"Waiting for {wait_names} completion and verification before starting."
+        wait_parts = [f"{b['department_name']} ({b['status']})" for b in full["blocked_by"]]
+        if full.get("readiness_condition") and not full.get("readiness_confirmed"):
+            wait_parts.append(f"readiness: {full['readiness_condition']}")
+        wait_names = ", ".join(wait_parts) or "prerequisite task"
+        progress = f"Waiting for {wait_names} before starting."
     elif full["loop_status"] == "HANDOFF_LOOP_DETECTED":
         progress = "Escalated to Senior Officer for department coordination review."
     elif full["status"] == "IN_PROGRESS":
@@ -834,6 +1209,10 @@ def serialize_citizen_task(db: Session, task: DepartmentTask) -> Dict[str, Any]:
         "relative_deadline_hours": full["relative_deadline_hours"],
         "remaining_time_label": full["remaining_time_label"],
         "completed_at": full["completed_at"],
+        "readiness_condition": full.get("readiness_condition"),
+        "readiness_confirmed": bool(full.get("readiness_confirmed")),
+        "needs_review": bool(full.get("needs_review")),
+        "evidence_count": full.get("evidence_count", 0),
         "dependencies": [{"task_id": d["task_id"], "title": d["title"], "department_name": d["department_name"], "status": d["status"], "verification_status": d["verification_status"]} for d in full["dependencies"]],
         "blocked_by": [{"task_id": b["task_id"], "department_name": b["department_name"], "status": b["status"], "verification_status": b["verification_status"]} for b in full["blocked_by"]],
         "progress": progress,
@@ -1166,10 +1545,130 @@ _MULTI_DEPT_SPECS = [
 ]
 
 
+_READINESS_DRY_RE = re.compile(
+    r"\b(once\s+dry|when\s+dry|after\s+(?:it\s+)?dri(?:es|ed|ying)|dry\s+and\s+safe|once\s+(?:the\s+)?(?:road|surface|area)\s+is\s+dry|after\s+drying)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_readiness_condition(text: str, has_road: bool = False) -> Optional[str]:
+    if not text:
+        return None
+    if _READINESS_DRY_RE.search(text):
+        return "Road is dry and safe" if has_road else "Site is dry and safe"
+    return None
+
+
+def validate_ai_task_plan(
+    db: Session,
+    raw_tasks: Optional[List[Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Deterministically validate AI-returned task graphs (departments, refs, self-loops, cycles)."""
+    if not raw_tasks or not isinstance(raw_tasks, list):
+        return [], []
+    errors: List[str] = []
+    valid_depts = {
+        (r.department_id or "").strip().upper()
+        for r in db.query(DepartmentDirectory.department_id).all()
+        if r.department_id
+    }
+    valid_depts |= {"D001", "D002", "D003", "D004", "D005", "D021", "D022", "D023", "D026"}
+
+    name_to_id = {
+        "water": "D002", "water supply": "D002", "water supply department": "D002", "water operations": "D002",
+        "electricity": "D005", "electric": "D005", "electricity distribution department": "D005", "power": "D005",
+        "road": "D001", "roads": "D001", "pwd": "D001", "public works": "D001", "public works department": "D001", "road maintenance": "D001",
+        "drainage": "D003", "sanitation": "D003", "sanitation department": "D003",
+        "health": "D004", "public health": "D004",
+    }
+
+    normalized: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_tasks, start=1):
+        if not isinstance(item, dict):
+            errors.append(f"Task #{idx} is not an object.")
+            continue
+        tid = str(item.get("task_id") or f"T{idx}").strip().upper()
+        if tid in seen_ids:
+            errors.append(f"Duplicate local task_id '{tid}'.")
+            continue
+        seen_ids.add(tid)
+
+        raw_did = str(item.get("department_id") or "").strip().upper()
+        raw_dname = str(item.get("department") or "").strip().lower()
+        did = raw_did if raw_did in valid_depts else name_to_id.get(raw_dname, "")
+        if not did or did not in valid_depts:
+            errors.append(f"Task '{tid}' references invalid department '{raw_did or raw_dname}'.")
+            continue
+
+        deps_raw = item.get("depends_on") or []
+        if not isinstance(deps_raw, list):
+            errors.append(f"Task '{tid}' has non-list depends_on.")
+            continue
+        deps = [str(d).strip().upper() for d in deps_raw if str(d).strip()]
+        if tid in deps:
+            errors.append(f"Self-dependency detected on task '{tid}'.")
+            continue
+
+        pri = str(item.get("priority") or "HIGH").strip().upper()
+        if pri not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+            pri = "HIGH"
+
+        hours_raw = item.get("deadline_hours")
+        try:
+            hours = max(1, min(720, int(hours_raw))) if hours_raw else (72 if did in ("D001", "D021") else 24)
+        except (TypeError, ValueError):
+            hours = 72 if did in ("D001", "D021") else 24
+
+        rc = str(item.get("readiness_condition") or "").strip() or None
+        normalized.append({
+            "local_id": tid,
+            "department_id": did,
+            "title": mask_pii(str(item.get("title") or item.get("description") or f"Department task {did}").strip())[:255],
+            "description": mask_pii(str(item.get("description") or item.get("title") or "").strip())[:2000],
+            "priority": pri,
+            "hours": hours,
+            "depends_on": deps,
+            "readiness_condition": rc,
+        })
+
+    if errors:
+        return [], errors
+
+    by_id = {n["local_id"]: n for n in normalized}
+    for n in normalized:
+        for dep in n["depends_on"]:
+            if dep not in by_id:
+                errors.append(f"Task '{n['local_id']}' depends on unknown task '{dep}'.")
+    if errors:
+        return [], errors
+
+    # DFS 3-color cycle detection
+    color: Dict[str, int] = {k: 0 for k in by_id}
+
+    def _has_cycle(node_id: str) -> bool:
+        color[node_id] = 1
+        for dep in by_id[node_id]["depends_on"]:
+            if color[dep] == 1:
+                return True
+            if color[dep] == 0 and _has_cycle(dep):
+                return True
+        color[node_id] = 2
+        return False
+
+    for nid in by_id:
+        if color[nid] == 0 and _has_cycle(nid):
+            errors.append(f"Circular dependency detected involving task '{nid}'.")
+            return [], errors
+
+    return normalized, []
+
+
 def detect_multi_departments(text: str, primary_department_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Detect distinct civic departments mentioned in a complaint (typo-tolerant, multilingual).
 
     Strips 'street lamp' / 'street light' phrases so they never falsely match Road.
+    Computes AND dependencies (`depends_on_groups`) and physical `readiness_condition`.
     Returns specs in execution order; returns [] if fewer than 2 distinct departments match.
     """
     cleaned = (text or "").lower()
@@ -1188,84 +1687,152 @@ def detect_multi_departments(text: str, primary_department_id: Optional[str] = N
                 continue
             seen_groups.add(spec["group"])
             dept_id = prim if (prim and prim in spec["aliases"]) else spec["default_dept"]
-            matched.append({**spec, "department_id": dept_id})
+            matched.append({**spec, "department_id": dept_id, "depends_on_groups": [], "readiness_condition": None})
 
-    return matched if len(matched) >= 2 else []
+    if len(matched) < 2:
+        return []
+
+    has_road = "road" in seen_groups
+    readiness = extract_readiness_condition(text, has_road=has_road)
+    for m in matched:
+        if m["group"] == "road":
+            # Road resurfacing waits for ALL upstream utility/hazard tasks (strict AND logic).
+            deps = [g for g in ("water", "electricity", "drainage") if g in seen_groups]
+            m["depends_on_groups"] = deps
+            if readiness:
+                m["readiness_condition"] = readiness
+    return matched
 
 
-def auto_create_multi_dept_tasks(db: Session, ticket: GrievanceTicket) -> List[DepartmentTask]:
+def auto_create_multi_dept_tasks(
+    db: Session,
+    ticket: GrievanceTicket,
+    ai_tasks: Optional[List[Dict[str, Any]]] = None,
+) -> List[DepartmentTask]:
     """Idempotently decompose a multi-department grievance into linked `DepartmentTask` rows.
 
-    - Water (D002/D022) and Electricity (D005) start READY in parallel.
-    - Road (D001/D021) starts BLOCKED waiting for Water (or Drainage if no Water task exists).
-    - Does nothing for single-department complaints or if tasks already exist for this grievance.
+    - Independent tasks (e.g., Water & Electricity) start READY in parallel, auto-assign immediately,
+      and notify their respective Duty Officers right away.
+    - Dependent tasks (e.g., Road) start BLOCKED with ALL prerequisite edges (`T1` AND `T2`) and
+      any `readiness_condition`, WITHOUT pre-assigning an officer until unlocked.
+    - If one department lacks an active Duty Officer, only THAT task goes to Global Supervisor;
+      other parallel tasks continue normally.
     """
     existing = (
         db.query(DepartmentTask)
         .filter(DepartmentTask.grievance_id == ticket.grievance_id)
-        .order_by(DepartmentTask.created_at.asc())
+        .order_by(DepartmentTask.created_at.asc(), DepartmentTask.task_id.asc())
         .all()
     )
     if existing:
         return existing
 
-    combined_text = f"{ticket.raw_text or ''} {ticket.ai_summary or ''}"
-    specs = detect_multi_departments(combined_text, ticket.department_id)
-    if len(specs) < 2:
-        return []
+    # Prefer deterministically-validated AI task plan when valid & multi-dept; else rule fallback.
+    validated_ai, ai_errors = validate_ai_task_plan(db, ai_tasks)
+    if ai_errors:
+        logger.warning("Rejected invalid AI task plan for %s: %s", ticket.grievance_id, ai_errors)
 
     now = utcnow()
-    created_by_group: Dict[str, DepartmentTask] = {}
     created_tasks: List[DepartmentTask] = []
+    local_to_task: Dict[str, DepartmentTask] = {}
+    planned_edges: List[Tuple[DepartmentTask, str]] = []
 
-    for idx, spec in enumerate(specs, start=1):
-        did, dname = resolve_department(db, spec["department_id"])
-        tid = f"{ticket.grievance_id}-T{idx}"
-        assigned_uid = None
-        assigned_label = f"{dname} Duty Queue"
-        try:
-            from app.routing_service import pick_least_loaded_duty_officer
-            matched_officer = pick_least_loaded_duty_officer(db, did, ticket.taluka)
-            if matched_officer is not None:
-                assigned_uid = matched_officer.id
-                assigned_label = matched_officer.name or matched_officer.email or f"user-{matched_officer.id}"
-        except Exception:
-            pass
-        task = DepartmentTask(
-            task_id=tid,
-            grievance_id=ticket.grievance_id,
-            data_scope="PRODUCTION",
-            title=spec["title"],
-            description=spec["description"],
-            department_id=did,
-            department_name=dname,
-            assigned_officer_id=assigned_uid,
-            assigned_officer_name=assigned_label,
-            priority=spec["priority"],
-            is_mandatory=True,
-            status="READY",
-            deadline=now + timedelta(hours=spec["hours"]),
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(task)
-        created_by_group[spec["group"]] = task
-        created_tasks.append(task)
+    if len(validated_ai) >= 2:
+        for idx, spec in enumerate(validated_ai, start=1):
+            did, dname = resolve_department(db, spec["department_id"])
+            tid = f"{ticket.grievance_id}-{spec['local_id']}"
+            has_deps = bool(spec["depends_on"])
+            task = DepartmentTask(
+                task_id=tid,
+                grievance_id=ticket.grievance_id,
+                data_scope="PRODUCTION",
+                title=spec["title"],
+                description=spec["description"],
+                department_id=did,
+                department_name=dname,
+                assigned_officer_id=None,
+                assigned_officer_name="Pending prerequisites" if has_deps else "Pending assignment",
+                priority=spec["priority"],
+                is_mandatory=True,
+                status="READY",
+                deadline=(None if has_deps else (now + timedelta(hours=spec["hours"]))),
+                relative_deadline_hours=spec["hours"],
+                readiness_condition=spec.get("readiness_condition"),
+                readiness_confirmed=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(task)
+            local_to_task[spec["local_id"]] = task
+            created_tasks.append(task)
+            for dep_local in spec["depends_on"]:
+                planned_edges.append((task, dep_local))
+    else:
+        combined_text = f"{ticket.raw_text or ''} {ticket.ai_summary or ''}"
+        specs = detect_multi_departments(combined_text, ticket.department_id)
+        if len(specs) < 2:
+            return []
+        group_to_local: Dict[str, str] = {}
+        for idx, spec in enumerate(specs, start=1):
+            local_id = f"T{idx}"
+            group_to_local[spec["group"]] = local_id
+            did, dname = resolve_department(db, spec["department_id"])
+            tid = f"{ticket.grievance_id}-{local_id}"
+            has_deps = bool(spec.get("depends_on_groups"))
+            task = DepartmentTask(
+                task_id=tid,
+                grievance_id=ticket.grievance_id,
+                data_scope="PRODUCTION",
+                title=spec["title"],
+                description=spec["description"],
+                department_id=did,
+                department_name=dname,
+                assigned_officer_id=None,
+                assigned_officer_name="Pending prerequisites" if has_deps else "Pending assignment",
+                priority=spec["priority"],
+                is_mandatory=True,
+                status="READY",
+                deadline=(None if has_deps else (now + timedelta(hours=spec["hours"]))),
+                relative_deadline_hours=spec["hours"],
+                readiness_condition=spec.get("readiness_condition"),
+                readiness_confirmed=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(task)
+            local_to_task[local_id] = task
+            created_tasks.append(task)
+        for spec in specs:
+            child_task = local_to_task[group_to_local[spec["group"]]]
+            for dep_grp in spec.get("depends_on_groups") or []:
+                if dep_grp in group_to_local:
+                    planned_edges.append((child_task, group_to_local[dep_grp]))
 
     db.flush()
 
-    # Wire dependency DAG: Road waits for Water (or Drainage when Water is absent).
-    road_task = created_by_group.get("road")
-    blocker_task = created_by_group.get("water") or created_by_group.get("drainage")
-    if road_task and blocker_task:
-        add_dependency(db, road_task, blocker_task.task_id, None, "AI_SYSTEM")
+    # Wire ALL AND dependency edges (runs DFS cycle guard inside add_dependency).
+    for child_task, dep_local in planned_edges:
+        prereq_task = local_to_task.get(dep_local)
+        if prereq_task:
+            add_dependency(db, child_task, prereq_task.task_id, None, "AI_SYSTEM")
 
+    # Assign & notify ONLY actionable READY tasks immediately; keep BLOCKED tasks unassigned until unlocked!
     for t in created_tasks:
         if t.status == "READY":
             _record_status_change(
                 db, t, None, "READY", None, "AI_SYSTEM",
                 "Auto-created from multi-department grievance; ready to start in parallel.",
+                event_type="TASK_CREATED",
             )
+            _assign_and_notify_task_officer(
+                db, t, ticket.taluka, now,
+                f"Auto-assigned parallel task for {t.department_name}.",
+                event_type="TASK_AUTO_ASSIGNED",
+            )
+
+    if ticket.status == "OPEN":
+        ticket.status = "IN_PROGRESS"
+        ticket.updated_at = now
 
     dept_summary = ", ".join(
         f"{t.task_id} ({t.department_id}: {t.status})" for t in created_tasks

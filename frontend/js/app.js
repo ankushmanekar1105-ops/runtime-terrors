@@ -77,9 +77,9 @@ function recorder(box, onResult) {
 /* Home: sign in first */
 function home(role = "CITIZEN", signup = false) {
   const officer = role === "OFFICER";
-    const rs = [["reduce", "Reduce", "Buy and use only what you need, so less becomes waste."],
-    ["reuse", "Reuse", "Repair, share and use things again before throwing them away."],
-    ["recycle", "Recycle", "Keep wet and dry waste apart so it can be processed."]];
+  const rs = [["reduce", "Reduce", "Buy and use only what you need, so less becomes waste."],
+  ["reuse", "Reuse", "Repair, share and use things again before throwing them away."],
+  ["recycle", "Recycle", "Keep wet and dry waste apart so it can be processed."]];
   app.innerHTML = `<div class="split split-home"><section><h1>Your complaint should not have to wait in a queue.</h1>
       <p class="lead">Type or speak your problem. AI agents sort it, send it to the right department and set a deadline. Officers stay in charge of decisions.</p>
       <ol class="route">
@@ -113,12 +113,12 @@ function home(role = "CITIZEN", signup = false) {
     ${signup ? `<label>Full name<input name="name" required autocomplete="name"></label>
       <label>Taluka<input name="taluka" value="Nanded" required></label>` : ""}
       ${officer
-        ? `<label>Officer post / role<select name="officer_role" id="officerRole" required>${buildOfficerRoleOptionsHtml()}</select></label>
+      ? `<label>Officer post / role<select name="officer_role" id="officerRole" required>${buildOfficerRoleOptionsHtml()}</select></label>
            <label id="officerDepartmentWrap" hidden>Associated department / post<select name="officer_department" id="officerDepartment">${buildDepartmentPostOptionsHtml()}</select></label>
            <label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
            <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>
            <label id="officerMfaWrap">MFA Code (6-digit, if enabled)<input name="totp_code" id="officerTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
-        : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
+      : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
     </form>
@@ -744,16 +744,20 @@ function fileView() {
     const plannedTasksHtml = plannedTasks.length >= 2
       ? `<h3>Linked departments (${plannedTasks.length} tasks)</h3>
          <div class="hs-cards" style="margin-bottom:.9rem">${plannedTasks.map(pt => {
-           const cls = pt.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : "badge-info";
-           return `<div class="ev-card" style="padding:.65rem .85rem">
+        const cls = pt.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : "badge-info";
+        const depNames = Array.isArray(pt.blocked_by_departments) && pt.blocked_by_departments.length
+          ? pt.blocked_by_departments.join(" AND ")
+          : (pt.blocked_by_department || "");
+        return `<div class="ev-card" style="padding:.65rem .85rem">
              <div class="row" style="justify-content:space-between;align-items:baseline">
-               <strong>${esc(pt.department_name)} (${esc(pt.department_id)})</strong>
+               <strong>${esc(pt.task_id ? `${pt.task_id}: ` : "")}${esc(pt.department_name)} (${esc(pt.department_id)})</strong>
                <span class="ev-badge ${cls}">${label(pt.status)}</span>
              </div>
              <div class="muted" style="font-size:.84rem;margin-top:.15rem">${esc(pt.title)}</div>
-             ${pt.blocked_by_department ? `<div class="tk-block" style="margin-top:.25rem">Waits for ${esc(pt.blocked_by_department)} to finish first</div>` : `<div class="muted" style="font-size:.78rem;margin-top:.15rem">Can start in parallel</div>`}
+             ${depNames ? `<div class="tk-block" style="margin-top:.25rem">Waits for ${esc(depNames)} to finish first</div>` : `<div class="muted" style="font-size:.78rem;margin-top:.15rem">Can start in parallel</div>`}
+             ${pt.readiness_condition ? `<div class="muted" style="font-size:.78rem;margin-top:.15rem">Readiness condition: <b>${esc(pt.readiness_condition)}</b></div>` : ""}
            </div>`;
-         }).join("")}</div>`
+      }).join("")}</div>`
       : "";
 
     const pendingPhoto = selectedAttachmentFile || attachInput?.files?.[0] || (draftAttachmentMeta?.data_url ? draftAttachmentMeta : null);
@@ -782,7 +786,7 @@ function fileView() {
       ${!showTxPreview ? `<h3>Text with personal details masked</h3><div class="box">${esc(d.masked_text)}</div>` : ""}
       <button id="send">Submit complaint</button>`;
     $("#send").onclick = e => busy(e.target, async () => {
-      const { duplicate_count, similar_cases, planned_tasks, policy_version, ...fields } = d;
+      const { duplicate_count, similar_cases, planned_tasks, policy_version, is_multi_department, ...fields } = d;
       const submitBody = {
         ...fields,
         category_id: effectiveCategoryId,
@@ -794,7 +798,8 @@ function fileView() {
         draft_id: currentDraftId || undefined,
         confidence: typeof d.confidence === "number" ? d.confidence : undefined,
         draft_source: d.draft_source || undefined,
-        secondary_category_id: d.secondary_category_id || undefined
+        secondary_category_id: d.secondary_category_id || undefined,
+        ai_planned_tasks: Array.isArray(planned_tasks) && planned_tasks.length >= 2 ? planned_tasks : undefined
       };
       try {
         const r = await api.submit(submitBody, submissionIdemKey);
@@ -842,8 +847,11 @@ const row = t => {
   const reasonLine = isStaff && t.has_conflict && t.conflict_reason
     ? `<span class="muted" style="font-size:.82rem;color:#8a2c24"><b>Reason:</b> ${esc(t.conflict_reason)}</span>`
     : "";
+  const multiBadge = t.is_multi_department || Number(t.total_mandatory_tasks || 0) >= 2
+    ? ` <span class="pa-chip">${esc(t.completed_mandatory_tasks ?? 0)}/${esc(t.total_mandatory_tasks ?? 0)} tasks · ${esc(t.progress_percent ?? 0)}%</span>`
+    : "";
   return `<li><button class="ticket" data-id="${esc(t.grievance_id)}">
-  <strong>${esc(t.summary)}${conflictBadge}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
+  <strong>${esc(t.summary)}${conflictBadge}${multiBadge}</strong><span class="tag ${esc(t.status)}">${esc(t.citizen_display_status || label(t.status))}</span>
   <span class="muted">${esc(t.grievance_id)}, ${esc(t.department)}, ${esc(t.taluka)}. <span class="${esc(t.priority)}">${label(t.priority)} priority</span>${assignMeta}${t.awaiting_citizen_reply ? ` · <span class="MEDIUM">Response requested</span>` : ""}${t.needs_human_attention ? ` · <span class="HIGH">Needs human attention</span>` : ""}</span>
   ${reasonLine}
   ${t.others ? `<span class="same">${t.others} other report(s) of this type in your taluka</span>` : ""}
@@ -974,7 +982,7 @@ async function showDetail(t) {
     ${officer ? `<h3>Suggested procedure</h3><div class="box">${esc(t.suggested_sop || "None")}</div>
     <form id="update"><label>New status<select name="status">${["OPEN", "IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED", "CLOSED"].map(s => `<option value="${s}" ${s === t.status ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label>
     <label>Resolution notes<textarea name="resolution_notes">${esc(t.resolution_notes)}</textarea></label><button>Save update</button></form>`
-    : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
+      : done(t) ? `<form id="dispute"><label>Not solved? Tell us why<textarea name="reason" required></textarea></label><button>Reopen complaint</button></form>` : ""}
     <h3 style="margin-top:1.5rem">Department Task Coordination</h3>
     <div id="grievanceTasks"></div>
     <h3 style="margin-top:1.5rem">Follow-ups &amp; Reminders</h3>
@@ -1080,8 +1088,8 @@ async function showDetail(t) {
       if (lTasks.length) {
         ltBox.innerHTML = `<h3 style="margin-top:1.25rem">Linked Department Tasks (${lTasks.length})</h3>
           <div class="hs-cards">${lTasks.map(tk => {
-            const cls = tk.status === "COMPLETED" ? "badge-ok" : tk.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : tk.status === "ESCALATED" ? "ev-SUSPICIOUS" : "badge-info";
-            return `<div class="ev-card" style="padding:.7rem .9rem">
+          const cls = tk.status === "COMPLETED" ? "badge-ok" : tk.status === "BLOCKED" ? "ev-NEEDS_MORE_EVIDENCE" : tk.status === "ESCALATED" ? "ev-SUSPICIOUS" : "badge-info";
+          return `<div class="ev-card" style="padding:.7rem .9rem">
               <div class="row" style="justify-content:space-between;align-items:baseline">
                 <strong>${esc(tk.task_id)}: ${esc(tk.title)}</strong>
                 <span class="ev-badge ${cls}">${label(tk.status)}</span>
@@ -1089,13 +1097,32 @@ async function showDetail(t) {
               <div class="muted" style="font-size:.84rem;margin-top:.2rem">${esc(tk.department_name)} (${esc(tk.department_id)}) · Due ${date(tk.deadline)}</div>
               ${tk.blocked_by?.length ? `<div class="tk-block" style="margin-top:.3rem">Waiting on: ${tk.blocked_by.map(b => `${esc(b.task_id)} (${esc(b.department_name)})`).join(", ")}</div>` : `<div class="muted" style="font-size:.78rem;margin-top:.2rem">Ready to execute in parallel</div>`}
             </div>`;
-          }).join("")}</div>`;
+        }).join("")}</div>`;
       } else {
         ltBox.innerHTML = "";
       }
     }
     if (tasksBox && window.renderGrievanceTasks) {
       window.renderGrievanceTasks(tasksBox, d, officer, () => showDetail(t));
+    }
+    if (update && Array.isArray(d.mandatory_tasks_remaining) && d.mandatory_tasks_remaining.length > 0) {
+      const stSel = update.querySelector("select[name='status']");
+      if (stSel) {
+        stSel.querySelectorAll("option").forEach(opt => {
+          if (["RESOLVED", "CLOSED"].includes(opt.value)) {
+            opt.disabled = true;
+            opt.textContent = `${label(opt.value)} (locked: ${d.mandatory_tasks_remaining.length} task(s) remaining)`;
+          }
+        });
+      }
+      const btn = update.querySelector("button");
+      if (btn && !update.querySelector(".tk-parent-note")) {
+        const note = document.createElement("p");
+        note.className = "muted tk-parent-note";
+        note.style.cssText = "font-size:.82rem;margin:.35rem 0 0";
+        note.textContent = `Multi-department grievance: use "Complete My Task" on your department task card below. Parent grievance stays open until all ${d.total_mandatory_tasks || d.mandatory_tasks_remaining.length} mandatory tasks are completed & verified.`;
+        update.appendChild(note);
+      }
     }
     if (pvEl) pvEl.textContent = d.policy_version || "V1";
     if (escEl) escEl.textContent = `Level ${d.escalation_level ?? 0} (${d.human_intervention_required ? "HUMAN_INTERVENTION_REQUIRED" : label(d.escalation_owner_role || "DUTY_OFFICER")})${d.prior_sla_deadline ? ` · Prior deadline: ${date(d.prior_sla_deadline)}` : ""}`;
@@ -1106,19 +1133,19 @@ async function showDetail(t) {
         mfBox.innerHTML = `<form id="missingAnswersForm" class="ev-card" style="margin:.75rem 0">
           <strong>Additional Details Required (${esc(d.policy_version || "Policy")})</strong>
           ${mList.map(k => {
-            const sp = specs[k] || { prompt: k, kind: "text", rule: "" };
-            if (sp.kind === "boolean") {
-              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="boolean" required><option value="">Choose…</option><option value="true">Yes</option><option value="false">No</option></select></label>`;
-            }
-            if (sp.kind === "enum") {
-              const opts = String(sp.rule || "").split("|").filter(Boolean);
-              return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="enum" required><option value="">Choose…</option>${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>`;
-            }
-            if (sp.kind === "integer") {
-              return `<label>${esc(sp.prompt)} (${esc(sp.rule)})<input type="number" name="${esc(k)}" data-kind="integer" required></label>`;
-            }
-            return `<label>${esc(sp.prompt)}<input type="text" name="${esc(k)}" data-kind="text" required></label>`;
-          }).join("")}
+          const sp = specs[k] || { prompt: k, kind: "text", rule: "" };
+          if (sp.kind === "boolean") {
+            return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="boolean" required><option value="">Choose…</option><option value="true">Yes</option><option value="false">No</option></select></label>`;
+          }
+          if (sp.kind === "enum") {
+            const opts = String(sp.rule || "").split("|").filter(Boolean);
+            return `<label>${esc(sp.prompt)}<select name="${esc(k)}" data-kind="enum" required><option value="">Choose…</option>${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>`;
+          }
+          if (sp.kind === "integer") {
+            return `<label>${esc(sp.prompt)} (${esc(sp.rule)})<input type="number" name="${esc(k)}" data-kind="integer" required></label>`;
+          }
+          return `<label>${esc(sp.prompt)}<input type="text" name="${esc(k)}" data-kind="text" required></label>`;
+        }).join("")}
           <button type="submit">Submit missing details</button>
         </form>`;
         const mfForm = $("#missingAnswersForm", mfBox);
@@ -1364,9 +1391,9 @@ function policyAdminView() {
 
       iBox.innerHTML = `<h4>Affected Grievances (${esc(imp.total_affected)})</h4>` + (imp.cases.length
         ? wrapTable(
-            ["Case ID", "Submitted", "Department Change", "New SLA Due", "Missing Questions", "Evidence", "Audit"],
-            imp.cases.map(c => `<tr><td><code>${esc(c.grievance_id)}</code></td><td class="pa-num">${date(c.original_submitted_at)}</td><td>${c.old_department && c.old_department !== c.new_department ? `<span class="pa-old">${esc(deptName(c.old_department, dMap))}</span> <span class="pa-arrow">→</span> ` : ""}${esc(deptName(c.new_department, dMap))}</td><td class="pa-num">${date(c.new_sla_deadline)}</td><td>${fmtReq(c.missing_fields)}</td><td class="pa-num">${esc(c.evidence_count)}</td><td class="pa-num">${esc(c.audit_count)}</td></tr>`).join("")
-          )
+          ["Case ID", "Submitted", "Department Change", "New SLA Due", "Missing Questions", "Evidence", "Audit"],
+          imp.cases.map(c => `<tr><td><code>${esc(c.grievance_id)}</code></td><td class="pa-num">${date(c.original_submitted_at)}</td><td>${c.old_department && c.old_department !== c.new_department ? `<span class="pa-old">${esc(deptName(c.old_department, dMap))}</span> <span class="pa-arrow">→</span> ` : ""}${esc(deptName(c.new_department, dMap))}</td><td class="pa-num">${date(c.new_sla_deadline)}</td><td>${fmtReq(c.missing_fields)}</td><td class="pa-num">${esc(c.evidence_count)}</td><td class="pa-num">${esc(c.audit_count)}</td></tr>`).join("")
+        )
         : `<p class="pa-empty">No grievances re-evaluated on ${esc(vid)}.</p>`);
     } catch (e) {
       pBox.innerHTML = `<p class="error">${esc(e.message)}</p>`;
@@ -1412,9 +1439,9 @@ function policyAdminView() {
         const evs = se.events || [];
         secBox.innerHTML = evs.length
           ? wrapTable(
-              ["When", "Event", "Outcome", "Categories", "Case", "Reason"],
-              evs.slice(0, 20).map(e => `<tr><td class="pa-num">${date(e.created_at)}</td><td><b>${esc(e.event_type)}</b></td><td><span class="pa-chip">${esc(e.outcome)}</span></td><td>${fmtReq(e.detection_categories)}</td><td><code>${esc(e.grievance_id || "—")}</code></td><td>${esc(e.reason)}</td></tr>`).join("")
-            )
+            ["When", "Event", "Outcome", "Categories", "Case", "Reason"],
+            evs.slice(0, 20).map(e => `<tr><td class="pa-num">${date(e.created_at)}</td><td><b>${esc(e.event_type)}</b></td><td><span class="pa-chip">${esc(e.outcome)}</span></td><td>${fmtReq(e.detection_categories)}</td><td><code>${esc(e.grievance_id || "—")}</code></td><td>${esc(e.reason)}</td></tr>`).join("")
+          )
           : `<p class="pa-empty">No adversarial prompt-injection attempts recorded yet.</p>`;
       } catch (err) {
         secBox.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
@@ -1623,9 +1650,9 @@ function policyAdminView() {
       const invs = data.invitations || [];
       const officerHtml = officers.length
         ? wrapTable(
-            ["Name", "Email", "District", "MFA", "Status"],
-            officers.map(u => `<tr><td>${esc(u.name)}</td><td><code>${esc(u.email)}</code></td><td>${esc(u.district)}</td><td>${u.mfa_enabled ? `<span class="pa-chip pa-chip-add">Enabled</span>` : `<span class="pa-chip">Off</span>`}</td><td>${u.is_active ? `<span class="pa-chip pa-chip-add">Active</span>` : `<span class="pa-chip pa-chip-rem">Inactive</span>`}</td></tr>`).join("")
-          )
+          ["Name", "Email", "District", "MFA", "Status"],
+          officers.map(u => `<tr><td>${esc(u.name)}</td><td><code>${esc(u.email)}</code></td><td>${esc(u.district)}</td><td>${u.mfa_enabled ? `<span class="pa-chip pa-chip-add">Enabled</span>` : `<span class="pa-chip">Off</span>`}</td><td>${u.is_active ? `<span class="pa-chip pa-chip-add">Active</span>` : `<span class="pa-chip pa-chip-rem">Inactive</span>`}</td></tr>`).join("")
+        )
         : `<p class="pa-empty">No Senior Officer accounts created yet.</p>`;
       const statusChip = st => {
         const cls = st === "ACCEPTED" ? "pa-chip-add" : st === "PENDING" ? "pa-chip-chg" : "pa-chip-rem";
@@ -1633,9 +1660,9 @@ function policyAdminView() {
       };
       const invHtml = invs.length
         ? wrapTable(
-            ["Email", "District", "Status", "Expires", "Action"],
-            invs.map(i => `<tr><td><code>${esc(i.email)}</code></td><td>${esc(i.district)}</td><td>${statusChip(i.status)}</td><td class="pa-num">${date(i.expires_at)}</td><td>${i.status === "PENDING" ? `<button type="button" class="ghost" style="padding:.35rem .75rem;min-height:0;font-size:.82rem" data-revoke-inv="${esc(i.invitation_id)}">Revoke</button>` : `<span class="muted">—</span>`}</td></tr>`).join("")
-          )
+          ["Email", "District", "Status", "Expires", "Action"],
+          invs.map(i => `<tr><td><code>${esc(i.email)}</code></td><td>${esc(i.district)}</td><td>${statusChip(i.status)}</td><td class="pa-num">${date(i.expires_at)}</td><td>${i.status === "PENDING" ? `<button type="button" class="ghost" style="padding:.35rem .75rem;min-height:0;font-size:.82rem" data-revoke-inv="${esc(i.invitation_id)}">Revoke</button>` : `<span class="muted">—</span>`}</td></tr>`).join("")
+        )
         : `<p class="pa-empty">No Senior Officer invitations sent yet.</p>`;
       listBox.innerHTML = `<h4>Senior Officers (${officers.length})</h4>${officerHtml}<h4>Invitations (${invs.length})</h4>${invHtml}`;
       listBox.querySelectorAll("[data-revoke-inv]").forEach(btn => {
@@ -2271,29 +2298,29 @@ function render() {
     ? [["policy-admin", "Policy Versions"], ["change-password", "Change Password"]]
     : roleKey === "SENIOR_OFFICER"
       ? [
-          ["senior-overview", "Overview"],
-          ["senior-complaints", "All Complaints"],
-          ["senior-supervisors", "Manage Supervisors"],
-          ["senior-tasks", "Tasks & Loops"],
-          ["senior-hotspots", "Hotspots"],
-          ["officer-profile", "Profile"]
-        ]
+        ["senior-overview", "Overview"],
+        ["senior-complaints", "All Complaints"],
+        ["senior-supervisors", "Manage Supervisors"],
+        ["senior-tasks", "Tasks & Loops"],
+        ["senior-hotspots", "Hotspots"],
+        ["officer-profile", "Profile"]
+      ]
       : roleKey === "SUPERVISOR"
         ? [
-            ["supervisor-overview", "Overview"],
-            ["supervisor-complaints", "Complaints"],
-            ["supervisor-officers", "Manage Duty Officers"],
-            ["supervisor-tasks", "Tasks & Loops"],
-            ["supervisor-hotspots", "Hotspots"],
-            ["officer-profile", "Profile"]
-          ]
+          ["supervisor-overview", "Overview"],
+          ["supervisor-complaints", "Complaints"],
+          ["supervisor-officers", "Manage Duty Officers"],
+          ["supervisor-tasks", "Tasks & Loops"],
+          ["supervisor-hotspots", "Hotspots"],
+          ["officer-profile", "Profile"]
+        ]
         : roleKey === "DUTY_OFFICER"
           ? [
-              ["duty-overview", "Workbench"],
-              ["duty-complaints", "My Queue"],
-              ["duty-tasks", "Tasks"],
-              ["officer-profile", "Profile"]
-            ]
+            ["duty-overview", "Workbench"],
+            ["duty-complaints", "My Queue"],
+            ["duty-tasks", "Tasks"],
+            ["officer-profile", "Profile"]
+          ]
           : [["home", "Home"], ["file", "File a complaint"], ["mine", "My complaints"], ["change-password", "Change PIN"]];
   const current = page === "change-password"
     ? "change-password"

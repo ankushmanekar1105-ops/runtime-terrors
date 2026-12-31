@@ -108,11 +108,22 @@
           ${t.verified_by_name ? `<dt>Verified / Reviewed By</dt><dd>${esc(t.verified_by_name)} at ${esc(date(t.verified_at))}</dd>` : ""}
         </dl>
         ${blockers.length ? `<div class="conn-banner"><strong>BLOCKED:</strong> Waiting for ${blockers.map(b => `${esc(b.task_id)} — ${esc(b.title)} (${esc(b.department_name)}, ${label(b.status)} / ${esc(b.verification_status || "UNVERIFIED")})`).join("; ")}.</div>` : ""}
+        ${t.readiness_condition ? `<div class="conn-banner ${t.readiness_confirmed ? "ok" : ""}"><strong>Readiness Condition:</strong> ${esc(t.readiness_condition)} — <b>${t.readiness_confirmed ? `Confirmed by ${esc(t.readiness_confirmed_by_name || "officer")}` : "Pending confirmation"}</b></div>` : ""}
+        ${t.needs_review ? `<div class="conn-banner" style="border-color:var(--bad);background:#fef6f5;color:#7a1c14"><strong>Review Required:</strong> A prerequisite task was reopened. Existing work and evidence are preserved — please review before final closure.</div>` : ""}
 
-        <div class="row" style="margin:.75rem 0;flex-wrap:wrap">
-          ${t.status === "READY" && !blockers.length && !t.transfer_blocked ? `<button type="button" id="tkStart">Start task</button>` : ""}
+        <div class="row" style="margin:.75rem 0;flex-wrap:wrap;gap:.45rem">
+          ${t.status === "READY" && !blockers.length && !t.transfer_blocked ? `<button type="button" class="ghost" id="tkStart">Start task</button>` : ""}
+          ${["READY", "IN_PROGRESS"].includes(t.status) && !blockers.length && !t.transfer_blocked ? `<button type="button" id="tkCompleteMine">Complete My Task</button>` : ""}
           ${["READY", "IN_PROGRESS"].includes(t.status) && !blockers.length && !t.transfer_blocked ? `<button type="button" class="ghost" id="tkSubmitVerify">${t.verification_status === "REJECTED" ? "Resubmit for verification" : "Submit for verification"}</button>` : ""}
+          ${t.readiness_condition && !t.readiness_confirmed && !blockers.length ? `<button type="button" id="tkConfirmReady">Confirm readiness: ${esc(t.readiness_condition)}</button>` : ""}
         </div>
+        ${["READY", "IN_PROGRESS"].includes(t.status) && !blockers.length && !t.transfer_blocked ? `<p class="muted" style="font-size:.8rem;margin:-.35rem 0 .65rem">This action completes only your assigned department task. The grievance will remain open until all required tasks are completed and verified.</p>` : ""}
+
+        ${isReviewer && isVerifiedDone ? `<form id="tkReopenForm" class="ev-card" style="border-color:var(--bad)">
+          <strong>Reopen Completed Prerequisite Task (Supervisor / Senior Officer)</strong>
+          <label>Reason (min 3 chars)<input name="reason" required minlength="3" placeholder="Explain why this completed task must be reopened"></label>
+          <button type="submit" class="ghost" style="color:var(--bad)">Reopen task &amp; recalculate dependents</button>
+        </form>` : ""}
 
         ${isReviewer && !isVerifiedDone && !blockers.length && !t.transfer_blocked ? `<form id="tkVerifyForm" class="ev-card">
           <strong>Authorized Verification Review (${esc(t.verification_status || "UNVERIFIED")})</strong>
@@ -179,6 +190,30 @@
       if (startBtn) startBtn.onclick = () => busy(startBtn, async () => {
         await api.updateTask(taskId, { status: "IN_PROGRESS", meaningful_progress: true, reason: "Task accepted by department officer." });
         toast(`${taskId} accepted (IN_PROGRESS).`);
+        dialog.close();
+        if (onDone) onDone();
+      });
+
+      const compBtn = $("#tkCompleteMine", body);
+      if (compBtn) compBtn.onclick = () => busy(compBtn, async () => {
+        const res = await api.completeTask(taskId, { grievance_id: t.grievance_id, completion_remarks: ($("#tkNotesForm input[name='progress_notes']", body)?.value || "").trim() || "Department task completed; awaiting independent verification." });
+        toast(res.message || `${taskId} completed (awaiting verification).`);
+        dialog.close();
+        if (onDone) onDone();
+      });
+
+      const readyBtn = $("#tkConfirmReady", body);
+      if (readyBtn) readyBtn.onclick = () => busy(readyBtn, async () => {
+        const res = await api.confirmTaskReadiness(taskId, { notes: "Site verified dry and safe." });
+        toast(res.unlocked ? `Readiness confirmed — ${taskId} unlocked & assigned!` : `Readiness confirmed for ${taskId}.`);
+        dialog.close();
+        if (onDone) onDone();
+      });
+
+      const reopenForm = $("#tkReopenForm", body);
+      if (reopenForm) onSubmit(reopenForm, async fd => {
+        const res = await api.reopenTask(taskId, { reason: fd.reason });
+        toast(`Task ${taskId} reopened. Re-blocked: ${(res.reblocked_tasks || []).length}, flagged review: ${(res.flagged_for_review_tasks || []).length}.`);
         dialog.close();
         if (onDone) onDone();
       });
@@ -266,34 +301,117 @@
       return;
     }
     const rem = detailData.mandatory_tasks_remaining || [];
+    const totalM = Number(detailData.total_mandatory_tasks ?? tasks.filter(x => x.is_mandatory).length);
+    const doneM = Number(detailData.completed_mandatory_tasks ?? tasks.filter(x => x.is_mandatory && x.status === "COMPLETED" && x.verification_status === "VERIFIED").length);
+    const pct = Number(detailData.progress_percent ?? (totalM > 0 ? Math.round((doneM / totalM) * 100) : 100));
+    const myRole = currentRole();
+    const myDept = (typeof session !== "undefined" && session.user?.department_id) ? String(session.user.department_id).toUpperCase() : "";
+    const jwtSub = (() => {
+      try {
+        const tok = (typeof session !== "undefined" && session.user?.access_token) ? String(session.user.access_token) : "";
+        const part = tok.split(".")[1];
+        if (!part) return null;
+        const json = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
+        return json && json.sub ? Number(json.sub) : null;
+      } catch (_) { return null; }
+    })();
+    const myUid = (typeof session !== "undefined" && (session.user?.user_id || session.user?.id))
+      ? Number(session.user.user_id || session.user.id)
+      : jwtSub;
+    const isReviewerRole = ["SUPERVISOR", "SENIOR_OFFICER"].includes(myRole);
+    const deptAlias = { D001: ["D001", "D021"], D021: ["D001", "D021"], D002: ["D002", "D022"], D022: ["D002", "D022"], D003: ["D003", "D023"], D023: ["D003", "D023"], D004: ["D004", "D026"], D026: ["D004", "D026"] };
+    const myAllowedDepts = deptAlias[myDept] || (myDept ? [myDept] : []);
+
     container.innerHTML = `
+      <div class="ev-card" style="margin:.4rem 0 .7rem;padding:.7rem .9rem">
+        <div class="row" style="justify-content:space-between;align-items:baseline">
+          <strong>Overall Progress: ${esc(doneM)} of ${esc(totalM)} completed — ${esc(pct)}%</strong>
+          <span class="ev-badge ${rem.length ? "tk-badge-blue" : "tk-badge-grey"}">${rem.length ? "In Progress" : "Eligible for final resolution"}</span>
+        </div>
+        <div style="height:8px;background:#e5e7eb;border-radius:99px;overflow:hidden;margin:.45rem 0">
+          <div style="height:100%;width:${Math.max(0, Math.min(100, pct))}%;background:${rem.length ? "#1d4ed8" : "#2e7d32"};transition:width .25s"></div>
+        </div>
+        <div class="muted" style="font-size:.82rem">${rem.length
+          ? `Grievance remains open until all ${esc(totalM)} mandatory department tasks are completed and verified (${rem.length} remaining).`
+          : `All ${esc(totalM)} mandatory department tasks completed and verified — eligible for final resolution.`}</div>
+      </div>
       ${renderLegend()}
       ${renderDependencySummary(tasks)}
-      <p class="muted" style="font-size:.84rem;margin:.35rem 0">${rem.length
-        ? `Parent grievance remains <b>OPEN / IN PROGRESS</b> until all required tasks are completed and verified (${rem.length} remaining).`
-        : `<b class="LOW">All required departmental tasks completed and verified — grievance eligible for closure.</b>`}</p>
       <div class="tk-flow">
         ${tasks.map(t => {
           const vis = stateVisual(t.status, t.loop_flagged, t.verification_status);
-          const ownerDisplay = isStaffFlag ? (t.assigned_officer_name || "Unassigned") : (t.assigned_officer || t.department_name);
-          return `<article class="tk-node ${vis.node}">
+          const ownerDisplay = isStaffFlag ? (t.assigned_officer_name || (t.status === "BLOCKED" ? "Pending prerequisites" : "Unassigned")) : (t.assigned_officer || t.department_name);
+          const isMine = isStaffFlag && (
+            (myUid && Number(t.assigned_officer_id) === myUid)
+            || (!t.assigned_officer_id && myAllowedDepts.includes(String(t.department_id || "").toUpperCase()))
+          );
+          const canCompleteMine = isMine && !isReviewerRole && ["READY", "IN_PROGRESS"].includes(t.status) && !(t.blocked_by || []).length && !t.transfer_blocked;
+          const canVerify = isReviewerRole && !(t.status === "COMPLETED" && t.verification_status === "VERIFIED") && !(t.blocked_by || []).length && !t.transfer_blocked;
+          const canConfirmReady = isStaffFlag && t.readiness_condition && !t.readiness_confirmed && !(t.blocked_by || []).length;
+          const depChecklist = (t.dependencies || []).length || t.readiness_condition ? `<div style="font-size:.82rem;margin:.3rem 0">
+            <b>Waiting for / Prerequisites:</b>
+            <ul class="hs-list" style="margin:.15rem 0 0 1.1rem">
+              ${(t.dependencies || []).map(d => {
+                const ok = d.status === "COMPLETED" && d.verification_status === "VERIFIED";
+                return `<li>${esc(d.department_name)} (${esc(d.task_id)}) — <b>${ok ? "Completed & Verified" : (d.status === "COMPLETED" ? "Pending Verification" : "Pending")}</b></li>`;
+              }).join("")}
+              ${t.readiness_condition ? `<li>${esc(t.readiness_condition)} — <b>${t.readiness_confirmed ? "Confirmed" : "Pending confirmation"}</b></li>` : ""}
+            </ul>
+          </div>` : `<div style="font-size:.82rem">Dependency: Parallel / Independent</div>`;
+          return `<article class="tk-node ${vis.node}" data-task-card="${esc(t.task_id)}">
             <div class="row" style="justify-content:space-between;align-items:baseline">
               <b>${esc(t.task_id)}: ${esc(t.title)}</b>
               <div class="row">${verifyBadge(t.verification_status)}<span class="ev-badge ${vis.badge}">${esc(vis.text)}</span></div>
             </div>
             <div class="muted" style="font-size:.82rem;margin:.25rem 0">
-              Department: <b>${esc(t.department_name)}</b> · Officer: ${esc(ownerDisplay)} · Deadline: ${t.deadline ? esc(date(t.deadline)) : "Starts on verification"} (${esc(t.remaining_time_label || "—")})
+              Department: <b>${esc(t.department_name)}</b> · Officer: ${esc(ownerDisplay)} · Deadline: ${t.deadline ? esc(date(t.deadline)) : "Starts on unlock"} (${esc(t.remaining_time_label || "—")})${t.completed_at ? ` · Completed: ${esc(date(t.completed_at))}` : ""} · Evidence: ${esc(t.evidence_count ?? 0)}
             </div>
-            ${t.dependencies?.length ? `<div style="font-size:.82rem">Dependency: ${t.dependencies.map(d => `${esc(d.task_id)} (${esc(d.department_name)}: ${esc(label(d.status))})`).join(", ")}</div>` : `<div style="font-size:.82rem">Dependency: Parallel / Independent</div>`}
+            ${depChecklist}
+            ${t.needs_review ? `<div class="tk-loop">Prerequisite reopened — review required (existing work &amp; evidence preserved)</div>` : ""}
             <div style="font-size:.82rem;margin-top:.2rem">Progress: ${esc(t.progress || t.progress_notes || label(t.status))}</div>
-            ${t.blocked_by?.length ? `<div class="tk-block">Waiting for ${t.blocked_by.map(b => `${esc(b.task_id)} (${esc(b.department_name)})`).join(", ")}</div>` : ""}
-            ${isStaffFlag ? `<div class="row" style="margin-top:.4rem;justify-content:flex-end"><button type="button" class="ghost" data-manage-task="${esc(t.task_id)}" style="padding:.25rem .7rem;min-height:0">Manage task</button></div>` : ""}
+            ${t.blocked_by?.length ? `<div class="tk-block">Blocked until ${t.blocked_by.map(b => `${esc(b.task_id)} (${esc(b.department_name)})`).join(" AND ")} complete &amp; verify.</div>` : ""}
+            ${isStaffFlag ? `<div class="row" style="margin-top:.45rem;justify-content:flex-end;gap:.4rem;flex-wrap:wrap">
+              ${canConfirmReady ? `<button type="button" class="ghost" data-ready-task="${esc(t.task_id)}" style="padding:.25rem .7rem;min-height:0">Confirm readiness</button>` : ""}
+              ${canCompleteMine ? `<button type="button" data-complete-task="${esc(t.task_id)}" style="padding:.25rem .75rem;min-height:0">Complete My Task</button>` : ""}
+              ${canVerify ? `<button type="button" data-verify-task="${esc(t.task_id)}" style="padding:.25rem .75rem;min-height:0">Verify &amp; Approve Task</button>` : ""}
+              <button type="button" class="ghost" data-manage-task="${esc(t.task_id)}" style="padding:.25rem .7rem;min-height:0">Manage task</button>
+            </div>` : ""}
+            ${canCompleteMine ? `<div class="muted" style="font-size:.76rem;text-align:right;margin-top:.2rem">This action completes only your assigned department task. The grievance will remain open until all required tasks are completed and verified.</div>` : ""}
           </article>`;
         }).join("")}
       </div>`;
     if (isStaffFlag) {
       container.querySelectorAll("[data-manage-task]").forEach(btn => {
         btn.onclick = () => showTaskModal(btn.dataset.manageTask, onReload);
+      });
+      container.querySelectorAll("[data-ready-task]").forEach(btn => {
+        btn.onclick = () => busy(btn, async () => {
+          const res = await api.confirmTaskReadiness(btn.dataset.readyTask, { notes: "Site verified dry and safe." });
+          toast(res.unlocked ? `Readiness confirmed — ${btn.dataset.readyTask} unlocked & assigned!` : `Readiness confirmed.`);
+          if (onReload) onReload();
+        });
+      });
+      container.querySelectorAll("[data-complete-task]").forEach(btn => {
+        btn.onclick = () => busy(btn, async () => {
+          const res = await api.completeTask(btn.dataset.completeTask, {
+            grievance_id: detailData.grievance_id,
+            completion_remarks: "Department task completed via officer workbench."
+          });
+          toast(res.message || `${btn.dataset.completeTask} completed (awaiting verification).`);
+          if (onReload) onReload();
+        });
+      });
+      container.querySelectorAll("[data-verify-task]").forEach(btn => {
+        btn.onclick = () => busy(btn, async () => {
+          const res = await api.verifyTask(btn.dataset.verifyTask, {
+            verified: true,
+            verification_notes: "Independently verified and approved."
+          });
+          toast(res.unlocked_tasks?.length
+            ? `${btn.dataset.verifyTask} verified! Unlocked: ${res.unlocked_tasks.join(", ")}`
+            : `${btn.dataset.verifyTask} verified & completed.`);
+          if (onReload) onReload();
+        });
       });
     }
   };

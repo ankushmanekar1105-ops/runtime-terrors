@@ -710,6 +710,17 @@ class DepartmentTask(Base):
     verified_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
     completion_remarks = Column(Text, default="")
+    readiness_condition = Column(Text, nullable=True)
+    readiness_confirmed = Column(Boolean, nullable=False, default=False)
+    readiness_confirmed_by_id = Column(Integer, nullable=True)
+    readiness_confirmed_by_name = Column(String(255), nullable=True)
+    readiness_confirmed_at = Column(DateTime(timezone=True), nullable=True)
+    needs_review = Column(Boolean, nullable=False, default=False)
+    pending_assignment = Column(Boolean, nullable=False, default=False)
+    assigned_at = Column(DateTime(timezone=True), nullable=True)
+    unlocked_at = Column(DateTime(timezone=True), nullable=True)
+    assignment_notified_at = Column(DateTime(timezone=True), nullable=True)
+    sla_breach_notified_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -1198,6 +1209,17 @@ def _ensure_task_columns() -> None:
         ("verified_by_id", "INTEGER"),
         ("verified_by_name", "VARCHAR(255)"),
         ("verified_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("readiness_condition", "TEXT"),
+        ("readiness_confirmed", "BOOLEAN NOT NULL DEFAULT 0" if IS_SQLITE else "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("readiness_confirmed_by_id", "INTEGER"),
+        ("readiness_confirmed_by_name", "VARCHAR(255)"),
+        ("readiness_confirmed_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("needs_review", "BOOLEAN NOT NULL DEFAULT 0" if IS_SQLITE else "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("pending_assignment", "BOOLEAN NOT NULL DEFAULT 0" if IS_SQLITE else "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("assigned_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("unlocked_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("assignment_notified_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
+        ("sla_breach_notified_at", "TIMESTAMP" if not IS_SQLITE else "DATETIME"),
     ]
     hist_cols = [
         ("grievance_id", "VARCHAR(64)"),

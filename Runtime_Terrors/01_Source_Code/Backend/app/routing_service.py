@@ -416,7 +416,9 @@ def assign_ticket_on_submit(
     ts = now or utcnow()
     task_list = list(linked_tasks) if linked_tasks else []
     unassignable_tasks = sum(
-        1 for tk in task_list if getattr(tk, "assigned_officer_id", None) is None
+        1
+        for tk in task_list
+        if getattr(tk, "status", "") != "BLOCKED" and getattr(tk, "assigned_officer_id", None) is None
     )
 
     # Record AI recommendation honestly (never invent confidence!).
