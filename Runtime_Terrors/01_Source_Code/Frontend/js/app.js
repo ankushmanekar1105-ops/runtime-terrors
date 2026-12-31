@@ -117,7 +117,7 @@ function home(role = "CITIZEN", signup = false) {
            <label id="officerDepartmentWrap" hidden>Associated department / post<select name="officer_department" id="officerDepartment">${buildDepartmentPostOptionsHtml()}</select></label>
            <label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
            <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>
-           <label>MFA Code (6-digit, if enabled)<input name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
+           <label id="officerMfaWrap">MFA Code (6-digit, if enabled)<input name="totp_code" id="officerTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
         : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
@@ -129,11 +129,18 @@ function home(role = "CITIZEN", signup = false) {
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
   if (officer) {
     const roleEl = $("#officerRole"), deptWrap = $("#officerDepartmentWrap"), deptEl = $("#officerDepartment");
+    const mfaWrap = $("#officerMfaWrap"), mfaEl = $("#officerTotpInput");
     const syncRoleInfo = () => {
       const needsDept = roleRequiresDepartment(roleEl.value);
       deptWrap.hidden = !needsDept;
       deptEl.required = needsDept;
       if (!needsDept) deptEl.value = "";
+      const hideMfa = roleEl.value === "duty_officer";
+      if (mfaWrap) mfaWrap.hidden = hideMfa;
+      if (mfaEl) {
+        mfaEl.disabled = hideMfa;
+        if (hideMfa) mfaEl.value = "";
+      }
     };
     roleEl.addEventListener("change", syncRoleInfo);
     syncRoleInfo();
@@ -153,7 +160,7 @@ function home(role = "CITIZEN", signup = false) {
         throw new Error("Please select your associated department / post before signing in.");
       }
       const loginPayload = { identifier: data.identifier, secret: data.secret };
-      if (data.totp_code) loginPayload.totp_code = data.totp_code;
+      if (officerRole !== "duty_officer" && data.totp_code) loginPayload.totp_code = data.totp_code;
       const res = await api.login(loginPayload);
       if (!res?.access_token) throw new Error("Sign in did not return an access token.");
       const meta = ROLE_MATRIX[officerRole];
@@ -221,7 +228,7 @@ function chart(solved, progress, waiting, extra = [], national = "", scope = "gl
   return `<div class="chart chart-${esc(scope)}"><svg viewBox="0 0 220 220" role="img" aria-label="${total} complaints">${ring}<text x="110" y="112" class="big" style="${national ? "font-size:30px" : ""}">${national || total}</text><text x="110" y="135">${national ? "complaints" : "registered"}</text></svg>
     <ul>${legendRows.map(([k, n, c]) => `<li><i style="background:${c || "#dde2ea"}"></i><span>${k}</span><b>${esc(typeof n === "number" ? n.toLocaleString("en-IN") : n)}</b></li>`).join("")}</ul></div>`;
 }
-const SERVICES = [["water", "Water supply"], ["garbage", "Cleanliness and garbage"], ["road", "Roads and potholes"], ["light", "Street lights"], ["charging", "EV charging stations"]];
+const SERVICES = [["water", "Water supply"], ["road", "Roads and potholes"], ["garbage", "Cleanliness and garbage"], ["light", "Street lights"], ["charging", "EV charging stations"]];
 const SERVICE_ICONS = {
   water: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7s6.5 7 6.5 11.8a6.5 6.5 0 0 1-13 0C5.5 9.7 12 2.7 12 2.7Z"/></svg>`,
   garbage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5"/></svg>`,
@@ -1160,8 +1167,12 @@ async function showDetail(t) {
       const cForm = $("#citizenReplyForm", followupsBox);
       if (cForm) onSubmit(cForm, async fd => { await api.reply(t.grievance_id, fd.message_text); saved("Reply sent."); });
     }
-    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}</p>` + (d.audit_logs.length
-      ? `<ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
+    const escList = Array.isArray(d.escalations) ? d.escalations : [];
+    const escHtml = escList.length
+      ? `<h4>Escalation History (${escList.length})</h4><ol class="route">${escList.map(ev => `<li><b>${label(ev.reason_code)}</b><span>${date(ev.created_at)} · By: ${esc(ev.escalated_by || "SYSTEM")} · Priority: ${esc(ev.priority_at_trigger || "—")}</span><span>${esc(ev.reason_detail || "")}</span></li>`).join("")}</ol>`
+      : "";
+    history.innerHTML = `<p class="muted">Reports in this cluster: ${esc(d.cluster_count)}${d.created_at ? ` · Original filing preserved: ${esc(date(d.created_at))}` : ""}</p>` + escHtml + (d.audit_logs.length
+      ? `<h4>Complete Timeline</h4><ol class="route">${d.audit_logs.map(a => `<li><b>${label(a.action_type)}</b><span>${date(a.timestamp)}</span><span>${esc(a.reasoning)}</span></li>`).join("")}</ol>`
       : "<p>No activity recorded yet.</p>");
   });
 }

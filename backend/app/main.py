@@ -1099,7 +1099,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         _LOGIN_SEMAPHORE.release()
     if not secret_ok:
         raise generic_err
-    if user.mfa_enabled:
+    if user.mfa_enabled and _effective_role(user.role) != "DUTY_OFFICER":
         if not req.totp_code or not verify_totp(user.mfa_secret or "", req.totp_code):
             raise generic_err
 
@@ -1314,6 +1314,23 @@ def create_staff_invitation(
     )
 
 
+@app.get("/api/auth/invitations/info", tags=["Auth"])
+def get_invitation_info(
+    token: str = Query(..., min_length=16, max_length=256),
+    db: Session = Depends(get_db),
+):
+    """Return minimal role/MFA requirement for a pending invitation token (no PII exposed)."""
+    tok_digest = digest_token(token.strip())
+    inv = db.query(StaffInvitation).filter(StaffInvitation.token_digest == tok_digest).first()
+    if not inv or inv.status != "PENDING" or inv.accepted_at is not None or inv.revoked_at is not None:
+        raise HTTPException(status_code=404, detail="Invalid, revoked, expired, or already used invitation.")
+    return {
+        "target_role": inv.target_role,
+        "mfa_required": inv.target_role != "DUTY_OFFICER",
+        "status": inv.status,
+    }
+
+
 @app.post("/api/auth/invitations/accept", status_code=status.HTTP_204_NO_CONTENT, tags=["Auth"])
 def accept_staff_invitation(
     req: AcceptInvitationRequest,
@@ -1353,9 +1370,13 @@ def accept_staff_invitation(
     if db.query(User).filter(func.lower(User.email) == inv.contact_normalized).first():
         raise generic_err
 
-    # Mandatory MFA enrollment verification before activation.
-    if not verify_totp(req.mfa_secret, req.totp_code):
-        raise HTTPException(status_code=422, detail="Invalid MFA enrollment verification code.")
+    # Duty Officers do NOT require MFA; Supervisors/Senior Officers/Admins still do.
+    requires_mfa = inv.target_role != "DUTY_OFFICER"
+    mfa_secret_enc = None
+    if requires_mfa:
+        if not req.mfa_secret or not req.totp_code or not verify_totp(req.mfa_secret, req.totp_code):
+            raise HTTPException(status_code=422, detail="Invalid MFA enrollment verification code.")
+        mfa_secret_enc = encrypt_mfa_secret(req.mfa_secret)
 
     if inv.target_role == "SUPERVISOR" and pick_global_supervisor(db) is not None:
         raise HTTPException(
@@ -1376,8 +1397,8 @@ def accept_staff_invitation(
         password_hash=hash_secret(req.password, salt),
         is_active=True,
         is_verified=True,
-        mfa_enabled=True,
-        mfa_secret=encrypt_mfa_secret(req.mfa_secret),
+        mfa_enabled=requires_mfa,
+        mfa_secret=mfa_secret_enc,
         session_version=1,
         invited_by_user_id=inviter.id,
     )
@@ -2061,7 +2082,7 @@ def forgot_password(
         status="ok",
         message="Password / PIN reset token generated. It expires in 15 minutes.",
         account_type=acct_type,
-        mfa_required=bool(user.mfa_enabled),
+        mfa_required=(bool(user.mfa_enabled) and _effective_role(user.role) != "DUTY_OFFICER"),
         expires_at=format_iso(expires_at),
         reset_token=raw_tok if expose_demo_token else None,
         reset_url=reset_url if expose_demo_token else None,
@@ -2087,7 +2108,7 @@ def reset_password(
     if not user or not user.is_active:
         raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
 
-    if user.mfa_enabled:
+    if user.mfa_enabled and _effective_role(user.role) != "DUTY_OFFICER":
         if not req.totp_code or not verify_totp(user.mfa_secret or "", req.totp_code):
             raise HTTPException(status_code=422, detail="Valid 6-digit MFA authenticator code is required for this account.")
 

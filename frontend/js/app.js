@@ -117,7 +117,7 @@ function home(role = "CITIZEN", signup = false) {
            <label id="officerDepartmentWrap" hidden>Associated department / post<select name="officer_department" id="officerDepartment">${buildDepartmentPostOptionsHtml()}</select></label>
            <label>Official email<input name="identifier" type="email" required autocomplete="username"></label>
            <label>Password<input name="secret" type="password" required autocomplete="current-password"></label>
-           <label>MFA Code (6-digit, if enabled)<input name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
+           <label id="officerMfaWrap">MFA Code (6-digit, if enabled)<input name="totp_code" id="officerTotpInput" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code"></label>`
         : `<label>Mobile number<input name="${signup ? "mobile_number" : "identifier"}" inputmode="numeric" pattern="\\d{10}" maxlength="10" title="10 digits" required></label>
            <label>4-digit PIN<input name="secret" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" title="4 digits" required></label>`}
       <button>${signup ? "Create account" : "Sign in"}</button>
@@ -129,11 +129,18 @@ function home(role = "CITIZEN", signup = false) {
   app.querySelectorAll("[data-role]").forEach(b => (b.onclick = () => home(b.dataset.role)));
   if (officer) {
     const roleEl = $("#officerRole"), deptWrap = $("#officerDepartmentWrap"), deptEl = $("#officerDepartment");
+    const mfaWrap = $("#officerMfaWrap"), mfaEl = $("#officerTotpInput");
     const syncRoleInfo = () => {
       const needsDept = roleRequiresDepartment(roleEl.value);
       deptWrap.hidden = !needsDept;
       deptEl.required = needsDept;
       if (!needsDept) deptEl.value = "";
+      const hideMfa = roleEl.value === "duty_officer";
+      if (mfaWrap) mfaWrap.hidden = hideMfa;
+      if (mfaEl) {
+        mfaEl.disabled = hideMfa;
+        if (hideMfa) mfaEl.value = "";
+      }
     };
     roleEl.addEventListener("change", syncRoleInfo);
     syncRoleInfo();
@@ -153,7 +160,7 @@ function home(role = "CITIZEN", signup = false) {
         throw new Error("Please select your associated department / post before signing in.");
       }
       const loginPayload = { identifier: data.identifier, secret: data.secret };
-      if (data.totp_code) loginPayload.totp_code = data.totp_code;
+      if (officerRole !== "duty_officer" && data.totp_code) loginPayload.totp_code = data.totp_code;
       const res = await api.login(loginPayload);
       if (!res?.access_token) throw new Error("Sign in did not return an access token.");
       const meta = ROLE_MATRIX[officerRole];

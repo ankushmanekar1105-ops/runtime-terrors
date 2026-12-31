@@ -81,8 +81,8 @@ class AcceptInvitationRequest(BaseModel):
     token: str = Field(..., min_length=16, max_length=256)
     name: str = Field(..., min_length=1, max_length=255)
     password: str = Field(..., min_length=10, max_length=128)
-    mfa_secret: str = Field(..., min_length=16, max_length=64)
-    totp_code: str = Field(..., min_length=6, max_length=6)
+    mfa_secret: Optional[str] = Field(default=None, min_length=16, max_length=64)
+    totp_code: Optional[str] = Field(default=None, min_length=6, max_length=6)
 
 
 class StaffDisableRequest(BaseModel):

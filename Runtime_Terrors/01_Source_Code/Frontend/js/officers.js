@@ -795,29 +795,75 @@
         <p class="muted">For invited <b>Supervisors</b>, <b>Duty Officers</b>, and <b>Senior Officers</b>. Complete the 3 quick steps below to activate your login.</p>
         ${prefillToken ? `<div class="conn-banner ok" style="margin:.6rem 0"><strong>Invitation token detected automatically!</strong> You don't need to copy any token — just fill in your name, password, and MFA code below.</div>` : ""}
         <form id="acceptInviteForm">
-          <label>1. One-time Invitation Token<input name="token" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled from your invite link, or paste token" autocomplete="off"></label>
+          <label>1. One-time Invitation Token<input name="token" id="inviteTokenInput" value="${esc(prefillToken)}" required minlength="16" placeholder="Auto-filled from your invite link, or paste token" autocomplete="off"></label>
+          <div id="inviteRoleNotice" class="conn-banner ok" hidden style="margin:.4rem 0"></div>
           <label>Full Name<input name="name" required placeholder="e.g. Rajesh Patil" autocomplete="name"></label>
           <div class="row">
             <label>Create Password (min 10 characters)<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
             <label>Confirm Password<input name="confirm_password" type="password" required minlength="10" autocomplete="new-password"></label>
           </div>
-          <label>MFA Base32 Secret (16–64 chars for Google Authenticator / Authy)
-            <div class="row" style="gap:.5rem;margin-top:.3rem;flex-wrap:nowrap">
-              <input name="mfa_secret" id="mfaSecretInput" required minlength="16" maxlength="64" placeholder="Click Generate Secret" style="margin-top:0;font-family:ui-monospace,Consolas,monospace">
-              <button type="button" class="ghost" id="genMfaSecret" style="white-space:nowrap;min-height:44px">Generate Secret</button>
-              <button type="button" class="ghost" id="copyMfaSecret" style="white-space:nowrap;min-height:44px">Copy</button>
-            </div>
-          </label>
-          <div id="mfaUriBox" class="box" hidden style="font-size:.82rem"></div>
-          <label>6-digit Authenticator Code (TOTP)<input name="totp_code" required inputmode="numeric" pattern="\\d{6}" maxlength="6" placeholder="Enter current 6-digit code from your app" autocomplete="one-time-code"></label>
+          <div id="inviteMfaSection">
+            <label>MFA Base32 Secret (16–64 chars for Google Authenticator / Authy)
+              <div class="row" style="gap:.5rem;margin-top:.3rem;flex-wrap:nowrap">
+                <input name="mfa_secret" id="mfaSecretInput" required minlength="16" maxlength="64" placeholder="Click Generate Secret" style="margin-top:0;font-family:ui-monospace,Consolas,monospace">
+                <button type="button" class="ghost" id="genMfaSecret" style="white-space:nowrap;min-height:44px">Generate Secret</button>
+                <button type="button" class="ghost" id="copyMfaSecret" style="white-space:nowrap;min-height:44px">Copy</button>
+              </div>
+            </label>
+            <div id="mfaUriBox" class="box" hidden style="font-size:.82rem"></div>
+            <label>6-digit Authenticator Code (TOTP)<input name="totp_code" id="inviteTotpInput" required inputmode="numeric" pattern="\\d{6}" maxlength="6" placeholder="Enter current 6-digit code from your app" autocomplete="one-time-code"></label>
+          </div>
           <button type="submit">Activate My Account</button>
         </form>
         <div id="acceptInviteResult" style="margin-top:1rem"></div>
       </section>
     </div>`;
 
+    const tokenInput = $("#inviteTokenInput");
+    const roleNotice = $("#inviteRoleNotice");
+    const mfaSection = $("#inviteMfaSection");
     const secretInput = $("#mfaSecretInput");
+    const totpInput = $("#inviteTotpInput");
     const uriBox = $("#mfaUriBox");
+    let mfaRequired = true;
+
+    const applyMfaVisibility = (reqFlag, roleLabel = "") => {
+      mfaRequired = Boolean(reqFlag);
+      if (mfaSection) mfaSection.hidden = !mfaRequired;
+      if (secretInput) {
+        secretInput.required = mfaRequired;
+        secretInput.disabled = !mfaRequired;
+        if (!mfaRequired) secretInput.value = "";
+      }
+      if (totpInput) {
+        totpInput.required = mfaRequired;
+        totpInput.disabled = !mfaRequired;
+        if (!mfaRequired) totpInput.value = "";
+      }
+      if (!mfaRequired && uriBox) uriBox.hidden = true;
+      if (roleNotice) {
+        if (!mfaRequired) {
+          roleNotice.hidden = false;
+          roleNotice.innerHTML = `<strong>${esc(roleLabel || "Duty Officer")} Invitation:</strong> MFA is <b>not required</b> — just enter your name and password to activate.`;
+        } else {
+          roleNotice.hidden = true;
+        }
+      }
+    };
+
+    const probeInviteRole = async () => {
+      const tok = String(tokenInput?.value || "").trim();
+      if (tok.length < 16 || !api.staffInviteInfo) return;
+      try {
+        const info = await api.staffInviteInfo(tok);
+        applyMfaVisibility(info.mfa_required !== false, info.target_role === "DUTY_OFFICER" ? "Duty Officer" : info.target_role);
+      } catch {
+        // Keep default visible if token cannot be looked up yet
+      }
+    };
+    if (prefillToken) probeInviteRole();
+    if (tokenInput) tokenInput.addEventListener("change", probeInviteRole);
+
     const updateUri = () => {
       const s = secretInput.value.trim().toUpperCase().replace(/\s+/g, "");
       if (s.length >= 16) {
@@ -845,19 +891,22 @@
       if (data.password !== data.confirm_password) {
         throw new Error("Passwords do not match.");
       }
-      const mfaSecret = String(data.mfa_secret || "").trim().toUpperCase().replace(/\s+/g, "");
-      if (mfaSecret.length < 16) {
-        throw new Error("MFA secret must be at least 16 Base32 characters.");
-      }
-      await api.acceptStaffInvite({
+      const payload = {
         token: String(data.token || "").trim(),
         name: String(data.name || "").trim(),
-        password: data.password,
-        mfa_secret: mfaSecret,
-        totp_code: String(data.totp_code || "").trim()
-      });
+        password: data.password
+      };
+      if (mfaRequired) {
+        const mfaSecret = String(data.mfa_secret || "").trim().toUpperCase().replace(/\s+/g, "");
+        if (mfaSecret.length < 16) {
+          throw new Error("MFA secret must be at least 16 Base32 characters.");
+        }
+        payload.mfa_secret = mfaSecret;
+        payload.totp_code = String(data.totp_code || "").trim();
+      }
+      await api.acceptStaffInvite(payload);
       $("#acceptInviteResult").innerHTML = `<div class="conn-banner ok">
-        <strong>Account activated!</strong> You can now sign in with your official email, password, and 6-digit authenticator code on the Officer Login screen.
+        <strong>Account activated!</strong> You can now sign in with your official email and password${mfaRequired ? " (plus 6-digit authenticator code)" : ""} on the Officer Login screen.
         <div style="margin-top:.5rem"><a class="off-btn-link off-sm-btn" href="#">Go to Officer Sign In</a></div>
       </div>`;
       $("#acceptInviteForm").reset();
@@ -897,11 +946,51 @@
           <a href="#senior-complaints" class="muted" style="font-size:.88rem;font-weight:600">View all →</a>
         </div>
         <div id="so-urgent"></div>
+      </section>
+      <section class="panel" style="margin:1rem 0">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:.4rem">
+          <h2 style="font-size:1.15rem;margin:0">Security &amp; Prompt-Injection Audit Events (Ext 02)</h2>
+          <button type="button" class="ghost off-sm-btn" id="so-sec-demo">Run Ext 02 Demo Check</button>
+        </div>
+        <div id="so-sec-demo-out" style="margin-bottom:.5rem"></div>
+        <div id="so-security-events"><p class="muted">Loading security events…</p></div>
       </section>`;
 
     renderEscalationAlert($("#so-esc-alert"), () => { location.hash = "senior-tasks"; });
     renderConnectivityBox($("#so-conn"), seniorOverviewView);
     if (window.renderPendingEvidenceBanner) window.renderPendingEvidenceBanner($("#so-ev-pending"));
+
+    const loadSoSecurity = async () => {
+      const secBox = $("#so-security-events");
+      if (!secBox) return;
+      try {
+        const se = await api.securityEvents();
+        if (!secBox.isConnected) return;
+        const evs = se.events || [];
+        secBox.innerHTML = evs.length
+          ? `<div class="pa-table-wrap"><table class="pa-table">
+              <thead><tr><th>When</th><th>Event</th><th>Outcome</th><th>Categories</th><th>Case</th><th>Reason</th></tr></thead>
+              <tbody>${evs.slice(0, 15).map(e => `<tr>
+                <td class="pa-num">${esc(date(e.created_at))}</td>
+                <td><b>${esc(e.event_type)}</b></td>
+                <td><span class="pa-chip">${esc(e.outcome)}</span></td>
+                <td>${(e.detection_categories || []).map(c => `<span class="pa-chip">${esc(c)}</span>`).join("") || "—"}</td>
+                <td><code>${esc(e.grievance_id || "—")}</code></td>
+                <td>${esc(e.reason)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>`
+          : `<p class="pa-empty">No adversarial prompt-injection attempts recorded yet.</p>`;
+      } catch (err) {
+        if (secBox.isConnected) secBox.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
+      }
+    };
+    loadSoSecurity();
+    const soSecBtn = $("#so-sec-demo");
+    if (soSecBtn) soSecBtn.onclick = () => busy(soSecBtn, async () => {
+      const res = await api.runSecurityDemo();
+      $("#so-sec-demo-out").innerHTML = `<div class="box"><strong>${esc(res.summary_message)}</strong><br><span class="muted">Detected: ${esc((res.detected_categories || []).join(", "))} · Synthetic demo only (no production data modified).</span></div>`;
+      loadSoSecurity();
+    });
 
     load($("#so-urgent"), async () => {
       const tickets = (await api.queue()).tickets || [];

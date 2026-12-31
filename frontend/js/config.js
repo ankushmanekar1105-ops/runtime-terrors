@@ -90,6 +90,7 @@ const ROUTES = {
   translate: "/api/translate",
   staffInvitations: "/api/staff/invitations",
   staffInvite: "/api/auth/invitations",
+  staffInviteInfo: "/api/auth/invitations/info",
   staffInviteAccept: "/api/auth/invitations/accept",
   staffInviteRevoke: "/api/staff/invitations/{id}/revoke",
   staffInviteResend: "/api/staff/invitations/{id}/resend",

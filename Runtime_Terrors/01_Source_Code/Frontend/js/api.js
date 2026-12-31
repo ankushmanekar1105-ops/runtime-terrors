@@ -122,6 +122,7 @@ const api = {
   translateBatch: (target_lang, texts) => post("translate", { target_lang, texts }),
   listStaffInvitations: async () => request(route("staffInvitations")),
   inviteStaff: (body, idempotencyKey) => post("staffInvite", body, "", { "Idempotency-Key": idempotencyKey }),
+  staffInviteInfo: async token => request(`${route("staffInviteInfo")}?token=${encodeURIComponent(token)}`),
   acceptStaffInvite: body => post("staffInviteAccept", body),
   revokeStaffInvite: (id, reason) => post("staffInviteRevoke", { reason }, id),
   resendStaffInvite: id => post("staffInviteResend", {}, id),
